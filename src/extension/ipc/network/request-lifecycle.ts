@@ -1,5 +1,6 @@
 import { AxiosError, CanceledError, type AxiosRequestConfig } from 'axios';
-import type { ClientRequest } from 'http';
+import type { Agent, ClientRequest } from 'http';
+import type { Duplex } from 'stream';
 
 type RequestSignal = AxiosRequestConfig['signal'];
 
@@ -31,6 +32,42 @@ export const remainingRequestTime = (deadline: RequestDeadline): number => {
   const remaining = requestTimeLeft(deadline);
   if (remaining <= 0) throw requestTimeoutError(deadline.timeout, deadline.policy);
   return remaining;
+};
+
+// Limit only free sockets in agents owned by this extension. The native Agent
+// still controls its pool, active requests, server keep-alive hints and reuse.
+export const AGENT_IDLE_TIMEOUT_MS = 30_000;
+
+export const limitIdleSockets = <T extends Agent>(agent: T, idleMs = AGENT_IDLE_TIMEOUT_MS): T => {
+  const timers = new WeakMap<Duplex, () => void>();
+  const isFree = (socket: Duplex): boolean =>
+    Object.values(agent.freeSockets).some(sockets => sockets?.some(candidate => candidate === socket) ?? false);
+
+  const reuse = agent.reuseSocket.bind(agent);
+  agent.reuseSocket = (socket, request) => {
+    timers.get(socket)?.();
+    reuse(socket, request);
+  };
+
+  // Node's own free handler runs first. A socket handed directly to a queued
+  // request never enters freeSockets and must not receive an idle timer.
+  agent.on('free', (socket: Duplex) => {
+    timers.get(socket)?.();
+    if (!isFree(socket)) return;
+    const clear = () => {
+      clearTimeout(timer);
+      timers.delete(socket);
+      socket.off('close', clear);
+    };
+    const timer = setTimeout(() => {
+      clear();
+      if (isFree(socket)) socket.destroy();
+    }, idleMs);
+    timer.unref();
+    timers.set(socket, clear);
+    socket.once('close', clear);
+  });
+  return agent;
 };
 
 // Agent-base calls connect asynchronously, before ClientRequest receives its socket.

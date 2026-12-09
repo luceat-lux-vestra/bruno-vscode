@@ -15,7 +15,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, waitForProxyResolution } from './request-lifecycle';
+import { createRequestDeadline, limitIdleSockets, waitForProxyResolution } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyUrl, type ProxyConfig, type SystemProxyConfig } from './proxy-utils';
 
@@ -153,7 +153,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): AxiosInstance 
     maxRedirects: 0,
     responseType: 'stream',
     proxy: false,
-    httpsAgent: new https.Agent({ keepAlive: true, ...tlsOptions }),
+    httpsAgent: limitIdleSockets(new https.Agent({ keepAlive: true, ...tlsOptions })),
     // Keep the default transport available and refresh its deadline for each actual request.
     transport: defaultTransport,
     headers: {

@@ -1,75 +1,164 @@
 import { describe, expect, it, vi } from 'vitest';
-import axios from 'axios';
 import https from 'https';
 import http from 'http';
 import type { AddressInfo } from 'net';
-import { proxyTestTls } from './proxy-test-tls.fixture';
+import { proxyTestTls, destinationTestTls } from './proxy-test-tls.fixture';
 import { getPacScript } from './pac-script-cache';
+import * as lifecycle from './request-lifecycle';
+
+const listen = async (server: http.Server | https.Server): Promise<string> => {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  return 'http' + (server instanceof https.Server ? 's' : '') + '://127.0.0.1:' +
+    (server.address() as AddressInfo).port;
+};
+
+const close = (server: http.Server | https.Server): Promise<void> => {
+  server.closeAllConnections();
+  return new Promise(resolve => server.close(() => resolve()));
+};
 
 describe('PAC download cache', () => {
   it('deduplicates concurrent downloads, expires using monotonic time and retries failures', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
-    const get = vi.spyOn(axios, 'get').mockResolvedValueOnce({ data: 'first' })
-      .mockRejectedValueOnce(new Error('download failed')).mockResolvedValueOnce({ data: 'second' });
-    const source = 'http://cache-ttl.example.test/proxy.pac';
+    let downloads = 0;
+    const server = http.createServer((_req, res) => {
+      downloads++;
+      if (downloads === 2) {
+        res.writeHead(503);
+        res.end();
+      } else {
+        res.end(downloads === 1 ? 'first' : 'second');
+      }
+    });
+    const clock = vi.spyOn(lifecycle, 'monotonicNow').mockReturnValue(100);
+    const source = (await listen(server)) + '/cache.pac';
     try {
-      const results = await Promise.all([getPacScript(source, {}), getPacScript(source, {})]);
-      expect(results).toEqual(['first', 'first']);
-      expect(get).toHaveBeenCalledTimes(1);
+      expect(await Promise.all([getPacScript(source, {}), getPacScript(source, {})])).toEqual(['first', 'first']);
+      expect(downloads).toBe(1);
+      // A wall-clock change does not affect the monotonic expiry.
+      vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(Date.now() + 60 * 60 * 1000);
       expect(await getPacScript(source, {})).toBe('first');
-      expect(get).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      vi.useRealTimers();
+      expect(downloads).toBe(1);
+      clock.mockReturnValue(100 + 5 * 60 * 1000);
       expect(await getPacScript(source, {})).toBeUndefined();
       expect(await getPacScript(source, {})).toBe('second');
-      expect(get).toHaveBeenCalledTimes(3);
+      expect(downloads).toBe(3);
     } finally {
-      get.mockRestore();
       vi.useRealTimers();
+      clock.mockRestore();
+      await close(server);
     }
-  });
+  }, 15000);
 
-  it('applies the configured TLS trust after an HTTP-to-HTTPS redirect', async () => {
-    const script = 'function FindProxyForURL() { return "DIRECT"; }';
-    const secure = https.createServer(proxyTestTls, (_req, res) => res.end(script));
-    const plain = http.createServer((_req, res) => {
-      res.writeHead(302, { Location: 'https://127.0.0.1:' + (secure.address() as AddressInfo).port + '/proxy.pac' });
-      res.end();
+  it('keeps one shared download alive when a caller cancels', async () => {
+    let downloads = 0;
+    let finish!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const server = http.createServer((_req, res) => {
+      downloads++;
+      finish = () => res.end('shared script');
+      started();
     });
-    await new Promise<void>(resolve => secure.listen(0, '127.0.0.1', resolve));
+    const source = (await listen(server)) + '/shared.pac';
+    const controller = new AbortController();
     try {
-      await new Promise<void>(resolve => plain.listen(0, '127.0.0.1', resolve));
-      const source = 'http://127.0.0.1:' + (plain.address() as AddressInfo).port + '/proxy.pac';
-      expect(await getPacScript(source, { rejectUnauthorized: true })).toBeUndefined();
-      expect(await getPacScript(source, { rejectUnauthorized: true, ca: proxyTestTls.cert })).toBe(script);
-      expect(await getPacScript(source, { rejectUnauthorized: false })).toBe(script);
-    } finally {
-      plain.closeAllConnections();
-      secure.closeAllConnections();
-      await Promise.all([
-        new Promise<void>(resolve => plain.close(() => resolve())),
-        new Promise<void>(resolve => secure.close(() => resolve()))
+      const first = lifecycle.waitForProxyResolution(() => getPacScript(source, {}), controller.signal);
+      const canceled = expect(first).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+      const second = getPacScript(source, {});
+      const [, result] = await Promise.all([
+        canceled, second, ready.then(() => { controller.abort(); finish(); })
       ]);
+      expect(result).toBe('shared script');
+      expect(downloads).toBe(1);
+    } finally {
+      controller.abort();
+      await close(server);
     }
   }, 10000);
 
-  it('separates TLS trust policies', async () => {
-    const get = vi.spyOn(axios, 'get').mockResolvedValue({ data: 'script' });
-    const source = 'https://cache-tls.example.test/proxy.pac';
-    try {
-      await getPacScript(source, { ca: 'ca-one', rejectUnauthorized: true });
-      await getPacScript(source, { ca: 'ca-one', rejectUnauthorized: false });
-      await getPacScript(source, { ca: 'ca-two', rejectUnauthorized: true });
-      await getPacScript(source, { ca: 'ca-one', rejectUnauthorized: true });
-      expect(get).toHaveBeenCalledTimes(3);
-      const agents = get.mock.calls.map(([, config]) => config.httpsAgent as https.Agent);
-      expect(agents.map(agent => agent.options.rejectUnauthorized)).toEqual([true, false, true]);
-      expect(agents.map(agent => agent.options.ca)).toEqual(['ca-one', 'ca-one', 'ca-two']);
-      for (const [, config] of get.mock.calls) {
-        expect(config).toMatchObject({ proxy: false, timeout: 5000, maxRedirects: 3, responseType: 'text' });
+  it('preserves HTTPS trust on initial requests and redirects even with the host transport patched', async () => {
+    const script = 'function FindProxyForURL() { return "DIRECT"; }';
+    const secure = https.createServer({ ...proxyTestTls, requestCert: true, rejectUnauthorized: false }, (req, res) => {
+      // A destination client certificate must never be sent to the PAC server.
+      const socket = req.socket as import('tls').TLSSocket;
+      if (socket.getPeerCertificate()?.raw) {
+        res.writeHead(400);
+        res.end();
+      } else {
+        res.end(script);
       }
+    });
+    const secureUrl = await listen(secure);
+    const plain = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: secureUrl + '/proxy.pac' });
+      res.end();
+    });
+    const plainUrl = await listen(plain);
+    // Simulate the extension host's replacement transport. A network PAC
+    // cache fill must use its own worker's unpatched transport instead.
+    const replacement = vi.spyOn(https, 'request').mockImplementation(() => {
+      throw new Error('Host HTTPS transport was used');
+    });
+    try {
+      for (const source of [secureUrl + '/proxy.pac', plainUrl + '/redirect.pac']) {
+        expect(await getPacScript(source, { rejectUnauthorized: true })).toBeUndefined();
+        expect(await getPacScript(source, { rejectUnauthorized: true, ca: destinationTestTls.cert })).toBeUndefined();
+        expect(await getPacScript(source, {
+          rejectUnauthorized: true, ca: proxyTestTls.cert,
+          cert: destinationTestTls.cert, key: destinationTestTls.key
+        })).toBe(script);
+        expect(await getPacScript(source, { rejectUnauthorized: false })).toBe(script);
+      }
+      expect(replacement).not.toHaveBeenCalled();
     } finally {
-      get.mockRestore();
+      replacement.mockRestore();
+      await Promise.all([close(plain), close(secure)]);
     }
-  });
+  }, 30000);
+
+  it('retains the redirect limit and does not forward source credentials to a different origin', async () => {
+    const seen: Array<string | undefined> = [];
+    const destination = http.createServer((req, res) => {
+      seen.push(req.headers.authorization);
+      res.end('script');
+    });
+    const destinationUrl = await listen(destination);
+    let hops = 0;
+    const originAuth: Array<string | undefined> = [];
+    const origin = http.createServer((req, res) => {
+      if (req.url === '/cross.pac') {
+        originAuth.push(req.headers.authorization);
+        res.writeHead(302, { Location: destinationUrl + '/proxy.pac' });
+      } else if (req.url === '/same.pac') {
+        originAuth.push(req.headers.authorization);
+        res.writeHead(302, { Location: '/same-target.pac' });
+      } else if (req.url === '/same-target.pac') {
+        originAuth.push(req.headers.authorization);
+        res.end('same script');
+        return;
+      } else {
+        hops++;
+        res.writeHead(302, { Location: '/loop.pac' });
+      }
+      res.end();
+    });
+    const originUrl = await listen(origin);
+    try {
+      const authenticated = new URL(originUrl + '/cross.pac');
+      authenticated.username = 'user';
+      authenticated.password = 'secret';
+      expect(await getPacScript(authenticated.href, {})).toBe('script');
+      expect(seen).toEqual([undefined]);
+      authenticated.pathname = '/same.pac';
+      expect(await getPacScript(authenticated.href, {})).toBe('same script');
+      const basic = 'Basic ' + Buffer.from('user:secret').toString('base64');
+      expect(originAuth).toEqual([basic, basic, basic]);
+      expect(await getPacScript(originUrl + '/loop.pac', {})).toBeUndefined();
+      expect(hops).toBe(4);
+    } finally {
+      await Promise.all([close(origin), close(destination)]);
+    }
+  }, 15000);
 });

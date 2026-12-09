@@ -1,5 +1,6 @@
-import axios from 'axios';
-import https from 'https';
+import type https from 'https';
+import { join } from 'path';
+import { Worker } from 'worker_threads';
 import { createHash } from 'crypto';
 import { readFile } from 'fs/promises';
 import { fileURLToPath } from 'url';
@@ -12,6 +13,33 @@ const DOWNLOAD_TIMEOUT_MS = 5000;
 const MAX_CACHE_ENTRIES = 32;
 type Entry = { expiresAt: number; script: Promise<string | undefined> };
 const cache = new Map<string, Entry>();
+
+type PacTrust = Pick<https.AgentOptions, 'ca' | 'rejectUnauthorized'>;
+
+// The VS Code extension host patches http(s).request and can replace the
+// configured agent. Download in a fresh worker, using Axios's normal redirect
+// and authorization handling, with only PAC-specific TLS trust options.
+// This worker belongs to the shared cache fill, not to any individual caller.
+const downloadPacScript = async (source: string, trust: PacTrust): Promise<string | undefined> => {
+  let worker: Worker | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<string | undefined>((resolve, reject) => {
+      worker = new Worker(join(__dirname, 'pac-worker.js'), {
+        workerData: { operation: 'download', source, trust, timeout: DOWNLOAD_TIMEOUT_MS }
+      });
+      // Bound the whole cache fill, including worker startup and response
+      // body, without canceling it when one waiting request is canceled.
+      timer = setTimeout(() => resolve(undefined), DOWNLOAD_TIMEOUT_MS);
+      worker.once('message', (script: unknown) => resolve(typeof script === 'string' ? script : undefined));
+      worker.once('error', () => reject(new Error('PAC download worker failed')));
+      worker.once('exit', () => reject(new Error('PAC download worker exited without a result')));
+    });
+  } finally {
+    clearTimeout(timer);
+    if (worker) await worker.terminate().catch((): undefined => undefined);
+  }
+};
 
 export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Promise<string | undefined> => {
   const ca = tlsOptions.ca;
@@ -30,23 +58,14 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   const entry: Entry = {
     expiresAt: now + CACHE_TTL_MS,
     script: (async (): Promise<string | undefined> => {
-      let agent: https.Agent | undefined;
-      try {
-        if (source.startsWith('file://')) return await readFile(fileURLToPath(source), 'utf8');
-        // An HTTP PAC source can redirect to HTTPS. Configure trust before
-        // the first request so every HTTPS hop uses the same policy.
-        agent = new https.Agent(trust);
-        const response = await axios.get<string>(source, {
-          timeout: DOWNLOAD_TIMEOUT_MS, proxy: false, responseType: 'text',
-          maxRedirects: 3, httpsAgent: agent
-        });
-        return typeof response.data === 'string' ? response.data : undefined;
-      } catch {
-        // Ordinary PAC download failure retains the desktop DIRECT fallback.
-        return undefined;
-      } finally {
-        agent?.destroy();
+      if (source.startsWith('file://')) {
+        try {
+          return await readFile(fileURLToPath(source), 'utf8');
+        } catch {
+          return undefined;
+        }
       }
+      return downloadPacScript(source, trust);
     })()
   };
   cache.set(key, entry);
@@ -55,8 +74,12 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
     if (oldest === undefined) break;
     cache.delete(oldest);
   }
+  const evictFailedEntry = () => {
+    if (cache.get(key) === entry) cache.delete(key);
+  };
+  // Do not retain ordinary failures or worker infrastructure rejections.
   void entry.script.then(script => {
-    if (script === undefined && cache.get(key) === entry) cache.delete(key);
-  });
+    if (script === undefined) evictFailedEntry();
+  }, evictFailedEntry);
   return entry.script;
 };

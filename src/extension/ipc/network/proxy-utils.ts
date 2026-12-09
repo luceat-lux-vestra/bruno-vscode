@@ -6,7 +6,7 @@ import { Worker } from 'worker_threads';
 import type { AxiosRequestConfig } from 'axios';
 import type { ProxyConfigInput as ProxyConfig } from '@bruno-types/app/preferences';
 import { getPacScript } from './pac-script-cache';
-import { waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { limitIdleSockets, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
@@ -229,7 +229,7 @@ const proxyConnectionOptions = (proxy: URL, tlsOptions: https.AgentOptions) => {
 export const createRequestAgent = (target: URL, proxy: URL | undefined, tlsOptions: https.AgentOptions): http.Agent => {
   const secure = target.protocol === 'https:';
   if (!proxy) {
-    return secure ? new https.Agent({ keepAlive: true, ...tlsOptions }) : new http.Agent({ keepAlive: true });
+    return limitIdleSockets(secure ? new https.Agent({ keepAlive: true, ...tlsOptions }) : new http.Agent({ keepAlive: true }));
   }
 
   // Trust settings for the proxy itself are separate from destination credentials.
@@ -260,5 +260,5 @@ export const createRequestAgent = (target: URL, proxy: URL | undefined, tlsOptio
   // agent-base otherwise infers the protocol from the https.request call stack.
   Object.assign(agent, { protocol: target.protocol, defaultPort: secure ? 443 : 80 });
 
-  return agent;
+  return limitIdleSockets(agent);
 };
