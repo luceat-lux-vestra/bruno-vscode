@@ -68,7 +68,7 @@ const retireWorker = (worker: Worker): void => {
     probeWorker = undefined;
     clearTimeout(idleTimer);
   }
-  void worker.terminate().catch(() => undefined);
+  void worker.terminate().catch((): undefined => undefined);
 };
 
 const getProbeWorker = (): Worker => {
@@ -132,7 +132,7 @@ const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean
       }
     }
   });
-  probeQueue = result.then(() => undefined, () => undefined);
+  probeQueue = result.then((): void => {}, (): void => {});
 
   return result;
 };
