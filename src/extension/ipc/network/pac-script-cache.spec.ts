@@ -206,9 +206,10 @@ describe('PAC download cache', () => {
       await expect(pending).resolves.toBeUndefined();
       expect(close).not.toHaveBeenCalled();
       const source = pathToFileURL(join(tmpdir(), 'bruno-stalled-read.pac')).href;
-      // A different trust key and expired result cannot start another local read.
-      expect(await getPacScript(source, { rejectUnauthorized: false })).toBeUndefined();
-      expect(await getPacScript(source, {})).toBeUndefined();
+      // The native read still owns its reservation, even after the caller's
+      // deadline. Both trust keys must fail busy instead of returning DIRECT.
+      await expect(getPacScript(source, { rejectUnauthorized: false })).rejects.toBeInstanceOf(PacLoaderBusyError);
+      await expect(getPacScript(source, {})).rejects.toMatchObject({ code: 'EBUSY' });
       expect(open).toHaveBeenCalledTimes(1);
       finishRead({ bytesRead: 0, buffer: Buffer.alloc(0) });
       await vi.advanceTimersByTimeAsync(0);
@@ -227,6 +228,7 @@ describe('PAC download cache', () => {
       expect(retryClose).toHaveBeenCalledTimes(1);
     } finally {
       finishRead?.({ bytesRead: 0, buffer: Buffer.alloc(0) });
+      await vi.advanceTimersByTimeAsync(0);
       open.mockReset();
       vi.useRealTimers();
     }
