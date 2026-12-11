@@ -46,6 +46,25 @@ describe('PAC download cache', () => {
     }
   });
 
+  it.each(['EMFILE', 'ENFILE'])('rejects resource exhaustion %s for local and HTTP PAC sources', async (code) => {
+    const error = Object.assign(new Error('resource exhausted'), { code });
+    const open = vi.mocked(fsPromises.open).mockRejectedValueOnce(error);
+    const get = vi.spyOn(axios, 'get').mockRejectedValueOnce(error);
+    try {
+      const local = pathToFileURL(join(tmpdir(), 'pac-resource-' + code + '.pac')).href;
+      const remote = 'http://pac-resource-' + code.toLowerCase() + '.test/proxy.pac';
+      await expect(getPacScript(local, {})).rejects.toBeInstanceOf(PacLoaderBusyError);
+      await expect(getPacScript(remote, {})).rejects.toBeInstanceOf(PacLoaderBusyError);
+      open.mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+      get.mockResolvedValueOnce({ status: 200, data: Readable.from(['DIRECT']) });
+      await expect(getPacScript(local, {})).resolves.toBeUndefined();
+      await expect(getPacScript(remote, {})).resolves.toBe('DIRECT');
+    } finally {
+      open.mockReset();
+      get.mockRestore();
+    }
+  });
+
   it('bounds concurrent HTTP downloads and keeps timed-out reservations until the adapter settles', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     const releases: Array<(value: any) => void> = [];

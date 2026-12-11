@@ -22,6 +22,15 @@ describe('saved HTTP timeout inheritance', () => {
     expect(parseRequest(source, { format: 'yml' }).settings.timeout).toBe(timeout ?? 'inherit');
   });
 
+  it('recovers an escaped YAML timeout key without a literal timeout substring', () => {
+    const source = [
+      'info:', '  name: escaped', '  type: http', '  seq: 1',
+      'http:', '  method: GET', '  url: http://example.test',
+      'settings:', '  "time\\u006fut": 0'
+    ].join('\n');
+    expect(parseRequest(source, { format: 'yml' }).settings.timeout).toBe(0);
+  });
+
   it.each([undefined, 0])('accepts custom-tagged YAML scalars with timeout %s', (timeout) => {
     const source = [
       'info:', '  name: !custom timeout', '  type: http', '  seq: 1',

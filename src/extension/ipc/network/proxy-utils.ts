@@ -54,7 +54,7 @@ let discovery: SystemProxyEntry | undefined;
 let knownPac: { url: string; provider: PacProvider } | undefined;
 let snapshotListener: ((snapshot: SystemProxyConfig) => void) | undefined;
 
-export const setSystemProxySnapshotListener = (listener: (snapshot: SystemProxyConfig) => void): void => {
+export const setSystemProxySnapshotListener = (listener?: (snapshot: SystemProxyConfig) => void): void => {
   snapshotListener = listener;
 };
 

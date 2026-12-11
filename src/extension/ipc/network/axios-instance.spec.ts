@@ -1925,7 +1925,7 @@ describe('multipart file stream lifecycle', () => {
         expect(open).toHaveBeenCalledTimes(1);
         const stream = open.mock.results[0].value as fs.ReadStream;
         instance = createAxiosInstance(mode === 'invalid'
-          ? { proxyMode: 'on', proxyConfig: {} }
+          ? { proxyMode: 'on', proxyConfig: { hostname: 'invalid/host' } }
           : { proxyMode: 'system', timeout: mode === 'timeout' ? 100 : 0 });
         const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
         const pending = instance.request({

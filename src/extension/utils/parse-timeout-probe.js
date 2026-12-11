@@ -6,6 +6,10 @@ const { bruToJsonV2 } = require('@usebruno/lang');
 // dictionary, but meta does not supply the default timeout. Probe raw
 // settings in one shared parse; embedded tags stay in their original blocks.
 function hasExplicitZeroTimeout(source, format) {
+  // Escaped keys can spell timeout without the literal substring.
+  if (!source.includes('timeout') && !source.includes('\\')) {
+    return false;
+  }
   if (format === 'yml') {
     return parse(source)?.settings?.timeout === 0;
   }

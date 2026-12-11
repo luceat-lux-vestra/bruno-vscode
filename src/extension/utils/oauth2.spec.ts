@@ -888,6 +888,42 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   );
 
+  test.each([false, true])('tracks refresh invalidation by the actual storage URL (separate=%s)', async (separate) => {
+    const accessTokenUrl = 'https://auth.example.com/token';
+    const refreshTokenUrl = separate ? 'https://auth.example.com/refresh' : accessTokenUrl;
+    const previous = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+    const originalAdapter = axios.defaults.adapter;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue(undefined);
+    const adapter = vi.fn(async (config) => {
+      const refresh = String(config.data).includes('grant_type=refresh_token');
+      const response = {
+        status: 400, statusText: 'Bad Request', headers: {}, config,
+        data: Buffer.from(JSON.stringify({ error: refresh ? 'invalid_grant' : 'invalid_request' }))
+      };
+      throw new AxiosError('token exchange failed', AxiosError.ERR_BAD_REQUEST, config, undefined, response);
+    });
+    try {
+      axios.defaults.adapter = adapter;
+      const result = await getOAuth2TokenUsingClientCredentials({
+        collectionUid: 'refresh-url-test',
+        request: { oauth2: { accessTokenUrl, refreshTokenUrl, clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
+      });
+      expect(adapter).toHaveBeenCalledTimes(2);
+      expect(adapter.mock.calls[0][0].url).toBe(refreshTokenUrl);
+      expect(adapter.mock.calls[1][0].url).toBe(accessTokenUrl);
+      expect(clear).toHaveBeenCalledWith(expect.objectContaining({ url: refreshTokenUrl }));
+      expect(result).toMatchObject({ url: accessTokenUrl, credentials: null, credentialsRetained: separate, error: 'invalid_request' });
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      axios.defaults.adapter = originalAdapter;
+      read.mockRestore();
+      clear.mockRestore();
+      update.mockRestore();
+    }
+  });
+
   test.each([[true, true], [true, false], [false, false]])('keeps refresh failure distinct from fresh grant (auto-fetch=%s, fresh-success=%s)', async (autoFetchToken, freshSuccess) => {
     const previous = { access_token: 'expired', refresh_token: 'retained', expires_in: 1, created_at: 1 };
     const replacement = { access_token: 'new-access', refresh_token: 'new-refresh' };

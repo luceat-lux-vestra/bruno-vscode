@@ -347,7 +347,8 @@ const resolveStoredCredentials = async ({
           return { shouldFetch: true, credentialsRetained };
         }
 
-        return { shouldFetch: false, result: { ...refreshed, url, credentialsId } };
+        return { shouldFetch: false, result: { ...refreshed, url, credentialsId,
+          ...(!refreshed.credentials && refreshed.url !== url && { credentialsRetained: true }) } };
       } catch {
         if (autoFetchToken) {
           return { shouldFetch: true, credentialsRetained: true };

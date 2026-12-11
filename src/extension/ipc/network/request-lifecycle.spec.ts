@@ -215,6 +215,25 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
+  it.each([99, 101])('classifies a decoder failure at %dms against the original deadline', async (elapsed) => {
+    const { request } = pendingRequest();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const stream = new PassThrough();
+    const failure = new Error('decoder failed');
+    try {
+      observeOutgoingRequest(request, createRequestDeadline(100));
+      request.emit('finish');
+      const result = readResponseBody(stream, request);
+      const assertion = elapsed < 100 ? expect(result).rejects.toBe(failure)
+        : expect(result).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      clock.mockReturnValue(elapsed);
+      stream.destroy(failure);
+      await assertion;
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('rejects decoded response completion after the transport deadline', async () => {
     const { request } = pendingRequest();
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);

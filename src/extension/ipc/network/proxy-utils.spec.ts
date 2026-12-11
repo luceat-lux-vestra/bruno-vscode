@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { SocksProxyAgent } from 'socks-proxy-agent';
-import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute } from './proxy-utils';
+import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, setSystemProxySnapshotListener } from './proxy-utils';
 import { AxiosError } from 'axios';
 import http from 'http';
 import net from 'net';
@@ -176,6 +176,25 @@ describe('proxy routing using the shared requests package', () => {
       confirmNoSystemPacMock().mockResolvedValueOnce(true);
       expect((await getSystemProxyConfig()).pac_url).toBeNull();
     } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('publishes discovery failure and recovery without exposing a stale error', async () => {
+    const listener = vi.fn();
+    const discover = vi.mocked(discoverSystemProxy);
+    setSystemProxySnapshotListener(listener);
+    try {
+      vi.stubEnv('http_proxy', 'http://display-recovery.test:8080');
+      discover.mockRejectedValueOnce(new Error('discovery failed'));
+      await expect(getSystemProxyConfig()).rejects.toThrow('discovery failed');
+      expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({ discoveryError: true }));
+      discover.mockResolvedValueOnce({ source: 'system', no_proxy: 'printer' });
+      await expect(getSystemProxyConfig()).resolves.toMatchObject({ source: 'system' });
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(listener.mock.calls[1][0].discoveryError).toBeUndefined();
+    } finally {
+      setSystemProxySnapshotListener(undefined);
       vi.unstubAllEnvs();
     }
   });
