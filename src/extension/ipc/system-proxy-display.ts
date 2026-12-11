@@ -21,6 +21,6 @@ export const toSystemProxyDisplay = (config: SystemProxyConfig): SystemProxyEnvV
   https_proxy: displayEndpoint(config.https_proxy),
   no_proxy: config.no_proxy ?? undefined,
   pacConfigured: Boolean(config.pac_url?.trim()),
-  // An environment-only fallback cannot establish a confirmed OS snapshot.
-  ...(config.source === 'environment' && { discoveryError: true })
+  // Environment-only results are ambiguous, not confirmed lookup failures.
+  ...(config.discoveryError && { discoveryError: true })
 });

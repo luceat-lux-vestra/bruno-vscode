@@ -8,7 +8,7 @@ import { createHash } from 'crypto';
 import type { AxiosRequestConfig } from 'axios';
 import type { ProxyConfigInput as ProxyConfig } from '@bruno-types/app/preferences';
 import { getPacScript, invalidatePacScript } from './pac-script-cache';
-import { confirmNoSystemPac, discoverSystemProxy } from './system-proxy-discovery';
+import { confirmNoSystemPac, discoverSystemProxy, type PacProvider } from './system-proxy-discovery';
 import { createRequestDeadline, monotonicNow, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -25,6 +25,8 @@ export interface SystemProxyConfig {
   pac_url?: string | null;
   source?: string;
   windowsBypass?: boolean;
+  pacProvider?: PacProvider;
+  discoveryError?: boolean;
 }
 
 type SharedAgents = { httpAgent?: http.Agent; httpsAgent?: http.Agent };
@@ -49,7 +51,7 @@ const { getHttpHttpsAgents } = require('@usebruno/requests') as {
 const SYSTEM_PROXY_TTL_MS = 30_000;
 type SystemProxyEntry = { key: string; expiresAt: number; result: Promise<SystemProxyConfig> };
 let discovery: SystemProxyEntry | undefined;
-let knownPac: string | null | undefined;
+let knownPac: { url: string; provider: PacProvider } | undefined;
 
 const environmentProxy = (values: Array<string | undefined>, protocol: 'http' | 'https'): string | undefined => {
   const value = values.map((candidate) => candidate?.trim()).find(Boolean);
@@ -84,14 +86,13 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
     const entry: SystemProxyEntry = {
       key, expiresAt: Infinity,
       result: discoverSystemProxy().then(async (system) => {
-        // The shared resolver returns source=environment on OS lookup failure.
-        // Never interpret that fallback as confirmation that a known PAC was removed.
-        if (system.source === 'environment' && knownPac) {
-          if (!await confirmNoSystemPac()) {
+        // Windows and Linux may return lower-priority registry/environment
+        // snapshots after a failed PAC lookup. Confirm the original provider
+        // before treating any no-PAC snapshot as proof of removal.
+        const prior = knownPac;
+        if (!system.pac_url && prior && (prior.provider !== 'macos' || system.source === 'environment')) {
+          if (!await confirmNoSystemPac(prior.provider)) {
             throw new Error('System proxy discovery failed; retry to refresh PAC configuration');
-          }
-          if (discovery === entry) {
-            knownPac = null;
           }
         }
         const snapshot = {
@@ -103,8 +104,8 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
         };
         // An environment-only fallback is retryable, even without a known PAC.
         entry.expiresAt = system.source === 'environment' ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
-        if (discovery === entry && system.source !== 'environment') {
-          knownPac = system.pac_url;
+        if (discovery === entry) {
+          knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
         }
 
         return snapshot;

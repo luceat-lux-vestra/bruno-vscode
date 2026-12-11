@@ -20,6 +20,7 @@ vi.mock('./system-proxy-discovery', () => ({
 }));
 
 // Observe real worker startup and exit, without adding test hooks to production.
+const confirmNoSystemPacMock = () => vi.mocked(confirmNoSystemPac);
 const workers = vi.hoisted(() => [] as Array<{ worker: Worker; url: string; online: boolean; exited: boolean }>);
 // Block the sibling before PAC evaluation, not just before result delivery.
 const evaluationGate = vi.hoisted(() => ({ url: '', buffer: undefined as SharedArrayBuffer | undefined }));
@@ -156,12 +157,13 @@ describe('proxy routing using the shared requests package', () => {
     const discover = vi.mocked(discoverSystemProxy);
     try {
       vi.stubEnv('http_proxy', 'http://first.test:8080');
-      discover.mockResolvedValueOnce({ pac_url: 'https://pac.test/proxy.pac', source: 'system' });
+      discover.mockResolvedValueOnce({ pac_url: 'https://pac.test/proxy.pac', source: 'system', pacProvider: 'wininet' });
       expect((await getSystemProxyConfig()).pac_url).toBe('https://pac.test/proxy.pac');
       vi.stubEnv('http_proxy', 'http://next.test:8080');
       discover.mockResolvedValueOnce({ source: 'environment' });
       await expect(getSystemProxyConfig(new URL('http://example.test'))).rejects.toThrow('discovery failed');
       discover.mockResolvedValueOnce({ source: 'system', pac_url: null });
+      confirmNoSystemPacMock().mockResolvedValueOnce(true);
       expect((await getSystemProxyConfig()).pac_url).toBeNull();
     } finally {
       vi.unstubAllEnvs();
@@ -173,12 +175,15 @@ describe('proxy routing using the shared requests package', () => {
     const confirm = vi.mocked(confirmNoSystemPac);
     try {
       vi.stubEnv('http_proxy', 'http://pac-before.test:8080');
-      discover.mockResolvedValueOnce({ pac_url: 'https://pac.test/proxy.pac', source: 'system' });
+      discover.mockResolvedValueOnce({ pac_url: 'https://pac.test/proxy.pac', source: 'system', pacProvider: 'wininet' });
       expect((await getSystemProxyConfig()).pac_url).toBe('https://pac.test/proxy.pac');
       vi.stubEnv('http_proxy', 'http://pac-after.test:8080');
+      discover.mockResolvedValueOnce({ source: 'windows-system', pac_url: null });
+      await expect(getSystemProxyConfig()).rejects.toThrow('discovery failed');
       discover.mockResolvedValueOnce({ source: 'environment' });
       confirm.mockResolvedValueOnce(true);
       expect((await getSystemProxyConfig()).http_proxy).toBe('http://pac-after.test:8080');
+      expect(confirm).toHaveBeenLastCalledWith('wininet');
       discover.mockResolvedValueOnce({ source: 'environment' });
       await expect(getSystemProxyConfig()).resolves.toMatchObject({ source: 'environment' });
     } finally {

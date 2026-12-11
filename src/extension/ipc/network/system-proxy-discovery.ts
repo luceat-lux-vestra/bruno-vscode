@@ -47,47 +47,79 @@ export const confirmWindowsBypass = async (
   return matches(winHttp.match(/^\s*Bypass List\s*:\s*([^\r\n]+)/im)?.[1]);
 };
 
-/**
- * The shared resolver reports the same environment fallback on empty native
- * settings and lookup failures. Only explicit evidence from the active native
- * PAC provider can release a previously known PAC. Unknown output stays
- * retryable; never infer removal from a command failure or missing tool.
+export type PacProvider = 'wininet' | 'gnome' | 'kde' | 'macos' | 'unknown';
+
+const registryPath = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+const registryHeader = /^HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings$/i;
+const registryValue = (output: string, name: string): string | undefined => {
+  const pattern = new RegExp('^[ \\t]*' + name + '[ \\t]+REG_\\w+(?:[ \\t]+([^\\r\\n]*))?$', 'i');
+  for (const line of output.split(/\r?\n/)) {
+    const match = line.match(pattern);
+    if (match) {
+      return (match[1] || '').trim();
+    }
+  }
+
+  return undefined;
+};
+
+/** Corroborate Linux PAC provenance against the pinned resolver's provider order. */
+export const identifyPacProvider = async (
+  snapshot: SystemProxyConfig, read: ReadWindowsSetting = readWindowsSetting
+): Promise<PacProvider> => {
+  if (snapshot.source?.startsWith('windows-system')) {
+    // WinINet is the only PAC URL provider in the pinned Windows resolver.
+    return 'wininet';
+  }
+  if (snapshot.source?.startsWith('macos-system')) {
+    return 'macos';
+  }
+  if (snapshot.source?.startsWith('linux-system') && snapshot.pac_url) {
+    const [gnome, kde] = await Promise.all([
+      read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']),
+      read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'Proxy Config Script'])
+    ]);
+    const matchesGnome = gnome?.trim().replace(/^'|'$/g, '') === snapshot.pac_url;
+    const matchesKde = kde?.trim() === snapshot.pac_url;
+    if (matchesGnome && !matchesKde) {
+      return 'gnome';
+    }
+    if (matchesKde && !matchesGnome) {
+      return 'kde';
+    }
+  }
+
+  return 'unknown';
+};
+
+/** Prove that the provider of the previous PAC no longer supplies a PAC.
+ * A failed command or ambiguous provider is not evidence of removal.
+ * WinHTTP supplies manual proxies only in the pinned resolver, so its
+ * localized text is not needed to verify removal of a WinINet PAC.
  */
 export const confirmNoSystemPac = async (
-  platform = process.platform,
-  desktop = process.env.XDG_CURRENT_DESKTOP || '',
+  provider: PacProvider,
   read: ReadWindowsSetting = readWindowsSetting
 ): Promise<boolean> => {
-  if (platform === 'win32') {
-    const registry = await read('reg', [
-      'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
-    ]);
-    if (!registry || !/^\s*HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\s*$/im.test(registry) ||
-        /^\s*AutoConfigURL\s+REG_\w+\s+\S+/im.test(registry) ||
-        !/^\s*ProxyEnable\s+REG_DWORD\s+(?:0x0+|0)\s*$/im.test(registry)) {
+  if (provider === 'wininet') {
+    const registry = await read('reg', ['query', registryPath]);
+    if (!registry || !registry.split(/\r?\n/).some((line) => registryHeader.test(line.trim()))) {
       return false;
     }
-    const winHttp = await read('netsh', ['winhttp', 'show', 'proxy']);
 
-    return Boolean(winHttp && /Direct access \(no proxy server\)/i.test(winHttp));
+    return !registryValue(registry, 'AutoConfigURL');
   }
-  if (platform === 'linux') {
-    const desktops = desktop.toLowerCase().split(':');
-    const gnome = desktops.includes('gnome') || desktops.includes('unity');
-    const kde = desktops.includes('kde');
-    if (gnome && !kde) {
-      const mode = await read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']);
+  if (provider === 'gnome') {
+    const mode = await read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']);
 
-      return mode?.trim() === "'none'";
-    }
-    if (kde && !gnome) {
-      const mode = await read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'ProxyType']);
-
-      return mode?.trim() === '0';
-    }
+    return mode?.trim() === "'none'" || mode?.trim() === "'manual'";
   }
-  // macOS returns a native snapshot even with no proxy configured. Unknown
-  // platforms/desktops cannot confirm absence from an environment fallback.
+  if (provider === 'kde') {
+    const mode = await read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'ProxyType']);
+
+    return ['0', '1', '4'].includes(mode?.trim() || '');
+  }
+
   return false;
 };
 
@@ -114,6 +146,9 @@ export const discoverSystemProxy = (resolve = getSystemProxy): Promise<SystemPro
     const hasEnvironmentBypass = Object.entries(process.env).some(([key, value]) =>
       key.toLowerCase() === 'no_proxy' && Boolean(value?.trim()));
     return resolve().then(async (system) => {
+      if (system.pac_url) {
+        return { ...system, pacProvider: await identifyPacProvider(system) };
+      }
       if (process.platform !== 'win32' || hasEnvironmentBypass ||
           !system.source?.startsWith('windows-system') || !system.no_proxy || system.pac_url) {
         return system;

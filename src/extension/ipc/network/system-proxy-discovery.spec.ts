@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { confirmNoSystemPac, confirmWindowsBypass, discoverSystemProxy } from './system-proxy-discovery';
+import { confirmNoSystemPac, confirmWindowsBypass, discoverSystemProxy, identifyPacProvider } from './system-proxy-discovery';
 
 describe('system proxy discovery environment boundary', () => {
   it('normalizes blank overrides only during the synchronous shared capture', async () => {
@@ -40,19 +40,25 @@ describe('Windows bypass provenance', () => {
 });
 
 describe('confirmed PAC removal', () => {
-  it('requires explicit Windows registry and WinHTTP evidence', async () => {
-    const disabled = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0';
-    const direct = 'Current WinHTTP proxy settings:\n    Direct access (no proxy server).';
-    await expect(confirmNoSystemPac('win32', '', async (command) => command === 'reg' ? disabled : direct)).resolves.toBe(true);
-    await expect(confirmNoSystemPac('win32', '', async (command) => command === 'reg' ? disabled : undefined)).resolves.toBe(false);
-    await expect(confirmNoSystemPac('win32', '', async (command) => command === 'reg' ? disabled + '\n    AutoConfigURL    REG_SZ    http://example.test/pac' : direct)).resolves.toBe(false);
+  it('confirms only the WinINet PAC setting, independently of localized WinHTTP output', async () => {
+    const header = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+    const disabled = header + '\n    AutoConfigURL    REG_SZ    \n    ProxyEnable    REG_DWORD    0x0';
+    await expect(confirmNoSystemPac('wininet', async () => disabled)).resolves.toBe(true);
+    await expect(confirmNoSystemPac('wininet', async () => header + '\n    AutoConfigURL    REG_SZ    http://example.test/pac')).resolves.toBe(false);
+    await expect(confirmNoSystemPac('wininet', async () => undefined)).resolves.toBe(false);
+    await expect(confirmNoSystemPac('wininet', async () => 'unrecognized output')).resolves.toBe(false);
   });
 
-  it('requires an explicit disabled mode on a recognized Linux desktop', async () => {
-    await expect(confirmNoSystemPac('linux', 'ubuntu:GNOME', async () => "'none'")).resolves.toBe(true);
-    await expect(confirmNoSystemPac('linux', 'KDE', async () => '0')).resolves.toBe(true);
-    await expect(confirmNoSystemPac('linux', 'GNOME', async () => "'auto'")).resolves.toBe(false);
-    await expect(confirmNoSystemPac('linux', 'GNOME', async () => undefined)).resolves.toBe(false);
-    await expect(confirmNoSystemPac('linux', '', async () => "'none'")).resolves.toBe(false);
+  it('confirms the known Linux provider without relying on desktop environment variables', async () => {
+    const source = { source: 'linux-system', pac_url: 'http://example.test/pac' };
+    await expect(identifyPacProvider(source, async (command) =>
+      command === 'gsettings' ? "'http://example.test/pac'" : undefined)).resolves.toBe('gnome');
+    await expect(identifyPacProvider(source, async (command) =>
+      command === 'kreadconfig5' ? 'http://example.test/pac' : undefined)).resolves.toBe('kde');
+    await expect(confirmNoSystemPac('gnome', async () => "'none'")).resolves.toBe(true);
+    await expect(confirmNoSystemPac('kde', async () => '0')).resolves.toBe(true);
+    await expect(confirmNoSystemPac('gnome', async () => "'auto'")).resolves.toBe(false);
+    await expect(confirmNoSystemPac('gnome', async () => undefined)).resolves.toBe(false);
+    await expect(confirmNoSystemPac('unknown', async () => "'none'")).resolves.toBe(false);
   });
 });

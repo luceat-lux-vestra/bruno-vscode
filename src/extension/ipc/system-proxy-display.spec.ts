@@ -29,8 +29,11 @@ describe('system proxy display payload', () => {
     });
   });
 
-  it('reports an unconfirmed OS lookup while preserving environment endpoints', () => {
+  it('distinguishes an ambiguous environment fallback from an actual lookup error', () => {
     expect(toSystemProxyDisplay({ source: 'environment', http_proxy: 'http://proxy.example:8080' }))
+      .toMatchObject({ http_proxy: 'http://proxy.example:8080' });
+    expect(toSystemProxyDisplay({ source: 'environment' }).discoveryError).toBeUndefined();
+    expect(toSystemProxyDisplay({ source: 'environment', discoveryError: true, http_proxy: 'http://proxy.example:8080' }))
       .toMatchObject({ discoveryError: true, http_proxy: 'http://proxy.example:8080' });
     expect(toSystemProxyDisplay({ source: 'system' }).discoveryError).toBeUndefined();
   });
