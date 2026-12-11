@@ -144,6 +144,15 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
     if (!entry) {
       return false;
     }
+    if (windowsBypass) {
+      const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(entry);
+      if (scheme) {
+        if (scheme[1].toLowerCase() + ':' !== target.protocol) {
+          return false;
+        }
+        entry = entry.slice(scheme[0].length);
+      }
+    }
     if (entry === '*') {
       return true;
     }

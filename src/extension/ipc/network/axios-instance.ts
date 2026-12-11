@@ -467,6 +467,8 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         // Drain only a fully received response; a partial redirect must not
         // retain its socket or deadline while the next hop runs.
         if (previousBody instanceof Readable) {
+          // This redirect discards the body, including any decoder failure.
+          previousBody.on('error', () => {});
           if (!unfinishedUpload && previousRequest instanceof http.ClientRequest && (previousRequest as http.ClientRequest & { res?: http.IncomingMessage }).res?.complete) {
             previousBody.resume();
           } else {

@@ -242,6 +242,29 @@ describe('axios-instance network log', () => {
     }
   }, 8000);
 
+  it('follows a redirect even when its discarded compressed body is invalid', async () => {
+    const local = http.createServer((req, res) => {
+      if (req.url === '/start') {
+        const body = Buffer.from('not a gzip stream');
+        res.writeHead(302, { Location: '/next', 'Content-Encoding': 'gzip', 'Content-Length': body.length });
+        res.end(body);
+      } else {
+        res.end('ok');
+      }
+    });
+    const instance = createAxiosInstance({ proxyMode: 'off' });
+    try {
+      local.listen(0, '127.0.0.1');
+      await once(local, 'listening');
+      const response = await instance.get('http://127.0.0.1:' + (local.address() as net.AddressInfo).port + '/start', { timeout: 2000 });
+      expect((await readResponseBody(response.data, response.request)).toString()).toBe('ok');
+    } finally {
+      instance.dispose();
+      local.closeAllConnections?.();
+      if (local.listening) await new Promise<void>((resolve) => local.close(() => resolve()));
+    }
+  });
+
   it('logs the method change of a redirect that was already a GET', async () => {
     const timeline: NetworkLogEntry[] = [];
     const instance = createAxiosInstance({ timeline });

@@ -277,6 +277,19 @@ describe('proxy routing using the shared requests package', () => {
     expect((await resolveProxyRoute(new URL('http://192.168.1.10/'), 'system', undefined, { ...ipSystem, windowsBypass: false })).kind).toBe('proxy');
   });
 
+  it.each([
+    ['https://printer1/', 'https://printer*', true],
+    ['http://printer1/', 'https://printer*', false],
+    ['https://192.168.1.10/', 'https://192.168.0.0/16', true],
+    ['http://192.168.1.10/', 'https://192.168.0.0/16', false],
+    ['https://printer1:8443/', 'https://printer*:8443', true],
+    ['https://printer1/', 'https://printer*:8443', false]
+  ])('honors native Windows bypass scheme and port: %s / %s', async (target, bypass, direct) => {
+    const system = { http_proxy: 'http://proxy.test:8080', https_proxy: 'http://proxy.test:8080', no_proxy: String(bypass) };
+    expect((await resolveProxyRoute(new URL(String(target)), 'system', undefined, { ...system, windowsBypass: true })).kind).toBe(direct ? 'direct' : 'proxy');
+    expect((await resolveProxyRoute(new URL(String(target)), 'system', undefined, { ...system, windowsBypass: false })).kind).toBe('proxy');
+  });
+
   it('distinguishes no system route from explicit direct routing', async () => {
     const target = new URL('https://example.test');
     expect(await resolveProxyRoute(target, 'system', undefined, {})).toEqual({ kind: 'vscode-managed' });

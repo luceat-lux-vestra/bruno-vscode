@@ -57,7 +57,9 @@ const expandOauthEntry = (entry: TimelineDisplayEntry, paired?: number): Timelin
   const calls = debugInfo.length ? [...debugInfo] : error ? [{
     request: { url: entry.data?.url || '' }, response: { status: '-' }
   }] : [];
-  if (calls.length === 0) return [];
+  if (calls.length === 0) {
+    return [];
+  }
   if (error) {
     const last = calls[calls.length - 1];
     const response = (last.response && typeof last.response === 'object' ? last.response : {}) as Record<string, unknown>;

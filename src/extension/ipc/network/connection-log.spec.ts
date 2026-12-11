@@ -266,6 +266,7 @@ describe('logConnection', () => {
       agent = createRequestAgent(new URL('http://api.example.com/x'),
         new URL('https://127.0.0.1:' + port), { rejectUnauthorized: false });
       const hostRequest = vi.spyOn(http, 'request');
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
       try {
         const transport = createConnectionLoggingTransport({
           log: recorder.log, proxyModeMessage: 'Proxy mode: on', useExplicitAgent: true,
@@ -280,6 +281,11 @@ describe('logConnection', () => {
             response.resume();
           });
           request.on('error', reject);
+          watchdog = setTimeout(() => {
+            const error = new Error('HTTPS proxy request did not settle');
+            reject(error);
+            request.destroy(error);
+          }, 2000);
           request.end();
         });
         expect(hostRequest).not.toHaveBeenCalled();
@@ -290,6 +296,7 @@ describe('logConnection', () => {
         expect(recorder.messages()).toContain('SSL validation: disabled');
         expect(recorder.messages().some((message) => /^SSL connection using TLS/.test(message))).toBe(true);
       } finally {
+        clearTimeout(watchdog);
         hostRequest.mockRestore();
       }
     } finally {

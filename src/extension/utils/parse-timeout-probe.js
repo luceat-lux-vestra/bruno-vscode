@@ -11,7 +11,9 @@ function hasExplicitZeroTimeout(source, format) {
     return false;
   }
   if (format === 'yml') {
-    return parse(source)?.settings?.timeout === 0;
+    // Recovery only runs when filestore already normalized the value to zero.
+    // An explicitly supplied scalar (including a quoted zero) is not omission.
+    return Object.prototype.hasOwnProperty.call(parse(source)?.settings ?? {}, 'timeout');
   }
   const probeSource = source.replace(/\b(meta|settings)(?=[ \t]*\{)/g,
     (_match, tag) => tag === 'settings' ? 'meta' : 'app');

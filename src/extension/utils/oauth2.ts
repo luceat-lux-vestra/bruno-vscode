@@ -344,6 +344,7 @@ const resolveStoredCredentials = async ({
         if (!refreshed.credentials && autoFetchToken) {
           // A separate refresh URL may invalidate only its own storage entry.
           const credentialsRetained = refreshed.url === url ? refreshed.credentialsRetained : true;
+
           return { shouldFetch: true, credentialsRetained };
         }
 
@@ -359,11 +360,13 @@ const resolveStoredCredentials = async ({
     } else if (autoRefreshToken && !storedCredentials.refresh_token) {
       if (autoFetchToken) {
         clearOauth2Credentials({ collectionUid, url, credentialsId });
+
         return { shouldFetch: true, credentialsRetained: false };
       }
       return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
     } else if (!autoRefreshToken && autoFetchToken) {
       clearOauth2Credentials({ collectionUid, url, credentialsId });
+
       return { shouldFetch: true, credentialsRetained: false };
     }
     // No auto-refresh, no auto-fetch: return expired token
