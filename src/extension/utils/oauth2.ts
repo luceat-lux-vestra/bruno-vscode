@@ -353,12 +353,12 @@ const resolveStoredCredentials = async ({
     } else if (autoRefreshToken && !storedCredentials.refresh_token) {
       if (autoFetchToken) {
         clearOauth2Credentials({ collectionUid, url, credentialsId });
-        return { shouldFetch: true };
+        return { shouldFetch: true, credentialsRetained: false };
       }
       return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
     } else if (!autoRefreshToken && autoFetchToken) {
       clearOauth2Credentials({ collectionUid, url, credentialsId });
-      return { shouldFetch: true };
+      return { shouldFetch: true, credentialsRetained: false };
     }
     // No auto-refresh, no auto-fetch: return expired token
     return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
@@ -389,10 +389,10 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   const url = oAuth.accessTokenUrl;
 
   if (!url) {
-    return { error: 'Access Token URL is required for OAuth2 client credentials flow', credentials: null, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Access Token URL is required for OAuth2 client credentials flow', credentials: null, credentialsRetained: true, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!clientId) {
-    return { error: 'Client ID is required for OAuth2 client credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Client ID is required for OAuth2 client credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
 
   const resolved = await resolveStoredCredentials({
@@ -428,7 +428,7 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   }
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
     ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
-    ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
+    ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
 };
 
 export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
@@ -453,16 +453,16 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   const url = oAuth.accessTokenUrl;
 
   if (!url) {
-    return { error: 'Access Token URL is required for OAuth2 password credentials flow', credentials: null, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Access Token URL is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!username) {
-    return { error: 'Username is required for OAuth2 password credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Username is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!password) {
-    return { error: 'Password is required for OAuth2 password credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Password is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!clientId) {
-    return { error: 'Client ID is required for OAuth2 password credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Client ID is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
 
   const resolved = await resolveStoredCredentials({
@@ -502,7 +502,7 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   }
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
     ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
-    ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
+    ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
 };
 
 
@@ -532,13 +532,13 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   const url = oAuth.accessTokenUrl;
 
   if (!authorizationUrl) {
-    return { error: 'Authorization URL is required for OAuth2 authorization code flow', credentials: null, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Authorization URL is required for OAuth2 authorization code flow', credentials: null, credentialsRetained: true, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!url) {
-    return { error: 'Access Token URL is required for OAuth2 authorization code flow', credentials: null, url: authorizationUrl, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Access Token URL is required for OAuth2 authorization code flow', credentials: null, credentialsRetained: true, url: authorizationUrl, credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!clientId) {
-    return { error: 'Client ID is required for OAuth2 authorization code flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Client ID is required for OAuth2 authorization code flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
 
   const resolved = await resolveStoredCredentials({
@@ -579,7 +579,7 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   }
 
   if (!authResult.authorizationCode) {
-    return { error: 'No authorization code received', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid, credentialsRetained: resolved.credentialsRetained, debugInfo };
+    return { error: 'No authorization code received', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid, credentialsRetained: resolved.credentialsRetained !== false, debugInfo };
   }
 
   // Exchange authorization code for token
@@ -612,7 +612,7 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   }
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
     ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
-    ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
+    ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
 };
 
 
@@ -636,10 +636,11 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
   const effectiveCallbackUrl = BRUNO_OAUTH2_CALLBACK_URL;
 
   if (!authorizationUrl) {
-    return { error: 'Authorization URL is required for OAuth2 implicit flow', credentials: null, url: authorizationUrl || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Authorization URL is required for OAuth2 implicit flow', credentials: null, credentialsRetained: true, url: authorizationUrl || '', credentialsId: credentialsId || 'default', collectionUid };
   }
 
   // Check stored credentials
+  let credentialsRetained = true;
   if (!forceFetch) {
     const stored = getStoredOauth2Credentials({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' });
     if (stored) {
@@ -649,6 +650,7 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
       // Expired — implicit flow has no refresh tokens
       if (autoFetchToken) {
         clearOauth2Credentials({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' });
+        credentialsRetained = false;
       } else {
         return { collectionUid, url: authorizationUrl, credentials: stored, credentialsId: credentialsId || 'default' };
       }
@@ -668,7 +670,7 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
   });
 
   if (!authResult.implicitTokens?.access_token) {
-    return { error: 'No access token received from authorization server', credentials: null, url: authorizationUrl, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'No access token received from authorization server', credentials: null, credentialsRetained, url: authorizationUrl, credentialsId: credentialsId || 'default', collectionUid };
   }
 
   const credentials: Record<string, unknown> = {
@@ -695,13 +697,13 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   const url = oAuth.refreshTokenUrl || oAuth.accessTokenUrl;
 
   if (!url) {
-    return { collectionUid, url: '', credentials: null, credentialsId: credentialsId || 'default' };
+    return { collectionUid, url: '', credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: true, error: 'Token URL is required for OAuth2 refresh' };
   }
 
   const credentials = getStoredOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
   if (!credentials?.refresh_token) {
     clearOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
-    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default' };
+    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: false };
   }
 
   const requestConfig = buildBaseRequestConfig(url);
@@ -734,7 +736,8 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
       clearOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
     }
 
-    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained, debugInfo };
+    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained,
+      error: typeof newCredentials?.error_description === 'string' ? newCredentials.error_description : typeof newCredentials?.error === 'string' ? newCredentials.error : 'OAuth2 token refresh failed', debugInfo };
   }
 
   persistOauth2Credentials({ collectionUid, url, credentials: newCredentials, credentialsId: credentialsId || 'default' });

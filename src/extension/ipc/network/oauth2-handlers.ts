@@ -258,12 +258,13 @@ export async function applyOAuth2ToRequest(
   const effectiveCredentialsId = credentialsId || 'default';
 
   if (!grantType) return;
-  // For implicit flow, url may be empty (uses authorizationUrl instead)
-  if (!url && grantType !== 'implicit') return;
-
   let result: OAuth2TokenResult | null = null;
 
-  if (grantType === 'client_credentials' || grantType === 'password') {
+  // A missing URL is a configuration diagnostic, not a credential revocation.
+  if (!url && grantType !== 'implicit') {
+    result = { collectionUid, url, credentialsId: effectiveCredentialsId, credentials: null,
+      credentialsRetained: true, error: 'Access Token URL is required for OAuth2' };
+  } else if (grantType === 'client_credentials' || grantType === 'password') {
     const stored = getStoredOauth2Credentials({ collectionUid, url, credentialsId: effectiveCredentialsId });
 
     if (stored && !isTokenExpired(stored)) {

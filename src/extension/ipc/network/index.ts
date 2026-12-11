@@ -1293,8 +1293,11 @@ const registerNetworkIpc = (): void => {
           folderUid: oauth2Credentials.folderUid ?? null,
           url: oauth2Credentials.url,
           credentialsId: oauth2Credentials.credentialsId,
-          credentials: oauth2Credentials.credentials,
-          credentialsRetained: oauth2Credentials.credentialsRetained,
+          // Only an explicit invalidation or a new credential changes the entry.
+          ...(oauth2Credentials.credentials || oauth2Credentials.credentialsRetained === false
+            ? { credentials: oauth2Credentials.credentials } : {}),
+          credentialsRetained: oauth2Credentials.credentialsRetained ?? !oauth2Credentials.credentials,
+          error: oauth2Credentials.error,
           debugInfo: oauth2Credentials.debugInfo
         });
       }

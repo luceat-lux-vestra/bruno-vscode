@@ -810,6 +810,26 @@ describe('OAuth2 token upload lifecycle', () => {
   }, 10000);
 });
 
+describe('OAuth2 validation failures', () => {
+  test.each([
+    ['client credentials', getOAuth2TokenUsingClientCredentials, { accessTokenUrl: 'https://token.test' }, 'Client ID'],
+    ['password credentials', getOAuth2TokenUsingPasswordCredentials, { accessTokenUrl: 'https://token.test', clientId: 'client' }, 'Username']
+  ] as const)('preserves existing credentials on %s validation failure', async (_label, fetchToken, oauth2, missing) => {
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection');
+    const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection');
+    try {
+      const result = await fetchToken({ request: { oauth2 }, collectionUid: 'validation-test', forceFetch: true });
+      expect(result).toMatchObject({ credentials: null, credentialsRetained: true, error: expect.stringContaining(missing) });
+      expect(result.debugInfo).toBeUndefined();
+      expect(clear).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      clear.mockRestore();
+      update.mockRestore();
+    }
+  });
+});
+
 describe('OAuth2 refresh credential lifecycle', () => {
   test.each(['timeout', 'temporarily_unavailable', 'invalid_grant', 'success'] as const)(
     'handles refresh outcome %s without discarding credentials on transient failure', async (outcome) => {

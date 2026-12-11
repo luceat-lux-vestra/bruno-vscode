@@ -2887,6 +2887,7 @@ export const fetchOauth2Credentials = (payload: FetchOauth2CredentialsPayload): 
           collectionAddOauth2CredentialsByUrl({
             credentials,
             credentialsRetained,
+            error,
             url,
             collectionUid,
             credentialsId,
@@ -2928,11 +2929,12 @@ export const refreshOauth2Credentials = (payload: FetchOauth2CredentialsPayload)
   return new Promise((resolve, reject) => {
     window.ipcRenderer
       .invoke('renderer:refresh-oauth2-credentials', { itemUid, request, collection })
-      .then(({ credentials, url, collectionUid, debugInfo, credentialsId, credentialsRetained }: OAuth2TokenResult) => {
+      .then(({ credentials, url, collectionUid, debugInfo, credentialsId, credentialsRetained, error }: OAuth2TokenResult) => {
         dispatch(
           collectionAddOauth2CredentialsByUrl({
             credentials,
             credentialsRetained,
+            error,
             url,
             collectionUid,
             credentialsId,

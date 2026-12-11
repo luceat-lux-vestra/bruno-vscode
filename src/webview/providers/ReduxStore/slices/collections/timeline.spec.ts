@@ -269,6 +269,25 @@ describe('collectionAddOauth2CredentialsByUrl', () => {
     expect(refreshed.collections[0].oauth2Credentials[0].credentials).toEqual({ access_token: 'new' });
   });
 
+  test('preserves stored credentials and records diagnostics without a token exchange', () => {
+    const state = makeState([makeItem('req-1')]);
+    const payload = { collectionUid: 'col-1', itemUid: 'req-1', url: 'http://token', credentialsId: 'default' };
+    const saved = collectionsReducer(state, collectionAddOauth2CredentialsByUrl({
+      ...payload, credentials: { access_token: 'existing' }
+    }));
+    const failed = collectionsReducer(saved, collectionAddOauth2CredentialsByUrl({
+      ...payload, credentials: null, credentialsRetained: true, error: 'Client ID is required'
+    }));
+    expect(failed.collections[0].oauth2Credentials).toEqual(saved.collections[0].oauth2Credentials);
+    expect(failed.collections[0].timeline[0].data).toMatchObject({
+      debugInfo: [], error: 'Client ID is required', url: payload.url
+    });
+    const invalidated = collectionsReducer(failed, collectionAddOauth2CredentialsByUrl({
+      ...payload, credentials: null, credentialsRetained: false, error: 'invalid_grant'
+    }));
+    expect(invalidated.collections[0].oauth2Credentials[0].credentials).toBeNull();
+  });
+
   test('adds no entry when there is no debug info', () => {
     const state = makeState([makeItem('req-1')]);
 
