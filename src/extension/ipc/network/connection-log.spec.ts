@@ -522,11 +522,14 @@ describe('logConnection', () => {
 
     try {
       transport.request({ protocol: 'http:', host: 'slow.invalid', port: 80, path: '/' });
-      vi.advanceTimersByTime(2_000);
+      vi.advanceTimersByTime(999);
+      expect(responded.destroy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
 
       if (complete) {
         expect(responded.destroy).not.toHaveBeenCalled();
       } else {
+        expect(responded.destroy).toHaveBeenCalledTimes(1);
         expect(responded.destroy).toHaveBeenCalledWith(expect.objectContaining({ code: AxiosError.ECONNABORTED }));
       }
     } finally {

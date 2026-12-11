@@ -134,6 +134,19 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   // Hash the key so credentials in a PAC URL are not retained in cache keys.
   const key = createHash('sha256').update(JSON.stringify([source, trust])).digest('hex');
   const now = monotonicNow();
+  // A cached promise may still be pending when its native read's budget has
+  // elapsed (before the deadline timer or eviction continuation runs).
+  try {
+    const url = new URL(source);
+    if (url.protocol === 'file:') {
+      const reservation = localReads.get(fileURLToPath(url));
+      if (reservation && now >= reservation.expiresAt) {
+        return Promise.reject(new PacLoaderBusyError());
+      }
+    }
+  } catch {
+    // Invalid file URLs use the existing download-failure handling below.
+  }
   const cached = cache.get(key);
   if (cached && cached.expiresAt > now) {
     return cached.script;

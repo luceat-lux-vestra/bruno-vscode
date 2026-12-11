@@ -468,26 +468,25 @@ describe('axios-instance connection log', () => {
     });
     const instance = createAxiosInstance({ proxyMode: 'off' });
     const defaultAgent = instance.defaults.httpsAgent as https.Agent;
-    const destroyDefault = vi.spyOn(defaultAgent, 'destroy');
+    const destroy = vi.spyOn(http.Agent.prototype, 'destroy');
     try {
       local.listen(0, '127.0.0.1');
       await once(local, 'listening');
       const origin = 'http://127.0.0.1:' + (local.address() as { port: number }).port;
       const response = await instance.get(origin + '/redirect');
       const agent = response.config.httpAgent as http.Agent;
-      const destroy = vi.spyOn(agent, 'destroy');
       const chunks: Buffer[] = [];
       for await (const chunk of response.data as Readable) chunks.push(Buffer.from(chunk));
       expect(Buffer.concat(chunks).toString()).toBe('body');
-      expect(destroy).not.toHaveBeenCalled();
-      expect(destroyDefault).not.toHaveBeenCalled();
+      expect(destroy.mock.contexts).not.toContain(agent);
+      expect(destroy.mock.contexts).not.toContain(defaultAgent);
       instance.dispose();
-      expect(destroy).toHaveBeenCalledTimes(1);
-      expect(destroyDefault).toHaveBeenCalledTimes(1);
+      expect(destroy.mock.contexts.filter((context) => context === agent)).toHaveLength(1);
+      expect(destroy.mock.contexts.filter((context) => context === defaultAgent)).toHaveLength(1);
       await vi.waitFor(() => expect(connections.size).toBe(0));
     } finally {
       instance.dispose();
-      destroyDefault.mockRestore();
+      destroy.mockRestore();
       local.closeAllConnections();
       await new Promise<void>((resolve) => local.close(() => resolve()));
     }
@@ -1722,9 +1721,14 @@ describe('axios-instance connection log', () => {
           auth: { username, password } }
       });
       for (const url of ['http://example.test/', 'https://example.test/']) {
-        const response = await instance.request({ url, method: 'post', data: 'test-body', timeout: 2000, validateStatus: () => true });
-        (response.data as Readable).resume();
-        expect(response.status).toBe(url.startsWith('https:') ? 407 : 200);
+        const pending = instance.request({ url, method: 'post', data: 'test-body', timeout: 2000, validateStatus: () => true });
+        if (url.startsWith('https:')) {
+          await expect(pending).rejects.toMatchObject({ code: 'EPROXYCONNECT', message: 'Proxy CONNECT rejected (HTTP 407)' });
+        } else {
+          const response = await pending;
+          (response.data as Readable).resume();
+          expect(response.status).toBe(200);
+        }
       }
       expect(observed).toEqual([credential, credential]);
       const output = messages.join('\n');

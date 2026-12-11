@@ -175,6 +175,9 @@ export const normalizeResponseBodyError = (request: unknown, error: unknown): un
 export const readResponseBody = async (stream: Readable, request: unknown, signal?: RequestSignal): Promise<Buffer> => {
   const chunks: Buffer[] = [];
   const cancellation = new CanceledError();
+  const deadline = request instanceof ClientRequest ? outgoingDeadlines.get(request) : undefined;
+  let timeout: AxiosError | undefined;
+  let clearDecodedDeadline: (() => void) | undefined;
   let canceled = false;
   const abort = () => {
     if (stream.readableEnded) {
@@ -188,7 +191,10 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   };
   // Sample decoded completion at the stream's end, not a later continuation.
   let decodedAt: number | undefined = stream.readableEnded ? monotonicNow() : undefined;
-  const onEnd = () => { decodedAt = monotonicNow(); };
+  const onEnd = () => {
+    decodedAt = monotonicNow();
+    clearDecodedDeadline?.();
+  };
   stream.once('end', onEnd);
   // Attach the iterator before destruction so its error handler owns abort.
   const reading = (async () => {
@@ -201,13 +207,29 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     if (signal?.aborted) {
       abort();
     }
+    if (deadline && decodedAt === undefined && !canceled) {
+      clearDecodedDeadline = scheduleRequestDeadline(deadline, () => {
+        if (decodedAt !== undefined || canceled) {
+          return;
+        }
+        timeout = requestTimeoutError(deadline.timeout, deadline.policy);
+        stream.destroy(timeout);
+        if (request instanceof ClientRequest && !request.destroyed && !request.writableFinished) {
+          request.destroy(timeout);
+        }
+      });
+    }
     await reading;
+    if (timeout) {
+      throw timeout;
+    }
     if (canceled) {
       throw cancellation;
     }
   } catch (error) {
-    throw canceled ? cancellation : normalizeResponseBodyError(request, error);
+    throw timeout ?? (canceled ? cancellation : normalizeResponseBodyError(request, error));
   } finally {
+    clearDecodedDeadline?.();
     signal?.removeEventListener?.('abort', abort);
     stream.off('end', onEnd);
   }
@@ -217,7 +239,6 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     throw lateResponse;
   }
 
-  const deadline = request instanceof ClientRequest ? outgoingDeadlines.get(request) : undefined;
   if (deadline && (decodedAt ?? monotonicNow()) >= deadline.expiresAt) {
     throw requestTimeoutError(deadline.timeout, deadline.policy);
   }

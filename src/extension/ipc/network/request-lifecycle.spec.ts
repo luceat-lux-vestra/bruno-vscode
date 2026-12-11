@@ -175,6 +175,46 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
+  it('keeps a decoded stream bounded even after the raw response ends', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const { request } = pendingRequest();
+      const deadline = createRequestDeadline(100);
+      observeOutgoingRequest(request, deadline);
+      request.emit('finish');
+      recordResponseCompletion(request, deadline);
+      const stream = new PassThrough();
+      const body = readResponseBody(stream, request);
+      const assertion = expect(body).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      await vi.advanceTimersByTimeAsync(99);
+      expect(stream.destroyed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+      expect(stream.destroyed).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves an in-budget decoded end even if the continuation runs late', async () => {
+    const { request } = pendingRequest();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const deadline = createRequestDeadline(100);
+      observeOutgoingRequest(request, deadline);
+      request.emit('finish');
+      const stream = new PassThrough();
+      const result = readResponseBody(stream, request);
+      stream.once('end', () => { clock.mockReturnValue(101); });
+      clock.mockReturnValue(99);
+      stream.end('decoded');
+      await expect(result).resolves.toEqual(Buffer.from('decoded'));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('rejects decoded response completion after the transport deadline', async () => {
     const { request } = pendingRequest();
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);

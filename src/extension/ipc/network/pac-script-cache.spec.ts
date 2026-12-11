@@ -202,6 +202,15 @@ describe('PAC download cache', () => {
       const pending = getPacScript(pathToFileURL(join(tmpdir(), 'bruno-stalled-read.pac')).href, {});
       await vi.advanceTimersByTimeAsync(0);
       expect(read).toHaveBeenCalledTimes(1);
+      // Advance the monotonic clock without running the deadline timer: the
+      // existing cache entry must not override its expired reservation.
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(5001);
+      try {
+        await expect(getPacScript(pathToFileURL(join(tmpdir(), 'bruno-stalled-read.pac')).href, {}))
+          .rejects.toBeInstanceOf(PacLoaderBusyError);
+      } finally {
+        clock.mockRestore();
+      }
       await vi.advanceTimersByTimeAsync(5000);
       await expect(pending).resolves.toBeUndefined();
       expect(close).not.toHaveBeenCalled();

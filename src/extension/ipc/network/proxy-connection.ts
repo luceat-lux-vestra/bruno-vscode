@@ -199,7 +199,7 @@ const connectHttpTunnel = async (
     agent.emit('proxyConnect', connect, request);
     signal.throwIfAborted();
 
-    if (response.statusCode === 200) {
+    if (response.statusCode >= 200 && response.statusCode < 300) {
       if (head.length) {
         socket.unshift(head);
       }
@@ -217,31 +217,10 @@ const connectHttpTunnel = async (
       }
       request.once('socket', (assigned: net.Socket) => assigned.resume());
     } else {
-      // Replay only a fully buffered, explicitly framed rejection. A partial
-      // or close-delimited response cannot be reconstructed from CONNECT head.
-      // Report the proxy status as a connection error instead of exposing a
-      // truncated response or sending destination headers to the proxy.
-      const length = response.headers['content-length'];
-      if (response.headers['transfer-encoding'] || typeof length !== 'string' ||
-          !/^\d+$/.test(length) || Number(length) !== head.length) {
-        throw Object.assign(new Error(`Proxy CONNECT rejected (HTTP ${response.statusCode})`), {
-          code: 'EPROXYCONNECT', status: response.statusCode
-        });
-      }
-      // Preserve complete framed rejection responses without sending the
-      // destination request (including auth) on the rejected proxy socket.
-      const lines = ['HTTP/' + response.httpVersion + ' ' + response.statusCode + ' ' + (response.statusMessage || '')];
-      for (let i = 0; i < response.rawHeaders.length; i += 2) {
-        lines.push(response.rawHeaders[i] + ': ' + response.rawHeaders[i + 1]);
-      }
-      const buffered = Buffer.concat([Buffer.from(lines.join('\r\n') + '\r\n\r\n', 'latin1'), head]);
-      socket.destroy();
-      const fakeSocket = new net.Socket({ writable: false });
-      fakeSocket.readable = true;
-      handoff = fakeSocket;
-      request.once('socket', (assigned: net.Socket) => {
-        assigned.push(buffered);
-        assigned.push(null);
+      // CONNECT responses belong to the proxy, not the destination. Never
+      // replay their cookies, redirects or body through the destination adapter.
+      throw Object.assign(new Error(`Proxy CONNECT rejected (HTTP ${response.statusCode})`), {
+        code: 'EPROXYCONNECT', status: response.statusCode
       });
     }
     signal.throwIfAborted();
