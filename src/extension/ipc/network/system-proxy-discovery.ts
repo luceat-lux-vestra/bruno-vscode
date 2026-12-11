@@ -7,11 +7,12 @@ const { getSystemProxy } = require('@usebruno/requests') as {
   getSystemProxy: () => Promise<SystemProxyConfig>;
 };
 
-type ReadWindowsSetting = (command: string, args: string[]) => Promise<string | undefined>;
+// null = executable proven absent; undefined = unsuccessful lookup (including timeout).
+type ReadWindowsSetting = (command: string, args: string[]) => Promise<string | null | undefined>;
 const readWindowsSetting: ReadWindowsSetting = (command, args) =>
   new Promise((resolve) => {
     execFile(command, args, { timeout: 1500, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
-      resolve(error ? undefined : stdout);
+      resolve(error ? (error.code === 'ENOENT' ? null : undefined) : stdout);
     });
   });
 
@@ -27,7 +28,7 @@ export const confirmWindowsBypass = async (
   bypass: string,
   read: ReadWindowsSetting = readWindowsSetting
 ): Promise<boolean> => {
-  const matches = (value?: string): boolean =>
+  const matches = (value?: string | null): boolean =>
     !!value && normalizeBypass(value) === normalizeBypass(bypass);
   const registry = await read('reg', [
     'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
@@ -78,20 +79,21 @@ export const identifyPacProvider = async (
     const [gnomeMode, gnome, kdeMode, kde] = await Promise.all([
       read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']),
       read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']),
-      read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'ProxyType']),
+      read('kreadconfig5', ['--default', '0', '--group', 'Proxy Settings', '--key', 'ProxyType']),
       read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'Proxy Config Script'])
     ]);
     const matchesGnome = gnomeMode?.trim() === "'auto'" && gnome?.trim().replace(/^'|'$/g, '') === snapshot.pac_url;
     const matchesKde = kdeMode?.trim() === '2' && kde?.trim() === snapshot.pac_url;
-    if (matchesGnome && matchesKde) {
-      return 'gnome+kde';
-    }
-    if (matchesGnome && !matchesKde) {
+    // A missing executable rules a provider out. An unsuccessful read
+    // does not. GNOME takes precedence in the shared resolver; KDE is only
+    // certain when GNOME is confirmed inactive or absent.
+    if (matchesGnome && (kdeMode === null || ['0', '1', '4'].includes(kdeMode?.trim() || ''))) {
       return 'gnome';
     }
-    if (matchesKde && !matchesGnome) {
+    if (matchesKde && (gnomeMode === null || gnomeMode?.trim() === "'none'" || gnomeMode?.trim() === "'manual'")) {
       return 'kde';
     }
+    return 'gnome+kde';
   }
 
   return 'unknown';
@@ -120,19 +122,25 @@ export const confirmNoSystemPac = async (
   }
   if (provider === 'gnome') {
     const mode = await read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']);
+    if (mode === null) {
+      return true;
+    }
     if (mode?.trim() === "'auto'") {
       const url = await read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']);
-      return url !== undefined && url.trim() === "''";
+      return typeof url === 'string' && url.trim() === "''";
     }
 
     return mode?.trim() === "'none'" || mode?.trim() === "'manual'";
   }
   if (provider === 'kde') {
-    const mode = await read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'ProxyType']);
+    const mode = await read('kreadconfig5', ['--default', '0', '--group', 'Proxy Settings', '--key', 'ProxyType']);
 
+    if (mode === null) {
+      return true;
+    }
     if (mode?.trim() === '2') {
       const url = await read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'Proxy Config Script']);
-      return url !== undefined && url.trim() === '';
+      return typeof url === 'string' && url.trim() === '';
     }
 
     return ['0', '1', '4'].includes(mode?.trim() || '');

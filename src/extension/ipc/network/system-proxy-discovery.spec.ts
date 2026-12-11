@@ -52,9 +52,13 @@ describe('confirmed PAC removal', () => {
   it('confirms the known Linux provider without relying on desktop environment variables', async () => {
     const source = { source: 'linux-system', pac_url: 'http://example.test/pac' };
     await expect(identifyPacProvider(source, async (command, args) =>
-      command === 'gsettings' ? (args.at(-1) === 'mode' ? "'auto'" : "'http://example.test/pac'") : undefined)).resolves.toBe('gnome');
+      command === 'gsettings' ? (args.at(-1) === 'mode' ? "'auto'" : "'http://example.test/pac'") : null)).resolves.toBe('gnome');
     await expect(identifyPacProvider(source, async (command, args) =>
-      command === 'kreadconfig5' ? (args.at(-1) === 'ProxyType' ? '2' : 'http://example.test/pac') : undefined)).resolves.toBe('kde');
+      command === 'kreadconfig5' ? (args.at(-1) === 'ProxyType' ? '2' : 'http://example.test/pac') : null)).resolves.toBe('kde');
+    await expect(identifyPacProvider(source, async (command, args) =>
+      command === 'kreadconfig5' ? (args.at(-1) === 'ProxyType' ? '2' : 'http://example.test/pac') : undefined)).resolves.toBe('gnome+kde');
+    await expect(identifyPacProvider(source, async () => undefined)).resolves.toBe('gnome+kde');
+    await expect(confirmNoSystemPac('gnome+kde', async (command) => command === 'gsettings' ? null : '0')).resolves.toBe(true);
     await expect(confirmNoSystemPac('gnome', async () => "'none'")).resolves.toBe(true);
     await expect(confirmNoSystemPac('kde', async () => '0')).resolves.toBe(true);
     await expect(confirmNoSystemPac('gnome', async () => "'auto'")).resolves.toBe(false);

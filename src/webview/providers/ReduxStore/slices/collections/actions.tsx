@@ -11,6 +11,7 @@ import trim from 'lodash/trim';
 import type { RootState, AppDispatch } from 'providers/ReduxStore/index';
 import type { AppCollection, AppItem, DotEnvVariable, RequestSent } from '@bruno-types';
 import type { OAuth2TokenResult } from '@bruno-types/common/auth';
+import { proxyPortSchema } from 'components/Preferences/ProxySettings/proxy-port-schema';
 import { variableNameRegex } from 'utils/common/regex';
 
 /** Redux thunk action creator type */
@@ -2549,6 +2550,13 @@ export const saveCollectionSettings = (collectionUid: any, brunoConfig: Record<s
     const { ipcRenderer } = window;
 
     const brunoConfigToSave = brunoConfig || (collectionCopy.draft && collectionCopy.draft.brunoConfig);
+    const proxy = get(brunoConfigToSave, 'proxy');
+    if (proxy?.inherit === false && !proxy.disabled && !proxyPortSchema.isValidSync(proxy.config?.port)) {
+      if (!silent) {
+        toast.error('Specify port between 1 and 65535');
+      }
+      return reject(new Error('Specify port between 1 and 65535'));
+    }
 
     const save = async () => {
       if (isYmlCollection(collectionCopy)) {
@@ -2875,10 +2883,11 @@ export const fetchOauth2Credentials = (payload: FetchOauth2CredentialsPayload): 
   return new Promise((resolve, reject) => {
     window.ipcRenderer
       .invoke('renderer:fetch-oauth2-credentials', { itemUid, request, collection })
-      .then(({ credentials, url, collectionUid, credentialsId, debugInfo }: OAuth2TokenResult) => {
+      .then(({ credentials, url, collectionUid, credentialsId, debugInfo, credentialsRetained, error }: OAuth2TokenResult) => {
         dispatch(
           collectionAddOauth2CredentialsByUrl({
             credentials,
+            credentialsRetained,
             url,
             collectionUid,
             credentialsId,
@@ -2887,6 +2896,10 @@ export const fetchOauth2Credentials = (payload: FetchOauth2CredentialsPayload): 
             itemUid: !folderUid ? itemUid : null
           })
         );
+        if (error) {
+          reject(new Error(error));
+          return;
+        }
         resolve(credentials);
       })
       .catch(reject);

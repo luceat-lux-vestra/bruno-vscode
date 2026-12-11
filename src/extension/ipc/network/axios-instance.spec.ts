@@ -1404,7 +1404,7 @@ describe('axios-instance connection log', () => {
     }
   }, 6000);
 
-  it.each([['http', 200], ['http', 201], ['socks5h', 200]] as const)('verifies the TLS destination rather than the %s proxy identity (CONNECT %i)', async (protocol, status) => {
+  it.each([['http', 200], ['http', 201], ['http', 103], ['socks5h', 200]] as const)('verifies the TLS destination rather than the %s proxy identity (CONNECT %i)', async (protocol, status) => {
     const sockets = new Set<net.Socket>();
     const sni: Array<string | false> = [];
     const track = (socket: net.Socket) => {
@@ -1470,7 +1470,9 @@ describe('axios-instance connection log', () => {
     proxy.on('connection', track);
     if (proxy instanceof http.Server) {
       proxy.on('connect', (_req, socket, head) =>
-        relay(socket as net.Socket, 'HTTP/1.1 ' + status + ' Connection Established\r\n\r\n', head));
+        relay(socket as net.Socket, status === 103
+          ? 'HTTP/1.1 103 Early Hints\r\nLink: </test>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\n'
+          : 'HTTP/1.1 ' + status + ' Connection Established\r\n\r\n', head));
     }
     try {
       origin.listen(0, '127.0.0.1');

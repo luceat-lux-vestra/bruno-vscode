@@ -119,6 +119,99 @@ type ProxyConnectionOptions = {
   servername?: string;
 };
 
+type ConnectResponse = Pick<http.IncomingMessage, 'statusCode' | 'statusMessage' | 'headers'>;
+const MAX_INTERIM_CONNECT_RESPONSES = 8;
+
+// Node detaches a CONNECT socket at the first response, even a 1xx. Keep
+// reading only bounded header blocks until the final status, leaving tunnel
+// bytes untouched. 101 is not a valid CONNECT tunnel establishment.
+const readFinalConnectResponse = async (
+  socket: net.Socket, first: ConnectResponse, initialHead: Buffer, signal: AbortSignal
+): Promise<{ response: ConnectResponse; head: Buffer }> => {
+  let response = first;
+  let head = initialHead;
+  for (let interim = 0; response.statusCode >= 100 && response.statusCode < 200; interim++) {
+    if (response.statusCode === 101 || interim >= MAX_INTERIM_CONNECT_RESPONSES) {
+      throw Object.assign(new Error('Invalid interim proxy CONNECT response'), { code: 'EPROXYCONNECT' });
+    }
+    const block = await new Promise<Buffer>((resolve, reject) => {
+      let buffered = head;
+      const cleanup = () => {
+        socket.off('readable', read);
+        socket.off('error', fail);
+        socket.off('end', closed);
+        socket.off('close', closed);
+        signal.removeEventListener('abort', aborted);
+      };
+      const fail = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      const closed = () => fail(new Error('Proxy closed before final CONNECT response'));
+      const aborted = () => fail(signal.reason instanceof Error ? signal.reason : new Error('Proxy CONNECT aborted'));
+      const read = () => {
+        while (true) {
+          const end = buffered.indexOf('\r\n\r\n');
+          if (end >= 0 && end + 4 <= http.maxHeaderSize) {
+            cleanup();
+            resolve(buffered);
+            return;
+          }
+          if (buffered.length >= http.maxHeaderSize) {
+            fail(Object.assign(new Error('Oversized proxy CONNECT response headers'), { code: 'HPE_HEADER_OVERFLOW' }));
+            return;
+          }
+          const available = Math.min(socket.readableLength, http.maxHeaderSize - buffered.length);
+          const chunk = available ? socket.read(available) as Buffer | null : null;
+          if (!chunk) {
+            if (socket.destroyed || socket.readableEnded) {
+              closed();
+            }
+            return;
+          }
+          buffered = Buffer.concat([buffered, chunk]);
+        }
+      };
+      socket.on('readable', read);
+      socket.once('error', fail);
+      socket.once('end', closed);
+      socket.once('close', closed);
+      signal.addEventListener('abort', aborted, { once: true });
+      if (signal.aborted) {
+        aborted();
+      } else {
+        read();
+      }
+    });
+    const end = block.indexOf('\r\n\r\n');
+    const lines = block.subarray(0, end).toString('latin1').split('\r\n');
+    const status = /^HTTP\/1\.[01] ([1-5]\d\d)(?: ([\t\x20-\x7e\x80-\xff]*))?$/.exec(lines.shift() || '');
+    if (!status) {
+      throw Object.assign(new Error('Invalid proxy CONNECT status'), { code: 'EPROXYCONNECT' });
+    }
+    const headers: http.IncomingHttpHeaders = Object.create(null);
+    for (const line of lines) {
+      const separator = line.indexOf(':');
+      if (separator <= 0) {
+        throw Object.assign(new Error('Invalid proxy CONNECT header'), { code: 'EPROXYCONNECT' });
+      }
+      const name = line.slice(0, separator);
+      const value = line.slice(separator + 1).trim();
+      try {
+        http.validateHeaderName(name);
+        http.validateHeaderValue(name, value);
+      } catch {
+        throw Object.assign(new Error('Invalid proxy CONNECT header'), { code: 'EPROXYCONNECT' });
+      }
+      const key = name.toLowerCase();
+      headers[key] = headers[key] === undefined ? value : String(headers[key]) + ', ' + value;
+    }
+    response = { statusCode: Number(status[1]), statusMessage: status[2] || '', headers };
+    head = block.subarray(end + 4);
+  }
+  return { response, head };
+};
+
 /**
  * Use Node's bounded HTTP parser for CONNECT instead of the shared agent's
  * unbounded prefix buffer. Keep the routing agent's pool and proxy-header
@@ -160,7 +253,7 @@ const connectHttpTunnel = async (
   };
 
   try {
-    const { response, socket, head } = await new Promise<{
+    const initial = await new Promise<{
       response: http.IncomingMessage; socket: net.Socket; head: Buffer;
     }>((resolve, reject) => {
       // Direct construction preserves the explicit route even in VS Code.
@@ -193,6 +286,8 @@ const connectHttpTunnel = async (
         connectRequest.end();
       }
     });
+    const { socket } = initial;
+    const { response, head } = await readFinalConnectResponse(socket, initial.response, initial.head, signal);
     signal.throwIfAborted();
     const connect = { statusCode: response.statusCode, statusText: response.statusMessage, headers: response.headers };
     request.emit('proxyConnect', connect);

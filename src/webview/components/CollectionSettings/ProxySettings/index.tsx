@@ -49,7 +49,7 @@ const ProxySettings = ({
   };
 
   const validatePortOnChange = (port: any) => {
-    if (!port || port === '') {
+    if (port === '' || port == null) {
       return true; // Allow empty port during typing
     }
     const portNum = Number(port);
@@ -57,7 +57,7 @@ const ProxySettings = ({
       toast.error('Port must be a valid number');
       return false;
     }
-    if (portNum < 1 || portNum > 65535) {
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
       toast.error('Port must be between 1 and 65535');
       return false;
     }
@@ -97,12 +97,10 @@ const ProxySettings = ({
   };
 
   const handleSave = () => {
-    if (currentProxyConfig.inherit === false && !currentProxyConfig.disabled && !proxyPortSchema.isValidSync(currentProxyConfig.config?.port)) {
-      toast.error('Specify port between 1 and 65535');
-
-      return;
-    }
-    dispatch(saveCollectionSettings(collection.uid));
+    // The shared save thunk validates both explicit and automatic saves.
+    Promise.resolve(dispatch(saveCollectionSettings(collection.uid))).catch(() => {
+      // The thunk displays the validation or persistence error.
+    });
   };
 
   const handleEnabledChange = (e: any) => {

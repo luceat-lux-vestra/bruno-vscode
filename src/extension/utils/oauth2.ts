@@ -427,6 +427,7 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
+    ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
     ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
 };
 
@@ -500,6 +501,7 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
+    ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
     ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
 };
 
@@ -609,6 +611,7 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
+    ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
     ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
 };
 
