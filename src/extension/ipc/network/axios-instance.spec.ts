@@ -747,6 +747,32 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each(['off', 'on', 'system'] as const)('delegates path-only socket requests to the adapter in %s mode', async (proxyMode) => {
+    const instance = createAxiosInstance({ proxyMode });
+    const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
+    const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig');
+    try {
+      await instance.get('/health', { socketPath: '/tmp/bruno-test.sock', adapter });
+      expect(adapter.mock.calls[0][0]).toMatchObject({ url: '/health', socketPath: '/tmp/bruno-test.sock' });
+      expect(discovery).not.toHaveBeenCalled();
+    } finally {
+      discovery.mockRestore();
+      instance.dispose();
+    }
+  });
+
+  it('preserves a caller-supplied transport in off mode without a timeline', async () => {
+    const instance = createAxiosInstance({ proxyMode: 'off' });
+    const transport = { request: vi.fn() };
+    const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
+    try {
+      await instance.get('http://example.test/', { transport, adapter });
+      expect(adapter.mock.calls[0][0].transport.request).toBe(transport.request);
+    } finally {
+      instance.dispose();
+    }
+  });
+
   it('resolves relative URLs with an absolute baseURL', async () => {
     const instance = createAxiosInstance({ proxyMode: 'off' });
     try {
@@ -1138,6 +1164,41 @@ describe('axios-instance connection log', () => {
     } finally {
       clearTimeout(timer);
       controller.abort();
+      instance?.dispose();
+      sockets.forEach((socket) => socket.destroy());
+      if (proxy.listening) await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+  }, 6000);
+
+  it.each(['http', 'https'] as const)('rejects truncated CONNECT rejection bodies over %s', async (protocol) => {
+    const sockets = new Set<net.Socket>();
+    let instance: ReturnType<typeof createAxiosInstance> | undefined;
+    let closed!: () => void;
+    const peerClosed = new Promise<void>((resolve) => { closed = resolve; });
+    const accept = (socket: net.Socket) => {
+      socket.on('error', () => undefined);
+      socket.once('close', closed);
+      socket.once('data', () => {
+        socket.write('HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 12\r\n\r\npartial');
+      });
+    };
+    const proxy = protocol === 'https' ? tls.createServer(proxyTestTls, accept) : net.createServer(accept);
+    proxy.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
+    try {
+      proxy.listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
+      instance = createAxiosInstance({
+        proxyMode: 'on',
+        proxyConfig: { protocol, hostname: '127.0.0.1', port: (proxy.address() as net.AddressInfo).port },
+        httpsAgentOptions: { rejectUnauthorized: false }
+      });
+      await expect(instance.get('https://192.0.2.10/', { timeout: 2000, validateStatus: () => true }))
+        .rejects.toMatchObject({ code: 'EPROXYCONNECT', message: 'Proxy CONNECT rejected (HTTP 407)' });
+      await peerClosed;
+    } finally {
       instance?.dispose();
       sockets.forEach((socket) => socket.destroy());
       if (proxy.listening) await new Promise<void>((resolve) => proxy.close(() => resolve()));

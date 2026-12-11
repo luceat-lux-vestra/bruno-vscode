@@ -671,6 +671,37 @@ describe('proxy routing using the shared requests package', () => {
     }
   }, 10000);
 
+  it('rejects excess concurrent PAC workers and admits a retry after an actual exit', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-worker-limit-'));
+    const first = workers.length;
+    const controllers = Array.from({ length: 4 }, () => new AbortController());
+    let settlements: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      const file = join(directory, 'proxy.pac');
+      await writeFile(file, 'function FindProxyForURL(url, host) { if (host !== "retry.test") { while (true) {} } return "DIRECT"; }');
+      const system = { pac_url: pathToFileURL(file).href };
+      const pending = controllers.map((controller, index) =>
+        resolveProxyRoute(new URL('http://blocked-' + index + '.test'), 'system', undefined, system, {}, controller.signal));
+      settlements = Promise.allSettled(pending);
+      await vi.waitFor(() => {
+        expect(workers.slice(first)).toHaveLength(4);
+        expect(workers.slice(first).every(({ online, exited }) => online && !exited)).toBe(true);
+      }, { timeout: 3000 });
+      const retry = new URL('http://retry.test');
+      await expect(resolveProxyRoute(retry, 'system', undefined, system)).rejects.toMatchObject({ code: 'EBUSY' });
+      expect(workers.slice(first)).toHaveLength(4);
+      controllers[0].abort();
+      await vi.waitFor(() => expect(workers.slice(first).some(({ exited }) => exited)).toBe(true));
+      await expect(resolveProxyRoute(retry, 'system', undefined, system)).resolves.toEqual({ kind: 'direct' });
+      expect(workers.slice(first)).toHaveLength(5);
+    } finally {
+      controllers.forEach((controller) => controller.abort());
+      await settlements;
+      await Promise.all(workers.slice(first).map(({ worker }) => worker.terminate()));
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 15000);
+
   it('cancels one PAC evaluation without canceling another', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-cancel-'));
     const controller = new AbortController();
