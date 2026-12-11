@@ -75,12 +75,14 @@ export const identifyPacProvider = async (
     return 'macos';
   }
   if (snapshot.source?.startsWith('linux-system') && snapshot.pac_url) {
-    const [gnome, kde] = await Promise.all([
+    const [gnomeMode, gnome, kdeMode, kde] = await Promise.all([
+      read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']),
       read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']),
+      read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'ProxyType']),
       read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'Proxy Config Script'])
     ]);
-    const matchesGnome = gnome?.trim().replace(/^'|'$/g, '') === snapshot.pac_url;
-    const matchesKde = kde?.trim() === snapshot.pac_url;
+    const matchesGnome = gnomeMode?.trim() === "'auto'" && gnome?.trim().replace(/^'|'$/g, '') === snapshot.pac_url;
+    const matchesKde = kdeMode?.trim() === '2' && kde?.trim() === snapshot.pac_url;
     if (matchesGnome && !matchesKde) {
       return 'gnome';
     }

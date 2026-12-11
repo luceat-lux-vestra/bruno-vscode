@@ -291,8 +291,8 @@ const ProxySettings = ({
                 spellCheck="false"
                 onChange={formik.handleChange}
                 value={formik.values.config.port ?? ''}
-                placeholder={formik.values.config.protocol === 'https' ? '443' : formik.values.config.protocol.startsWith('socks') ? '1080' : '80'}
-                title="Leave blank to use the protocol default. Enter 8080 explicitly if required by your proxy."
+                placeholder="8080"
+                title="Leave blank to use the existing VS Code manual proxy default (8080)."
               />
               {formik.touched.config?.port && formik.errors.config?.port ? (
                 <div className="ml-3 text-red-500">{formik.errors.config.port}</div>

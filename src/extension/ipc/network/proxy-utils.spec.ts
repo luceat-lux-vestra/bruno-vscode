@@ -214,23 +214,23 @@ describe('proxy routing using the shared requests package', () => {
     expect(await resolveProxyRoute(target, 'system', undefined, { https_proxy: 'http://proxy.test' }))
       .toEqual({ kind: 'proxy', url: new URL('http://proxy.test') });
   });
-  it('rejects missing hosts and uses protocol defaults rather than the old 8080 fallback', async () => {
+  it('rejects missing hosts and preserves the existing manual 8080 fallback', async () => {
     await expect(resolveProxyUrl(new URL('https://example.com'), 'on', {})).rejects.toThrow('Invalid proxy configuration');
     await expect(resolveProxyUrl(new URL('https://example.com'), 'on')).rejects.toThrow('Invalid proxy configuration');
     expect((await resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: 'proxy.example.com' }))?.href)
-      .toBe('http://proxy.example.com/');
+      .toBe('http://proxy.example.com:8080/');
     expect((await resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: 'proxy.example.com', port: '' }))?.href)
-      .toBe('http://proxy.example.com/');
+      .toBe('http://proxy.example.com:8080/');
     expect((await resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: 'proxy.example.com', port: '8080' }))?.href)
       .toBe('http://proxy.example.com:8080/');
   });
 
   it.each([
-    ['http', 80],
-    ['https', 443],
-    ['socks4', 1080],
-    ['socks5', 1080]
-  ] as const)('uses %s default port %d for a blank port and preserves explicit ports', async (protocol, expectedPort) => {
+    ['http', 8080],
+    ['https', 8080],
+    ['socks4', 8080],
+    ['socks5', 8080]
+  ] as const)('uses the existing %s manual port %d for a blank port and preserves explicit ports', async (protocol, expectedPort) => {
     const target = new URL('https://example.test');
     for (const port of [undefined, null, '', 8080, '8443']) {
       const proxy = await resolveProxyUrl(target, 'on', { protocol, hostname: 'proxy.example.com', port });
@@ -255,7 +255,7 @@ describe('proxy routing using the shared requests package', () => {
     expect(proxy?.href).toBe('http://a%40b:x%3Ay@proxy.example.com:8080/');
     expect((await resolveProxyUrl(target, 'on', {
       hostname: '::1', auth: { disabled: true, username: 'user', password: 'secret' }
-    }))?.href).toBe('http://[::1]/');
+    }))?.href).toBe('http://[::1]:8080/');
   });
 
   it('uses the matching system protocol and honours bypass rules', async () => {

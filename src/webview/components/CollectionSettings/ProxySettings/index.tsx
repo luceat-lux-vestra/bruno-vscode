@@ -344,6 +344,7 @@ const ProxySettings = ({
                 spellCheck="false"
                 onChange={handlePortChange}
                 value={currentProxyConfig.config?.port ?? ''}
+                placeholder="8080"
                 min={1}
                 max={65535}
                 step={1}

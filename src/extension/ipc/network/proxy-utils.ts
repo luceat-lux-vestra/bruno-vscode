@@ -126,7 +126,7 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
 const normalizeBypass = (value?: string | string[]): string =>
   (Array.isArray(value) ? value.join(',') : value || '').trim().toLowerCase();
 
-const normalizeConfig = (config: ProxyConfig): ProxyConfig => {
+const normalizeConfig = (config: ProxyConfig, manual = false): ProxyConfig => {
   const hostname = config.hostname?.trim();
   // A manual proxy must not silently become a direct connection. Reject URI
   // delimiters as well, since this field is a hostname, not a complete URL.
@@ -138,12 +138,12 @@ const normalizeConfig = (config: ProxyConfig): ProxyConfig => {
   if (parsed.port || parsed.username || parsed.password || !parsed.hostname || parsed.pathname !== '/') {
     throw new Error('Invalid proxy hostname');
   }
-  // A blank port intentionally uses the proxy protocol's default, as in
-  // Bruno Desktop (HTTP 80, HTTPS 443, SOCKS 1080). To retain the old VS Code
-  // 8080 fallback, users must configure 8080 explicitly. Never invent a host.
+  // VS Code's existing manual proxy configuration uses 8080 for blank ports.
+  // Without a stored format version, old and new blank ports are indistinguishable.
+  // Keep that contract; discovered URLs retain their protocol defaults.
   // Legacy collection settings may serialize the port as a decimal string.
   const rawPort = config.port;
-  const port = rawPort == null || rawPort === '' ? null
+  const port = rawPort == null || rawPort === '' ? (manual ? 8080 : null)
     : typeof rawPort === 'number' ? rawPort
     : /^\d+$/.test(rawPort) ? Number(rawPort) : NaN;
   if (port != null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
@@ -381,7 +381,7 @@ export const resolveProxyRoute = async (
   try {
     const systemUrl = target.protocol === 'https:' ? system?.https_proxy : system?.http_proxy;
     const selected = mode === 'on' ? (config || {}) : systemUrl?.trim() ? fromSystemUrl(systemUrl.trim()) : undefined;
-    const normalized = selected && normalizeConfig(selected);
+    const normalized = selected && normalizeConfig(selected, mode === 'on');
     // No route for this scheme is not an explicit DIRECT decision. Retain
     // the extension host's proxy settings, including VS Code's http.proxy.
     if (!normalized) {
