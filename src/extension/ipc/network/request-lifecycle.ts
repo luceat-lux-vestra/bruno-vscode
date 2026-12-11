@@ -171,6 +171,25 @@ export const normalizeResponseBodyError = (request: unknown, error: unknown): un
 
   return error;
 };
+/** An authentication retry must not replace the failure of its preceding challenge. */
+export const getRequestDeadlineFailure = (request: ClientRequest): AxiosError | undefined => {
+  const recorded = responseTeardownTimeouts.get(request) ?? responseCompletionTimeouts.get(request);
+  if (recorded) {
+    return recorded;
+  }
+  const deadline = outgoingDeadlines.get(request);
+  if (deadline) {
+    const uploadAt = settledUploads.get(request);
+    const response = (request as ClientRequest & { res?: IncomingMessage }).res;
+    if ((uploadAt !== undefined && uploadAt >= deadline.expiresAt) ||
+        (requestTimeLeft(deadline) <= 0 && (uploadAt === undefined || !response?.readableEnded))) {
+      return requestTimeoutError(deadline.timeout, deadline.policy);
+    }
+  }
+
+  return undefined;
+};
+
 /** Consume a complete body, retaining the actual timeout on transport teardown. */
 export const readResponseBody = async (stream: Readable, request: unknown, signal?: RequestSignal): Promise<Buffer> => {
   const chunks: Buffer[] = [];

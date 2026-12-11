@@ -131,7 +131,7 @@ export const confirmNoSystemPac = async (
     }
     if (mode?.trim() === "'auto'") {
       const url = await read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']);
-      return typeof url === 'string' && url.trim() === "''";
+      return typeof url === 'string' && /^'\s*'$/.test(url.trim());
     }
 
     return mode?.trim() === "'none'" || mode?.trim() === "'manual'";

@@ -191,12 +191,12 @@ const armRequestTimeout = (
 ): (() => void) => {
   const expire = () => {
     const error = requestTimeoutError(deadline.timeout, deadline.policy);
+    recordResponseTeardownTimeout(request, error);
     // Before socket assignment the agent owns the connection. Its rejection is delivered
     // through agent-base's createSocket callback; destroy() alone cannot close that socket.
     if (pendingConnection && pendingProxyConnections.has(request)) {
       pendingConnection.abort(error);
     } else {
-      recordResponseTeardownTimeout(request, error);
       request.destroy(error);
     }
   };

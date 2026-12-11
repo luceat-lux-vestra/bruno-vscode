@@ -55,12 +55,12 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
     if (!stat.isFile() || stat.size > MAX_PAC_SCRIPT_BYTES) {
       return undefined;
     }
-    const chunks: Buffer[] = [];
+    // One bounded buffer avoids retaining a large allocation for each short read.
+    const buffer = Buffer.allocUnsafe(MAX_PAC_SCRIPT_BYTES + 1);
     let size = 0;
     while (true) {
       signal.throwIfAborted();
-      const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_PAC_SCRIPT_BYTES - size + 1));
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      const { bytesRead } = await handle.read(buffer, size, Math.min(64 * 1024, buffer.length - size), null);
       signal.throwIfAborted();
       if (!bytesRead) {
         break;
@@ -69,10 +69,9 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
       if (size > MAX_PAC_SCRIPT_BYTES) {
         return undefined;
       }
-      chunks.push(buffer.subarray(0, bytesRead));
     }
 
-    const script = Buffer.concat(chunks, size).toString('utf8');
+    const script = buffer.toString('utf8', 0, size);
 
     return Buffer.byteLength(script, 'utf8') <= MAX_PAC_SCRIPT_BYTES ? script : undefined;
   } finally {

@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, MAX_TIMER_DELAY_MS, remainingRequestTime, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, remainingRequestTime, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -137,8 +137,18 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
   // Axios clones plain transport objects during config merge. Track the function instead
   // so redirects and auth retries refresh our per-hop transport without replacing custom ones.
   const managedTransports = new WeakMap<object, ConnectionLogOptions>();
+  const ntlmRequests = new WeakMap<object, http.ClientRequest>();
   const makeTransport = (transportOptions: ConnectionLogOptions) => {
     const transport = createConnectionLoggingTransport(transportOptions);
+    if (ntlmConfig) {
+      const send = transport.request;
+      transport.request = (...args: Parameters<typeof send>) => {
+        const request = send(...args);
+        ntlmRequests.set(transport.request, request);
+
+        return request;
+      };
+    }
     managedTransports.set(transport.request, transportOptions);
 
     return transport;
@@ -551,6 +561,14 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       const transportOptions = request && managedTransports.get(request);
       if (transportOptions) {
         if (dispatchedTransports.has(request)) {
+          const previous = ntlmRequests.get(request);
+          const failure = previous && getRequestDeadlineFailure(previous);
+          if (failure) {
+            if (!previous.destroyed) {
+              previous.destroy(failure);
+            }
+            throw failure;
+          }
           const timeoutPolicy = { timeoutErrorMessage: config.timeoutErrorMessage, transitional: config.transitional };
           config.transport = makeTransport({
             ...transportOptions,

@@ -215,6 +215,32 @@ describe('PAC download cache', () => {
     }
   }, 5000);
 
+  it('assembles repeated short reads into one bounded local PAC buffer', async () => {
+    const script = Buffer.from('function FindProxyForURL() { return "DIRECT"; }');
+    const buffers = new Set<Buffer>();
+    let offset = 0;
+    const read = vi.fn(async (buffer: Buffer, start: number) => {
+      buffers.add(buffer);
+      const bytesRead = Math.min(2, script.length - offset);
+      script.copy(buffer, start, offset, offset + bytesRead);
+      offset += bytesRead;
+
+      return { bytesRead, buffer };
+    });
+    const close = vi.fn(async () => undefined);
+    const open = vi.mocked(fsPromises.open).mockResolvedValueOnce({
+      stat: async () => ({ isFile: () => true, size: script.length }), read, close
+    } as unknown as Awaited<ReturnType<typeof fsPromises.open>>);
+    try {
+      await expect(getPacScript(pathToFileURL(join(tmpdir(), 'bruno-short-pac-reads.pac')).href, {})).resolves.toBe(script.toString());
+      expect(buffers.size).toBe(1);
+      expect(read.mock.calls[0][0].length).toBe(MAX_PAC_SCRIPT_BYTES + 1);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      open.mockReset();
+    }
+  });
+
   it('bounds a stalled local read and closes the handle after late settlement', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     let finishRead!: (value: { bytesRead: number; buffer: Buffer }) => void;

@@ -1650,6 +1650,35 @@ describe('axios-instance connection log', () => {
     }
   }, 6000);
 
+  it('does not retry an NTLM challenge whose response body times out', async () => {
+    const sockets = new Set<net.Socket>();
+    let attempts = 0;
+    const server = http.createServer((_req, res) => {
+      attempts++;
+      res.writeHead(401, { 'WWW-Authenticate': 'NTLM', 'Content-Length': 100 });
+      res.write('incomplete challenge');
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
+    const instance = createAxiosInstance({
+      proxyMode: 'off', ntlmConfig: { username: 'user', password: 'pass' }
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      await expect(instance.get('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, {
+        timeout: 150, signal: AbortSignal.timeout(3000)
+      })).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(attempts).toBe(1);
+    } finally {
+      instance.dispose();
+      sockets.forEach((socket) => socket.destroy());
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 5000);
+
   it('counts pending PAC resolution against the request deadline', async () => {
     let finishResolution!: (route: proxyUtils.ProxyRoute) => void;
     const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({ pac_url: 'http://pac.example.com/proxy.pac' });
