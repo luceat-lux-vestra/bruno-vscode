@@ -36,6 +36,9 @@ export interface TimelineEntry {
     response?: unknown;
     eventData?: unknown;
     debugInfo?: unknown[];
+    /** OAuth2 diagnostic, including validation failures before any token call. */
+    error?: string;
+    url?: string;
     timestamp?: number;
   };
 }
