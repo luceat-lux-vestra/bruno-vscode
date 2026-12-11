@@ -1650,12 +1650,12 @@ describe('axios-instance connection log', () => {
     }
   }, 6000);
 
-  it('does not retry an NTLM challenge whose response body times out', async () => {
+  it.each([false, true])('does not retry an incomplete NTLM challenge (malformed=%s)', async (malformed) => {
     const sockets = new Set<net.Socket>();
     let attempts = 0;
     const server = http.createServer((_req, res) => {
       attempts++;
-      res.writeHead(401, { 'WWW-Authenticate': 'NTLM', 'Content-Length': 100 });
+      res.writeHead(401, { 'WWW-Authenticate': malformed ? 'NTLM ' + 'A'.repeat(64) : 'NTLM', 'Content-Length': 100 });
       res.write('incomplete challenge');
     });
     server.on('connection', (socket) => {
@@ -1675,7 +1675,7 @@ describe('axios-instance connection log', () => {
           timeout: 150, signal: controller.signal
         });
         await Promise.race([
-          expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED }),
+          malformed ? expect(pending).rejects.toThrow('Invalid message signature') : expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED }),
           new Promise<never>((_, reject) => {
             guard = setTimeout(() => reject(new Error('NTLM challenge did not settle after deadline')), 2500);
           })

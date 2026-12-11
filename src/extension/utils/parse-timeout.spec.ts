@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activateTimeoutProbe, disposeTimeoutProbe, parseRequest, parseRequestViaWorker } from './parse';
+import { activateTimeoutProbe, disposeTimeoutProbe, parseRequest, parseRequestViaWorker, preserveTimeoutForSerialization } from './parse';
 
 describe('saved HTTP timeout inheritance', () => {
   it.each([undefined, 0, 500, 'inherit'])('preserves Bru timeout %s', (timeout) => {
@@ -83,6 +83,19 @@ describe('saved HTTP timeout inheritance', () => {
     }
     expect((await parseRequestViaWorker(source, { format: 'bru' })).settings.timeout).toBeUndefined();
   }, 15000);
+
+  it.each([undefined, 0, 500])('preserves Bru timeout when moving to YAML: %s', async (timeout) => {
+    const { stringifyRequest } = require('@usebruno/filestore');
+    const source = [
+      'meta {', '  name: move', '  type: http', '  seq: 1', '}',
+      'get {', '  url: http://example.test', '  body: none', '  auth: none', '}',
+      'settings {', '  encodeUrl: true',
+      ...(timeout === undefined ? [] : ['  timeout: ' + timeout]), '}'
+    ].join('\n');
+    const item = parseRequest(source, { format: 'bru' });
+    const saved = await stringifyRequest(preserveTimeoutForSerialization(item, 'yml'), { format: 'yml' });
+    expect(parseRequest(saved, { format: 'yml' }).settings.timeout).toBe(timeout ?? 'inherit');
+  });
 
   it.each([undefined, 0])('preserves YAML timeout through rename and serialization: %s', async (timeout) => {
     const { stringifyRequest } = require('@usebruno/filestore');

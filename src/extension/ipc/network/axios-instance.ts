@@ -556,7 +556,27 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     // deadline, then refresh it per HTTP authentication attempt without changing
     // the selected route or its connection-oriented NTLM agent.
     const dispatchedTransports = new WeakSet<object>();
-    ntlmClient.interceptors.request.use((config) => {
+    type Challenge = { response: AxiosResponse; stream: Readable; error?: Error; observeError: (error: Error) => void };
+    // Each outer adapter call has its own function identity, even when
+    // requests share a caller-provided transport.
+    const pendingChallenges = new WeakMap<object, Challenge>();
+    ntlmClient.interceptors.request.use(async (config) => {
+      const adapter = config.adapter;
+      const challenge = typeof adapter === 'function' ? pendingChallenges.get(adapter) : undefined;
+      if (challenge) {
+        pendingChallenges.delete(adapter as object);
+        try {
+          if (challenge.error) {
+            const failure = getRequestDeadlineFailure(challenge.response.request);
+            throw failure || challenge.error;
+          }
+          await readResponseBody(challenge.stream, challenge.response.request, config.signal, false);
+          await waitForOutgoingRequest(challenge.response.request, config.signal);
+        } finally {
+          challenge.stream.off('error', challenge.observeError);
+          challenge.response.data = challenge.stream;
+        }
+      }
       const request = config.transport?.request;
       const transportOptions = request && managedTransports.get(request);
       if (transportOptions) {
@@ -584,28 +604,55 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       return config;
     });
     const httpAdapter = axios.getAdapter('http');
-    instance.defaults.adapter = (requestConfig) => ntlmClient.request({
-      ...requestConfig,
-      headers: { ...requestConfig.headers },
-      adapter: async (config) => {
+    instance.defaults.adapter = async (requestConfig) => {
+      const adapter = async (config: InternalAxiosRequestConfig) => {
         try {
           return await httpAdapter(config);
         } catch (error) {
           const response = (error as AxiosError)?.response;
-          // axios-ntlm drains retryable challenges with a close-only listener.
-          // Consume them with our deadline-aware reader before its interceptor
-          // runs so abort/error cannot strand the authentication chain.
-          const challenge = response?.headers['www-authenticate'];
-          if (response?.status === 401 && typeof challenge === 'string' &&
-              challenge.includes('NTLM') && config.headers['X-retry'] !== 'false' &&
+          const header = response?.headers['www-authenticate'];
+          if (response?.status === 401 && typeof header === 'string' &&
+              header.includes('NTLM') && config.headers['X-retry'] !== 'false' &&
               config.responseType === 'stream' && response.data instanceof Readable) {
-            await readResponseBody(response.data, response.request, config.signal, false);
-            await waitForOutgoingRequest(response.request, config.signal);
+            const stream = response.data;
+            const challenge: Challenge = {
+              response, stream,
+              observeError: (failure) => { challenge.error = failure; }
+            };
+            stream.on('error', challenge.observeError);
+            pendingChallenges.set(adapter, challenge);
+            // axios-ntlm 1.4.6 parses the challenge before retrying, but
+            // its close-only drain can strand a rejected response. Leave
+            // parsing to the library and drain only on its next dispatch.
+            response.data = undefined;
           }
           throw error;
         }
+      };
+      try {
+        return await ntlmClient.request({
+          ...requestConfig,
+          headers: { ...requestConfig.headers },
+          adapter
+        });
+      } finally {
+        const challenge = pendingChallenges.get(adapter);
+        if (challenge) {
+          pendingChallenges.delete(adapter);
+          challenge.response.data = challenge.stream;
+          // A malformed challenge was never accepted for retry. Dispose
+          // its body without waiting for an untrusted peer to finish it.
+          if (!challenge.stream.readableEnded && !challenge.stream.closed) {
+            challenge.stream.once('close', () => challenge.stream.off('error', challenge.observeError));
+            challenge.stream.destroy();
+            const request = challenge.response.request as http.ClientRequest | undefined;
+            if (request && !request.destroyed) request.destroy();
+          } else {
+            challenge.stream.off('error', challenge.observeError);
+          }
+        }
       }
-    });
+    };
   }
 
   // The caller owns the complete request chain, including response streams.

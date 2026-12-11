@@ -53,6 +53,15 @@ const restoreOmittedTimeout = (format: string | undefined, item: any, explicitZe
   return { ...item, settings };
 };
 
+/** The shared YAML serializer materializes absent HTTP timeouts as zero. */
+export const preserveTimeoutForSerialization = (item: any, format?: string): any => {
+  if (format === 'yml' && ['http-request', 'graphql-request'].includes(item?.type) && item.settings?.timeout === undefined) {
+    return { ...item, settings: { ...item.settings, timeout: 'inherit' } };
+  }
+
+  return item;
+};
+
 // The shared worker returns a defaulted item, losing raw timeout presence.
 // Serialize only the exceptional recovery probes on a reusable worker; the
 // normal shared parsing lanes remain unchanged. Retire it when idle.
