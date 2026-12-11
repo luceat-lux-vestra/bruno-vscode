@@ -173,7 +173,7 @@ const ProxySettings = ({
               Please refer to your OS documentation to change these settings.
             </small>
             {discoveryError ? (
-              <div role="alert" className="pt-2 text-red-500">OS proxy discovery could not be confirmed. Available environment settings are shown below. Reopen settings to retry.</div>
+              <div role="alert" className="pt-2 discovery-alert">OS proxy discovery could not be confirmed. Available environment settings are shown below. Reopen settings to retry.</div>
             ) : null}
             <div className="flex flex-col justify-start items-start pt-2">
               {pacConfigured ? (

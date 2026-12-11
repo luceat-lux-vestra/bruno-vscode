@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { AxiosError } from 'axios';
 import https from 'https';
 import http from 'http';
 import { createHash } from 'crypto';
@@ -6,7 +6,7 @@ import { constants } from 'fs';
 import { open } from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
-import { createRequestDeadline, monotonicNow, waitForProxyResolution } from './request-lifecycle';
+import { createRequestDeadline, monotonicNow, requestTimeoutError, waitForProxyResolution } from './request-lifecycle';
 
 // Match the shared resolver's download timeout, redirect limit and cache TTL.
 // Bound retained entries; a rejected download is never cached.
@@ -92,7 +92,12 @@ const getLocalPac = (source: string): Promise<string | undefined> => {
   const deadline = createRequestDeadline(DOWNLOAD_TIMEOUT_MS)!;
   const operation = readLocalPac(source, controller.signal);
   const result = waitForProxyResolution(() => operation, undefined, deadline)
-    .catch((): undefined => undefined)
+    .catch((error: unknown): undefined => {
+      if (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT)) {
+        throw error;
+      }
+      return undefined;
+    })
     .finally(() => controller.abort());
   const reservation = { result, expiresAt: deadline.expiresAt };
   localReads.set(key, reservation);
@@ -157,10 +162,10 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
     expiresAt: now + CACHE_TTL_MS,
     script: (async (): Promise<string | undefined> => {
       let agent: https.Agent | undefined;
+      const deadline = createRequestDeadline(DOWNLOAD_TIMEOUT_MS)!;
+      // Bound DNS, connection establishment, response body and redirects.
+      const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
       try {
-        const deadline = monotonicNow() + DOWNLOAD_TIMEOUT_MS;
-        // Bound file reads, DNS, connection establishment, response body and redirects.
-        const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
         let url = new URL(source);
         if (url.protocol === 'file:') {
           return await getLocalPac(url.href);
@@ -182,16 +187,16 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
           if (url.protocol !== 'http:' && url.protocol !== 'https:') {
             return undefined;
           }
-          const remaining = Math.ceil(deadline - monotonicNow());
+          const remaining = Math.ceil(deadline.expiresAt - monotonicNow());
           if (remaining <= 0) {
-            return undefined;
+            throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
           }
-          const response = await axios.get<Readable>(url.href, {
+          const response = await waitForProxyResolution(() => axios.get<Readable>(url.href, {
             timeout: remaining, signal, proxy: false, responseType: 'stream',
             maxRedirects: 0, httpsAgent: agent, transport,
             // Own every response stream, including non-success responses.
             validateStatus: () => true
-          });
+          }), signal, deadline);
           try {
             if (response.status >= 300 && response.status < 400) {
               const location = response.headers?.location;
@@ -212,9 +217,7 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
               return undefined;
             }
 
-            return await waitForProxyResolution(() => readHttpPac(response.data), signal, {
-              expiresAt: deadline, timeout: DOWNLOAD_TIMEOUT_MS
-            });
+            return await waitForProxyResolution(() => readHttpPac(response.data), signal, deadline);
           } finally {
             response.data.destroy();
           }
@@ -222,6 +225,10 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
       } catch (error) {
         if (error instanceof PacLoaderBusyError) {
           throw error;
+        }
+        if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
+            (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT))) {
+          throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
         }
         // Ordinary PAC download failure retains the desktop DIRECT fallback.
         return undefined;

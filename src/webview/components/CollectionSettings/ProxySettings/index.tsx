@@ -9,7 +9,7 @@ import { saveCollectionSettings } from 'providers/ReduxStore/slices/collections/
 import { get } from 'lodash';
 import toast from 'react-hot-toast';
 import Button from 'ui/Button';
-import { proxyPortSchema } from '../../Preferences/ProxySettings/proxy-port-schema';
+import { proxyPortSchema } from 'components/Preferences/ProxySettings/proxy-port-schema';
 
 interface ProxySettingsProps {
   collection: React.ReactNode;
@@ -99,6 +99,7 @@ const ProxySettings = ({
   const handleSave = () => {
     if (currentProxyConfig.inherit === false && !currentProxyConfig.disabled && !proxyPortSchema.isValidSync(currentProxyConfig.config?.port)) {
       toast.error('Specify port between 1 and 65535');
+
       return;
     }
     dispatch(saveCollectionSettings(collection.uid));

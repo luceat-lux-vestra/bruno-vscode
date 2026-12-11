@@ -220,6 +220,10 @@ describe('proxy routing using the shared requests package', () => {
     expect(await resolveProxyRoute(target, 'system', undefined, { https_proxy: 'http://proxy.test' }))
       .toEqual({ kind: 'proxy', url: new URL('http://proxy.test') });
   });
+  it('preserves localhost for a legacy blank host with an explicit port', async () => {
+    await expect(resolveProxyUrl(new URL('https://example.test'), 'on', { hostname: '', port: 3128 })).resolves.toEqual(new URL('http://localhost:3128/'));
+  });
+
   it('rejects missing hosts and preserves the existing manual 8080 fallback', async () => {
     await expect(resolveProxyUrl(new URL('https://example.com'), 'on', {})).rejects.toThrow('Invalid proxy configuration');
     await expect(resolveProxyUrl(new URL('https://example.com'), 'on')).rejects.toThrow('Invalid proxy configuration');
@@ -557,17 +561,22 @@ describe('proxy routing using the shared requests package', () => {
       const pacPath = join(directory, 'proxy.pac');
       await writeFile(pacPath, 'function FindProxyForURL() { return "PROXY proxy.example.com:8080"; }');
       const pending = resolveProxyRoute(new URL('http://termination.test'), 'system', undefined,
-        { pac_url: pathToFileURL(pacPath).href }, {}, controller.signal, createRequestDeadline(8000));
+        { pac_url: pathToFileURL(pacPath).href }, {}, controller.signal, createRequestDeadline(mode === 'timeout' ? 2000 : 8000));
       const result = mode === 'success'
         ? expect(pending).resolves.toMatchObject({ kind: 'proxy', url: new URL('http://proxy.example.com:8080/') })
         : expect(pending).rejects.toMatchObject({ code: mode === 'cancel' ? AxiosError.ERR_CANCELED : AxiosError.ECONNABORTED });
       await Promise.all([
         result,
-        vi.waitFor(() => expect(terminationGate.started).toBe(true), { timeout: 3000 }).then(() => {
+        vi.waitFor(() => expect(terminationGate.started).toBe(true), { timeout: 3000 }).then(async () => {
           if (mode === 'cancel') {
             controller.abort();
           } else if (mode === 'timeout') {
-            clock.mockReturnValue(5001);
+            clock.mockReturnValue(2001);
+            // The real scheduled timer must expire before the gate opens.
+            await Promise.race([result, new Promise<never>((_, reject) => {
+              const timer = setTimeout(() => reject(new Error('Deadline did not settle with termination pending')), 3000);
+              void result.then(() => clearTimeout(timer), () => clearTimeout(timer));
+            })]);
           }
           release();
         })

@@ -33,7 +33,7 @@ export const confirmWindowsBypass = async (
     'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
   ]);
   if (registry) {
-    const value = (name: string) => registry.match(new RegExp('^\\s*' + name + '\\s+REG_\\w+\\s+([^\\r\\n]+)', 'mi'))?.[1].trim();
+    const value = (name: string) => registryValue(registry, name);
     const enabled = /^(?:0x0*1|1)$/i.test(value('ProxyEnable') || '');
     if (value('AutoConfigURL') || (enabled && value('ProxyServer'))) {
       return matches(value('ProxyOverride'));
@@ -47,7 +47,7 @@ export const confirmWindowsBypass = async (
   return matches(winHttp.match(/^\s*Bypass List\s*:\s*([^\r\n]+)/im)?.[1]);
 };
 
-export type PacProvider = 'wininet' | 'gnome' | 'kde' | 'macos' | 'unknown';
+export type PacProvider = 'wininet' | 'gnome' | 'kde' | 'gnome+kde' | 'macos' | 'unknown';
 
 const registryPath = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const registryHeader = /^HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings$/i;
@@ -83,6 +83,9 @@ export const identifyPacProvider = async (
     ]);
     const matchesGnome = gnomeMode?.trim() === "'auto'" && gnome?.trim().replace(/^'|'$/g, '') === snapshot.pac_url;
     const matchesKde = kdeMode?.trim() === '2' && kde?.trim() === snapshot.pac_url;
+    if (matchesGnome && matchesKde) {
+      return 'gnome+kde';
+    }
     if (matchesGnome && !matchesKde) {
       return 'gnome';
     }
@@ -111,13 +114,26 @@ export const confirmNoSystemPac = async (
 
     return !registryValue(registry, 'AutoConfigURL');
   }
+  if (provider === 'gnome+kde') {
+    const results = await Promise.all([confirmNoSystemPac('gnome', read), confirmNoSystemPac('kde', read)]);
+    return results.every(Boolean);
+  }
   if (provider === 'gnome') {
     const mode = await read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']);
+    if (mode?.trim() === "'auto'") {
+      const url = await read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']);
+      return url !== undefined && url.trim() === "''";
+    }
 
     return mode?.trim() === "'none'" || mode?.trim() === "'manual'";
   }
   if (provider === 'kde') {
     const mode = await read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'ProxyType']);
+
+    if (mode?.trim() === '2') {
+      const url = await read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'Proxy Config Script']);
+      return url !== undefined && url.trim() === '';
+    }
 
     return ['0', '1', '4'].includes(mode?.trim() || '');
   }

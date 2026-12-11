@@ -60,5 +60,10 @@ describe('confirmed PAC removal', () => {
     await expect(confirmNoSystemPac('gnome', async () => "'auto'")).resolves.toBe(false);
     await expect(confirmNoSystemPac('gnome', async () => undefined)).resolves.toBe(false);
     await expect(confirmNoSystemPac('unknown', async () => "'none'")).resolves.toBe(false);
+    await expect(confirmNoSystemPac('gnome', async (_command, args) => args.at(-1) === 'mode' ? "'auto'" : "''")).resolves.toBe(true);
+    await expect(confirmNoSystemPac('kde', async (_command, args) => args.at(-1) === 'ProxyType' ? '2' : '')).resolves.toBe(true);
+    await expect(confirmNoSystemPac('gnome+kde', async (command) => command === 'gsettings' ? "'none'" : '0')).resolves.toBe(true);
+    await expect(confirmNoSystemPac('gnome+kde', async (command) => command === 'gsettings' ? "'none'" : undefined)).resolves.toBe(false);
+    await expect(identifyPacProvider(source, async (command, args) => command === 'gsettings' ? (args.at(-1) === 'mode' ? "'auto'" : "'http://example.test/pac'") : (args.at(-1) === 'ProxyType' ? '2' : 'http://example.test/pac'))).resolves.toBe('gnome+kde');
   });
 });

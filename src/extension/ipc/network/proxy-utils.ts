@@ -127,7 +127,10 @@ const normalizeBypass = (value?: string | string[]): string =>
   (Array.isArray(value) ? value.join(',') : value || '').trim().toLowerCase();
 
 const normalizeConfig = (config: ProxyConfig, manual = false): ProxyConfig => {
-  const hostname = config.hostname?.trim();
+  // A legacy explicit port with a blank host targeted localhost. Do not
+  // turn a wholly missing manual configuration into an implicit endpoint.
+  const hostname = manual && (config.hostname == null || config.hostname === '') && config.port != null && config.port !== ''
+    ? 'localhost' : config.hostname?.trim();
   // A manual proxy must not silently become a direct connection. Reject URI
   // delimiters as well, since this field is a hostname, not a complete URL.
   if (!hostname || /[\s/@?#\\%]/.test(hostname) || (hostname.startsWith('[') && !hostname.endsWith(']'))) {

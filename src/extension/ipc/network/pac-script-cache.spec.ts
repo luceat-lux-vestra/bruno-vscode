@@ -200,6 +200,7 @@ describe('PAC download cache', () => {
     } as unknown as Awaited<ReturnType<typeof fsPromises.open>>);
     try {
       const pending = getPacScript(pathToFileURL(join(tmpdir(), 'bruno-stalled-read.pac')).href, {});
+      const timedOut = expect(pending).rejects.toMatchObject({ code: 'ECONNABORTED' });
       await vi.advanceTimersByTimeAsync(0);
       expect(read).toHaveBeenCalledTimes(1);
       // Advance the monotonic clock without running the deadline timer: the
@@ -212,7 +213,7 @@ describe('PAC download cache', () => {
         clock.mockRestore();
       }
       await vi.advanceTimersByTimeAsync(5000);
-      await expect(pending).resolves.toBeUndefined();
+      await timedOut;
       expect(close).not.toHaveBeenCalled();
       const source = pathToFileURL(join(tmpdir(), 'bruno-stalled-read.pac')).href;
       // The native read still owns its reservation, even after the caller's
@@ -258,10 +259,11 @@ describe('PAC download cache', () => {
     const sources = ['a', 'b', 'c'].map((name) => pathToFileURL(join(directory, name)).href);
     try {
       const pending = sources.slice(0, 2).map((source) => getPacScript(source, {}));
+      const timeouts = Promise.all(pending.map((promise) => expect(promise).rejects.toMatchObject({ code: 'ECONNABORTED' })));
       await vi.advanceTimersByTimeAsync(0);
       expect(releases).toHaveLength(2);
       await vi.advanceTimersByTimeAsync(5000);
-      await expect(Promise.all(pending)).resolves.toEqual([undefined, undefined]);
+      await timeouts;
       await expect(getPacScript(sources[0], {})).rejects.toBeInstanceOf(PacLoaderBusyError);
       await expect(getPacScript(sources[2], {})).rejects.toBeInstanceOf(PacLoaderBusyError);
       await expect(resolveProxyRoute(new URL('https://example.test'), 'system', undefined,

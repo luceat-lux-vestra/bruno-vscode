@@ -21,6 +21,10 @@ const StyledWrapper = styled.div`
     }
   }
 
+  .discovery-alert {
+    color: ${(props) => props.theme.colors.text.yellow};
+  }
+
   .system-proxy-settings {
     label {
       color: ${(props) => props.theme.colors.text.yellow};
