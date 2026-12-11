@@ -9,44 +9,15 @@ const { getSystemProxy } = require('@usebruno/requests') as {
 
 // null = executable proven absent; undefined = unsuccessful lookup (including timeout).
 type ReadWindowsSetting = (command: string, args: string[]) => Promise<string | null | undefined>;
-const readWindowsSetting: ReadWindowsSetting = (command, args) =>
+const readSetting = (timeout: number): ReadWindowsSetting => (command, args) =>
   new Promise((resolve) => {
-    execFile(command, args, { timeout: 1500, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
+    execFile(command, args, { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
       resolve(error ? (error.code === 'ENOENT' ? null : undefined) : stdout);
     });
   });
-
-const normalizeBypass = (value: string): string =>
-  value.split(/[,;\s]+/).filter(Boolean).map((entry) => entry.toLowerCase()).sort().join(',');
-
-// The shared resolver uses the same windows-system source for WinINet,
-// WinHTTP and registry environment fallbacks. Only enable WinINet's
-// additional wildcard semantics when an active native proxy configuration
-// corroborates the selected bypass list. Ambiguous snapshots must not
-// silently turn a proxied request into a direct connection.
-export const confirmWindowsBypass = async (
-  bypass: string,
-  read: ReadWindowsSetting = readWindowsSetting
-): Promise<boolean> => {
-  const matches = (value?: string | null): boolean =>
-    !!value && normalizeBypass(value) === normalizeBypass(bypass);
-  const registry = await read('reg', [
-    'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
-  ]);
-  if (registry) {
-    const value = (name: string) => registryValue(registry, name);
-    const enabled = /^(?:0x0*1|1)$/i.test(value('ProxyEnable') || '');
-    if (value('AutoConfigURL') || (enabled && value('ProxyServer'))) {
-      return matches(value('ProxyOverride'));
-    }
-  }
-  const winHttp = await read('netsh', ['winhttp', 'show', 'proxy']);
-  if (!winHttp || !/^\s*Proxy Server\(s\)\s*:\s*\S+/im.test(winHttp)) {
-    return false;
-  }
-
-  return matches(winHttp.match(/^\s*Bypass List\s*:\s*([^\r\n]+)/im)?.[1]);
-};
+const readWindowsSetting = readSetting(1500);
+// Match the shared Windows discovery's per-command budget.
+const readWindowsProxySetting = readSetting(10_000);
 
 export type PacProvider = 'wininet' | 'gnome' | 'kde' | 'gnome+kde' | 'macos' | 'unknown';
 
@@ -62,6 +33,102 @@ const registryValue = (output: string, name: string): string | undefined => {
   }
 
   return undefined;
+};
+
+const normalizeProxyUrl = (proxy?: string | null): string | null =>
+  proxy ? (/^[a-z][a-z0-9+.-]*:\/\//i.test(proxy) ? proxy : 'http://' + proxy) : null;
+const normalizeBypass = (value?: string | null): string | null =>
+  value?.split(/[,;\s]+/).filter(Boolean).join(',') || null;
+
+type WindowsProxyProvider = 'wininet' | 'winhttp' | 'machine-environment' | 'user-environment';
+type WindowsProxySnapshot = { provider: WindowsProxyProvider; config: SystemProxyConfig };
+
+const nativeProxyConfig = (server: string, bypass?: string): SystemProxyConfig => {
+  let httpProxy: string | null = null;
+  let httpsProxy: string | null = null;
+  if (server.includes('=')) {
+    for (const entry of server.split(';')) {
+      const [protocol, proxy] = entry.split('=');
+      if (!proxy) continue;
+      if (protocol === 'http') httpProxy = normalizeProxyUrl(proxy);
+      if (protocol === 'https') httpsProxy = normalizeProxyUrl(proxy);
+    }
+  } else {
+    httpProxy = httpsProxy = normalizeProxyUrl(server);
+  }
+
+  return { http_proxy: httpProxy, https_proxy: httpsProxy,
+    no_proxy: bypass === '(none)' ? null : normalizeBypass(bypass) };
+};
+
+// The shared resolver collapses all four providers into windows-system.
+// Select the endpoint and bypass grammar from the same read instead of
+// re-reading another provider and comparing only its bypass text.
+const readWindowsProxySnapshot = async (read: ReadWindowsSetting): Promise<WindowsProxySnapshot | undefined> => {
+  const registry = await read('reg', ['query', registryPath]);
+  if (registry) {
+    const value = (name: string) => registryValue(registry, name);
+    const enabled = /^(?:0x0*1|1)$/i.test(value('ProxyEnable') || '');
+    const server = value('ProxyServer');
+    const pac = value('AutoConfigURL');
+    if (pac || (enabled && server)) {
+      const config = enabled && server ? nativeProxyConfig(server, value('ProxyOverride'))
+        : { http_proxy: null, https_proxy: null, no_proxy: null };
+
+      return { provider: 'wininet', config: { ...config, pac_url: pac || null } };
+    }
+  }
+  const winHttp = await read('netsh', ['winhttp', 'show', 'proxy']);
+  if (winHttp && !winHttp.includes('Direct access (no proxy server)')) {
+    const server = winHttp.match(/^[ \t]*Proxy Server\(s\)[ \t]*:[ \t]*([^\r\n]+)/im)?.[1]?.trim();
+    if (server) {
+      const bypass = winHttp.match(/^[ \t]*Bypass List[ \t]*:[ \t]*([^\r\n]+)/im)?.[1]?.trim();
+
+      return { provider: 'winhttp', config: nativeProxyConfig(server, bypass) };
+    }
+  }
+  const environmentProviders: Array<[WindowsProxyProvider, string]> = [
+    ['machine-environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'],
+    ['user-environment', 'HKCU\\Environment']
+  ];
+  for (const [provider, path] of environmentProviders) {
+    const registry = await read('reg', ['query', path]);
+    if (!registry) continue;
+    const httpProxy = normalizeProxyUrl(registryValue(registry, 'HTTP_PROXY'));
+    const httpsProxy = normalizeProxyUrl(registryValue(registry, 'HTTPS_PROXY'));
+    if (httpProxy || httpsProxy) {
+      return { provider, config: { http_proxy: httpProxy, https_proxy: httpsProxy,
+        no_proxy: normalizeBypass(registryValue(registry, 'NO_PROXY')) } };
+    }
+  }
+
+  return undefined;
+};
+
+export const discoverWindowsProxy = async (read: ReadWindowsSetting = readWindowsProxySetting): Promise<SystemProxyConfig> => {
+  // Capture the process overrides before the first await, just as the shared resolver does.
+  const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
+  const environment = {
+    http_proxy: normalizeProxyUrl(http_proxy || HTTP_PROXY || all_proxy || ALL_PROXY),
+    https_proxy: normalizeProxyUrl(https_proxy || HTTPS_PROXY || all_proxy || ALL_PROXY),
+    no_proxy: normalizeBypass(no_proxy || NO_PROXY)
+  };
+  const snapshot = await readWindowsProxySnapshot(read);
+  if (!snapshot) {
+    return { ...environment, source: 'environment' };
+  }
+  const { provider, config } = snapshot;
+  const native = provider === 'wininet' || provider === 'winhttp';
+
+  return {
+    http_proxy: environment.http_proxy || config.http_proxy,
+    https_proxy: environment.https_proxy || config.https_proxy,
+    no_proxy: environment.no_proxy || config.no_proxy,
+    pac_url: config.pac_url || null,
+    source: environment.http_proxy || environment.https_proxy ? 'windows-system + environment' : 'windows-system',
+    windowsBypass: native && !environment.no_proxy && !config.pac_url && Boolean(config.no_proxy),
+    ...(config.pac_url && { pacProvider: 'wininet' as const })
+  };
 };
 
 /** Corroborate Linux PAC provenance against the pinned resolver's provider order. */
@@ -153,7 +220,7 @@ export const confirmNoSystemPac = async (
   return false;
 };
 
-export const discoverSystemProxy = (resolve = getSystemProxy): Promise<SystemProxyConfig> => {
+export const discoverSystemProxy = (resolve = getSystemProxy, platform = process.platform): Promise<SystemProxyConfig> => {
   const saved = new Map<string, string>();
   try {
     for (const key of Object.keys(process.env)) {
@@ -173,17 +240,16 @@ export const discoverSystemProxy = (resolve = getSystemProxy): Promise<SystemPro
     }
     // @usebruno/requests 0.23.0 captures its environment before the first await.
     // Restore synchronously: never hold altered environment across OS discovery.
-    const hasEnvironmentBypass = Object.entries(process.env).some(([key, value]) =>
-      key.toLowerCase() === 'no_proxy' && Boolean(value?.trim()));
+    if (platform === 'win32') {
+      return discoverWindowsProxy();
+    }
+
     return resolve().then(async (system) => {
       if (system.pac_url) {
         return { ...system, pacProvider: await identifyPacProvider(system) };
       }
-      if (process.platform !== 'win32' || hasEnvironmentBypass ||
-          !system.source?.startsWith('windows-system') || !system.no_proxy || system.pac_url) {
-        return system;
-      }
-      return { ...system, windowsBypass: await confirmWindowsBypass(system.no_proxy) };
+
+      return system;
     });
   } finally {
     for (const [key, value] of saved) {
