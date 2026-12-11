@@ -1,4 +1,5 @@
 import type { SystemProxyEnvVariables } from '@bruno-types/app/preferences';
+import type { OAuth2CredentialsUpdate } from '@bruno-types/common/auth';
 import { useEffect } from 'react';
 import {
   updateCookies,
@@ -477,7 +478,7 @@ const useIpcEvents = () => {
     });
 
     const removeCollectionOauth2CredentialsUpdatesListener = ipcRenderer.on('main:credentials-update', (val: unknown) => {
-      const credData = val as Partial<CollectionAddOauth2CredentialsByUrlPayload>;
+      const credData = val as Partial<OAuth2CredentialsUpdate>;
       const payload: CollectionAddOauth2CredentialsByUrlPayload = {
         collectionUid: credData.collectionUid || '',
         itemUid: credData.itemUid || null,

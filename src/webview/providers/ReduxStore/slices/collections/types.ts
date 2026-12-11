@@ -3,6 +3,7 @@
  */
 import type { UID, KeyValue, AuthMode, BrunoVariableDataType, ScriptErrorContext } from '@bruno-types';
 import type { AppCollection, AppItem, DotEnvVariable, RequestSent, SecurityConfig } from '@bruno-types';
+import type { OAuth2CredentialsUpdate } from '@bruno-types/common/auth';
 
 export interface CollectionUidPayload {
   collectionUid: UID;
@@ -582,16 +583,7 @@ export interface StreamDataReceivedPayload extends ItemUidPayload {
   [key: string]: unknown;
 }
 
-export interface CollectionAddOauth2CredentialsByUrlPayload extends CollectionUidPayload {
-  itemUid?: UID | null;
-  folderUid?: UID | null;
-  url: string;
-  credentialsId: string;
-  credentials: Record<string, unknown> | null;
-  debugInfo?: { data: unknown[] };
-  credentialsRetained?: boolean;
-  error?: string;
-}
+export type CollectionAddOauth2CredentialsByUrlPayload = OAuth2CredentialsUpdate;
 
 /** Without a url, clears every entry for the credentialsId (bru.resetOauth2Credential). */
 export interface CollectionClearOauth2CredentialsPayload extends CollectionUidPayload {

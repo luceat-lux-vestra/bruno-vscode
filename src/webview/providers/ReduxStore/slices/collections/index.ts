@@ -2652,7 +2652,7 @@ export const collectionsSlice = createSlice({
         const filtered = collection.oauth2Credentials.filter(
           (creds: OAuth2CredentialEntry) => !(creds.url === url && creds.collectionUid === collectionUid && creds.credentialsId === credentialsId)
         );
-        filtered.push({ collectionUid, folderUid: folderUid || null, itemUid: itemUid || null, url, credentials, credentialsId, debugInfo });
+        filtered.push({ collectionUid, folderUid: folderUid || null, itemUid: itemUid || null, url, credentials: credentials ?? null, credentialsId, debugInfo });
         collection.oauth2Credentials = filtered;
       }
 

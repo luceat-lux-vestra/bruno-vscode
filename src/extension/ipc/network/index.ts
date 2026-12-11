@@ -10,7 +10,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { cloneDeep, get, filter, forOwn } from 'lodash';
 import { utils as brunoUtilsRaw } from '@usebruno/common';
 import type { NetworkLogEntry, RequestSent, ResponseTimeline, ScriptErrorContext, ScriptMetadata } from '@bruno-types';
-import { registerHandler, sendToWebview, broadcastToAllWebviews } from '../handlers';
+import { registerHandler, sendToWebview, broadcastToAllWebviews, captureWebviewSender } from '../handlers';
+import type { OAuth2CredentialsUpdate } from '@bruno-types/common/auth';
 import { prepareRequest, setAuthHeaders, applyWsseHeader, BrunoRequest as PrepareRequestType } from './prepare-request';
 import { interpolateVars } from './interpolate-vars';
 import { createAxiosInstance, axiosOptionsFromCertsAndProxyConfig, AxiosInstanceOptions } from './axios-instance';
@@ -986,6 +987,7 @@ const notifyScriptExecution = (
 const registerNetworkIpc = (): void => {
   // Main HTTP request handler - called by webview
   registerHandler('send-http-request', async (args) => {
+    const sendToOrigin = captureWebviewSender();
     const [item, collection, environment] = args as [unknown, unknown, unknown, Record<string, string>];
 
     const _collection = collection as Record<string, unknown>;
@@ -1275,19 +1277,9 @@ const registerNetworkIpc = (): void => {
       // Use scriptRequest so pre-request script changes are respected
       // scriptRequest will be mutated by interpolateVars inside executeRequest
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
-      const oauth2Credentials = (scriptRequest as {
-        oauth2Credentials?: {
-          credentials?: unknown;
-          credentialsRetained?: boolean;
-          error?: string;
-          url?: string;
-          credentialsId?: string;
-          folderUid?: string;
-          debugInfo?: { data: unknown[] };
-        }
-      }).oauth2Credentials;
+      const oauth2Credentials = (scriptRequest as { oauth2Credentials?: OAuth2CredentialsUpdate }).oauth2Credentials;
       if (oauth2Credentials?.debugInfo || oauth2Credentials?.error) {
-        sendToWebview('main:credentials-update', {
+        const payload: OAuth2CredentialsUpdate = {
           collectionUid,
           itemUid,
           folderUid: oauth2Credentials.folderUid ?? null,
@@ -1299,7 +1291,8 @@ const registerNetworkIpc = (): void => {
           credentialsRetained: oauth2Credentials.credentialsRetained ?? !oauth2Credentials.credentials,
           error: oauth2Credentials.error,
           debugInfo: oauth2Credentials.debugInfo
-        });
+        };
+        sendToOrigin('main:credentials-update', payload);
       }
 
       await handleNetworkFailure(result, scriptRequest, scriptContext);

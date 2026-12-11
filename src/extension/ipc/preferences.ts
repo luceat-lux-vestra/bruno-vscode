@@ -2,11 +2,14 @@
 import * as vscode from 'vscode';
 import { registerHandler, registerEventListener, emit, sendToWebview, broadcastToAllWebviews } from './handlers';
 import { getPreferences, savePreferences } from '../store/preferences';
-import { getEnvironmentProxyConfig, getSystemProxyConfig } from './network/proxy-utils';
+import { getEnvironmentProxyConfig, getSystemProxyConfig, setSystemProxySnapshotListener } from './network/proxy-utils';
 import { toSystemProxyDisplay } from './system-proxy-display';
 import { globalEnvironmentsStore } from '../store/global-environments';
 
 const registerPreferencesIpc = (): void => {
+  setSystemProxySnapshotListener((config) => {
+    broadcastToAllWebviews('main:load-system-proxy-env', toSystemProxyDisplay(config));
+  });
   registerHandler('renderer:ready', async () => {
     const preferences = getPreferences();
     sendToWebview('main:load-preferences', preferences);

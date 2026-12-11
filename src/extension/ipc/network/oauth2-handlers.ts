@@ -17,7 +17,7 @@ import { getProcessEnvVars } from '../../store/process-env';
 import { isAuthorizationInProgress, cancelAuthorization } from './authorize-user-in-system-browser';
 import { interpolate } from '@usebruno/common';
 import { cloneDeep } from 'lodash';
-import type { OAuth2 } from '@bruno-types/common/auth';
+import type { OAuth2, OAuth2CredentialsUpdate } from '@bruno-types/common/auth';
 
 export interface OAuth2VariableContext {
   envVars?: Record<string, unknown>;
@@ -315,15 +315,11 @@ export async function applyOAuth2ToRequest(
   // Report failed exchanges independently of whether a token can be placed.
   if (result) {
     const existingOauth2Creds = request.oauth2Credentials as { folderUid?: string } | undefined;
-    request.oauth2Credentials = {
-      credentials: result.credentials,
-      credentialsRetained: result.credentialsRetained,
-      error: result.error,
-      url: result.url,
-      collectionUid,
+    const update: OAuth2CredentialsUpdate = {
+      ...result,
       credentialsId: effectiveCredentialsId,
-      debugInfo: result.debugInfo,
       folderUid: existingOauth2Creds?.folderUid
     };
+    request.oauth2Credentials = update;
   }
 }

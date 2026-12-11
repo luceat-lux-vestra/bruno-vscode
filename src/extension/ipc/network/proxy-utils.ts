@@ -52,6 +52,20 @@ const SYSTEM_PROXY_TTL_MS = 30_000;
 type SystemProxyEntry = { key: string; expiresAt: number; result: Promise<SystemProxyConfig> };
 let discovery: SystemProxyEntry | undefined;
 let knownPac: { url: string; provider: PacProvider } | undefined;
+let snapshotListener: ((snapshot: SystemProxyConfig) => void) | undefined;
+
+export const setSystemProxySnapshotListener = (listener: (snapshot: SystemProxyConfig) => void): void => {
+  snapshotListener = listener;
+};
+
+const publishSystemProxySnapshot = (snapshot: SystemProxyConfig): void => {
+  // UI delivery must never affect route selection.
+  try {
+    snapshotListener?.(snapshot);
+  } catch {
+    // The originating webview may already have been disposed.
+  }
+};
 
 const environmentProxy = (values: Array<string | undefined>, protocol: 'http' | 'https'): string | undefined => {
   const value = values.map((candidate) => candidate?.trim()).find(Boolean);
@@ -107,12 +121,14 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
         entry.expiresAt = system.source === 'environment' ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
         if (discovery === entry) {
           knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
+          publishSystemProxySnapshot(snapshot);
         }
 
         return snapshot;
       }).catch((error) => {
         if (discovery === entry) {
           discovery = undefined;
+          publishSystemProxySnapshot({ ...environment, discoveryError: true });
         }
         throw error;
       })

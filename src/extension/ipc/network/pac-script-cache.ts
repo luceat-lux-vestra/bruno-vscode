@@ -229,12 +229,12 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
         if (remaining <= 0) {
           throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
         }
-        let response;
+        let response: import('axios').AxiosResponse<Readable>;
         try {
           response = await axios.get<Readable>(url.href, {
-          timeout: remaining, signal, proxy: false, responseType: 'stream',
-          maxRedirects: 0, httpsAgent: agent, transport,
-          // Own every response stream, including non-success responses.
+            timeout: remaining, signal, proxy: false, responseType: 'stream',
+            maxRedirects: 0, httpsAgent: agent, transport,
+            // Own every response stream, including non-success responses.
             validateStatus: () => true
           });
         } catch (error) {
