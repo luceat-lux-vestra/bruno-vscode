@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRequest, parseRequestViaWorker } from './parse';
+import { activateTimeoutProbe, disposeTimeoutProbe, parseRequest, parseRequestViaWorker } from './parse';
 
 describe('saved HTTP timeout inheritance', () => {
   it.each([undefined, 0, 500, 'inherit'])('preserves Bru timeout %s', (timeout) => {
@@ -57,6 +57,21 @@ describe('saved HTTP timeout inheritance', () => {
     ]);
     expect(inherited.settings.timeout).toBeUndefined();
     expect(unlimited.settings.timeout).toBe(0);
+  }, 15000);
+
+  it('does not recreate the recovery worker after disposal', async () => {
+    const source = [
+      'meta {', '  name: timeout', '  type: http', '  seq: 1', '}',
+      'get {', '  url: http://example.test', '  body: none', '  auth: none', '}',
+      'settings {', '  encodeUrl: true', '}'
+    ].join('\n');
+    disposeTimeoutProbe();
+    try {
+      await expect(parseRequestViaWorker(source, { format: 'bru' })).rejects.toThrow('disposed');
+    } finally {
+      activateTimeoutProbe();
+    }
+    expect((await parseRequestViaWorker(source, { format: 'bru' })).settings.timeout).toBeUndefined();
   }, 15000);
 
   it.each([undefined, 0])('preserves YAML timeout through rename and serialization: %s', async (timeout) => {

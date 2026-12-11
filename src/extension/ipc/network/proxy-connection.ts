@@ -134,7 +134,9 @@ const connectHttpTunnel = async (
 ): Promise<net.Socket> => {
   signal.throwIfAborted();
   const { host, port } = options;
-  if (!host) throw new TypeError('No host defined');
+  if (!host) {
+    throw new TypeError('No host defined');
+  }
   const authority = (net.isIPv6(host) ? '[' + host + ']' : host) + ':' + port;
   const headers = { ...(typeof agent.proxyHeaders === 'function' ? agent.proxyHeaders() : agent.proxyHeaders) };
   headers.Host = authority;
@@ -185,8 +187,11 @@ const connectHttpTunnel = async (
         reject(new Error('Unexpected proxy CONNECT response'));
       });
       signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
-      else connectRequest.end();
+      if (signal.aborted) {
+        abort();
+      } else {
+        connectRequest.end();
+      }
     });
     signal.throwIfAborted();
     const connect = { statusCode: response.statusCode, statusText: response.statusMessage, headers: response.headers };
@@ -195,7 +200,9 @@ const connectHttpTunnel = async (
     signal.throwIfAborted();
 
     if (response.statusCode === 200) {
-      if (head.length) socket.unshift(head);
+      if (head.length) {
+        socket.unshift(head);
+      }
       if (options.secureEndpoint) {
         const { host: destination, port: _port, path: _path, ...tlsOptions } = options;
         handoff = tls.connect({
@@ -210,7 +217,18 @@ const connectHttpTunnel = async (
       }
       request.once('socket', (assigned: net.Socket) => assigned.resume());
     } else {
-      // Preserve the agent's non-200 behavior without sending any buffered
+      // Replay only a fully buffered, explicitly framed rejection. A partial
+      // or close-delimited response cannot be reconstructed from CONNECT head.
+      // Report the proxy status as a connection error instead of exposing a
+      // truncated response or sending destination headers to the proxy.
+      const length = response.headers['content-length'];
+      if (response.headers['transfer-encoding'] || typeof length !== 'string' ||
+          !/^\d+$/.test(length) || Number(length) !== head.length) {
+        throw Object.assign(new Error(`Proxy CONNECT rejected (HTTP ${response.statusCode})`), {
+          code: 'EPROXYCONNECT', status: response.statusCode
+        });
+      }
+      // Preserve complete framed rejection responses without sending the
       // destination request (including auth) on the rejected proxy socket.
       const lines = ['HTTP/' + response.httpVersion + ' ' + response.statusCode + ' ' + (response.statusMessage || '')];
       for (let i = 0; i < response.rawHeaders.length; i += 2) {
@@ -234,7 +252,9 @@ const connectHttpTunnel = async (
   } catch (error) {
     abort();
     release();
-    if (signal.aborted) throw signal.reason;
+    if (signal.aborted) {
+      throw signal.reason;
+    }
     // Native parser errors include rawPacket; do not expose proxy response
     // bytes through an error object's properties.
     const code = (error as NodeJS.ErrnoException)?.code;

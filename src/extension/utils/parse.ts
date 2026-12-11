@@ -62,6 +62,22 @@ const PROBE_WORKER_IDLE_MS = 30_000;
 let probeWorker: Worker | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let probeQueue: Promise<void> = Promise.resolve();
+let probeGeneration = 0;
+let probeDisposed = false;
+
+export const activateTimeoutProbe = (): void => {
+  probeDisposed = false;
+};
+
+export const disposeTimeoutProbe = (): void => {
+  probeDisposed = true;
+  probeGeneration += 1;
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  if (probeWorker) {
+    retireWorker(probeWorker);
+  }
+};
 
 const retireWorker = (worker: Worker): void => {
   if (probeWorker === worker) {
@@ -78,10 +94,14 @@ const getProbeWorker = (): Worker => {
     probeWorker = worker;
     // Also observe infrastructure failures between tasks.
     worker.on('error', () => {
-      if (probeWorker === worker) probeWorker = undefined;
+      if (probeWorker === worker) {
+        probeWorker = undefined;
+      }
     });
     worker.on('exit', () => {
-      if (probeWorker === worker) probeWorker = undefined;
+      if (probeWorker === worker) {
+        probeWorker = undefined;
+      }
     });
   }
 
@@ -89,7 +109,11 @@ const getProbeWorker = (): Worker => {
 };
 
 const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean> => {
+  const generation = probeGeneration;
   const result = probeQueue.then(async () => {
+    if (probeDisposed || generation !== probeGeneration) {
+      throw new Error('Timeout recovery worker is disposed');
+    }
     const worker = getProbeWorker();
     worker.ref();
     try {
@@ -140,16 +164,24 @@ const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean
 export const parseRequest = (content: string, options?: ParseOptions): any => {
   const source = stripDirtyMarker(content);
   const item = parseRequestFile(source, options);
-  if (!needsTimeoutRecovery(item)) return item;
+  if (!needsTimeoutRecovery(item)) {
+    return item;
+  }
 
   return restoreOmittedTimeout(options?.format, item, hasExplicitZeroTimeout(source, options?.format));
 };
 
 export const parseRequestViaWorker = async (content: string, options?: ParseOptions): Promise<any> => {
   const source = stripDirtyMarker(content);
+  const generation = probeGeneration;
   const item = await parseRequestFileViaWorker(source, options);
-  if (!needsTimeoutRecovery(item)) return item;
+  if (!needsTimeoutRecovery(item)) {
+    return item;
+  }
 
+  if (probeDisposed || generation !== probeGeneration) {
+    throw new Error('Timeout recovery worker is disposed');
+  }
   // Never reparse a full document on the extension host after the shared worker.
   return restoreOmittedTimeout(options?.format, item, await probeTimeoutViaWorker(source, options?.format));
 };
