@@ -177,86 +177,86 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   const deadline = createRequestDeadline(DOWNLOAD_TIMEOUT_MS)!;
   const signal = controller.signal;
   const operation = (async (): Promise<string | undefined> => {
-      let agent: https.Agent | undefined;
-      try {
-        let url = new URL(source);
-        if (url.protocol === 'file:') {
-          return await getLocalPac(url.href);
+    let agent: https.Agent | undefined;
+    try {
+      let url = new URL(source);
+      if (url.protocol === 'file:') {
+        return await getLocalPac(url.href);
+      }
+      // An HTTP PAC source can redirect to HTTPS. Configure trust before
+      // the first request so every HTTPS hop uses the same policy.
+      agent = new https.Agent(trust);
+      // Axios does not expose arbitrary TLS request options. Supply them at
+      // the Node transport boundary, where they survive VS Code agent replacement.
+      // Custom transports bypass Axios's redirect handler, so follow bounded
+      // redirects explicitly with the same trust policy and download budget.
+      const transport = {
+        request: (options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) =>
+          options.protocol === 'https:'
+            ? https.request({ ...options, ...trust }, callback)
+            : http.request(options, callback)
+      };
+      for (let redirects = 0; ; redirects++) {
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+          return undefined;
         }
-        // An HTTP PAC source can redirect to HTTPS. Configure trust before
-        // the first request so every HTTPS hop uses the same policy.
-        agent = new https.Agent(trust);
-        // Axios does not expose arbitrary TLS request options. Supply them at
-        // the Node transport boundary, where they survive VS Code agent replacement.
-        // Custom transports bypass Axios's redirect handler, so follow bounded
-        // redirects explicitly with the same trust policy and download budget.
-        const transport = {
-          request: (options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) =>
-            options.protocol === 'https:'
-              ? https.request({ ...options, ...trust }, callback)
-              : http.request(options, callback)
-        };
-        for (let redirects = 0; ; redirects++) {
-          if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-            return undefined;
-          }
-          const remaining = Math.ceil(deadline.expiresAt - monotonicNow());
-          if (remaining <= 0) {
-            throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
-          }
-          const response = await axios.get<Readable>(url.href, {
-            timeout: remaining, signal, proxy: false, responseType: 'stream',
-            maxRedirects: 0, httpsAgent: agent, transport,
-            // Own every response stream, including non-success responses.
-            validateStatus: () => true
-          });
-          const abortBody = () => { response.data.destroy(); };
-          // Observe a late response even if the caller's bounded wait expired.
-          signal.addEventListener('abort', abortBody, { once: true });
-          try {
-            if (signal.aborted) {
-              response.data.destroy();
-              throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
-            }
-            if (response.status >= 300 && response.status < 400) {
-              const location = response.headers?.location;
-              if (redirects >= MAX_REDIRECTS || typeof location !== 'string' || !location) {
-                return undefined;
-              }
-              const next = new URL(location, url);
-              // Absolute same-origin redirects do not inherit URL userinfo.
-              // Never carry credentials to a different origin.
-              if (next.origin === url.origin && !next.username && !next.password) {
-                next.username = url.username;
-                next.password = url.password;
-              }
-              url = next;
-              continue;
-            }
-            if (response.status < 200 || response.status >= 300) {
-              return undefined;
-            }
-
-            return await readHttpPac(response.data);
-          } finally {
-            signal.removeEventListener('abort', abortBody);
-            response.data.destroy();
-          }
-        }
-      } catch (error) {
-        if (error instanceof PacLoaderBusyError) {
-          throw error;
-        }
-        if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
-            (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT))) {
+        const remaining = Math.ceil(deadline.expiresAt - monotonicNow());
+        if (remaining <= 0) {
           throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
         }
-        // Ordinary PAC download failure retains the desktop DIRECT fallback.
-        return undefined;
-      } finally {
-        agent?.destroy();
+        const response = await axios.get<Readable>(url.href, {
+          timeout: remaining, signal, proxy: false, responseType: 'stream',
+          maxRedirects: 0, httpsAgent: agent, transport,
+          // Own every response stream, including non-success responses.
+          validateStatus: () => true
+        });
+        const abortBody = () => { response.data.destroy(); };
+        // Observe a late response even if the caller's bounded wait expired.
+        signal.addEventListener('abort', abortBody, { once: true });
+        try {
+          if (signal.aborted) {
+            response.data.destroy();
+            throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
+          }
+          if (response.status >= 300 && response.status < 400) {
+            const location = response.headers?.location;
+            if (redirects >= MAX_REDIRECTS || typeof location !== 'string' || !location) {
+              return undefined;
+            }
+            const next = new URL(location, url);
+            // Absolute same-origin redirects do not inherit URL userinfo.
+            // Never carry credentials to a different origin.
+            if (next.origin === url.origin && !next.username && !next.password) {
+              next.username = url.username;
+              next.password = url.password;
+            }
+            url = next;
+            continue;
+          }
+          if (response.status < 200 || response.status >= 300) {
+            return undefined;
+          }
+
+          return await readHttpPac(response.data);
+        } finally {
+          signal.removeEventListener('abort', abortBody);
+          response.data.destroy();
+        }
       }
-    })();
+    } catch (error) {
+      if (error instanceof PacLoaderBusyError) {
+        throw error;
+      }
+      if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
+          (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT))) {
+        throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
+      }
+      // Ordinary PAC download failure retains the desktop DIRECT fallback.
+      return undefined;
+    } finally {
+      agent?.destroy();
+    }
+  })();
   // The HTTP reservation follows the underlying operation, not the evictable
   // cached result or a caller's deadline. Local reads have their own registry.
   const script = isHttp ? waitForProxyResolution(() => operation, undefined, deadline).finally(() => controller.abort()) : operation;

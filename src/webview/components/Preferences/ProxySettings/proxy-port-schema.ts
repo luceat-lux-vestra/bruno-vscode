@@ -1,7 +1,7 @@
 import * as Yup from 'yup';
 
 // Formik uses an empty string for a cleared number input. Only omission
-// selects the protocol default; explicit zero must fail range validation.
+// selects the manual proxy default; explicit zero must fail range validation.
 export const proxyPortSchema = Yup.number()
   .min(1)
   .max(65535)
@@ -22,4 +22,10 @@ export const normalizeInactiveProxyPort = <T extends { disabled?: boolean; inher
     ...values,
     config: { ...values.config, port: proxyPortSchema.isValidSync(savedPort) ? savedPort : null }
   };
+};
+
+/** Both manual and automatic saves share this validation. */
+export const isCollectionProxyPortValid = (proxy: unknown): boolean => {
+  const value = proxy as { inherit?: boolean; disabled?: boolean; config?: { port?: unknown } } | null | undefined;
+  return value?.inherit !== false || Boolean(value.disabled) || proxyPortSchema.isValidSync(value.config?.port);
 };

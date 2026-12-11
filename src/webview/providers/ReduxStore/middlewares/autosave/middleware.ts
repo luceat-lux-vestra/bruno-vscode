@@ -95,7 +95,9 @@ const scheduleAutoSave = (key: any, save: any, interval: any) => {
   clearTimeout(pendingTimers[key]);
 
   pendingTimers[key] = setTimeout(() => {
-    save();
+    // The draft stays dirty on validation or persistence failure; do not
+    // leave a rejected automatic save as an unhandled promise rejection.
+    void Promise.resolve().then(() => save()).catch((): void => {});
     delete pendingTimers[key];
   }, interval);
 };

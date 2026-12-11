@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { proxyPortSchema, normalizeInactiveProxyPort } from './proxy-port-schema';
+import { proxyPortSchema, normalizeInactiveProxyPort, isCollectionProxyPortValid } from './proxy-port-schema';
 import * as Yup from 'yup';
 
 describe('proxy port validation', () => {
@@ -32,5 +32,16 @@ describe('proxy mode switching', () => {
 
   it('keeps rejecting an invalid active port', async () => {
     await expect(schema.validate({ disabled: false, inherit: false, config: { port: 0 } })).rejects.toThrow();
+  });
+});
+
+describe('collection save proxy port validation', () => {
+  it.each([undefined, null, '', 8080, '3128'])('accepts valid active port %s', (port) => {
+    expect(isCollectionProxyPortValid({ inherit: false, config: { port } })).toBe(true);
+  });
+  it.each([0, '0', 1.5, 65536])('rejects invalid active port %s but permits inactive configurations', (port) => {
+    expect(isCollectionProxyPortValid({ inherit: false, config: { port } })).toBe(false);
+    expect(isCollectionProxyPortValid({ inherit: false, disabled: true, config: { port } })).toBe(true);
+    expect(isCollectionProxyPortValid({ inherit: true, config: { port } })).toBe(true);
   });
 });

@@ -904,6 +904,9 @@ describe('OAuth2 refresh credential lifecycle', () => {
       expect(update).toHaveBeenCalledTimes(autoFetchToken && freshSuccess ? 1 : 0);
       if (!autoFetchToken || !freshSuccess) {
         expect(result.credentialsRetained).toBe(true);
+        if (autoFetchToken) {
+          expect(result.error).toBe('invalid_request');
+        }
       }
     } finally {
       axios.defaults.adapter = originalAdapter;

@@ -11,7 +11,7 @@ import trim from 'lodash/trim';
 import type { RootState, AppDispatch } from 'providers/ReduxStore/index';
 import type { AppCollection, AppItem, DotEnvVariable, RequestSent } from '@bruno-types';
 import type { OAuth2TokenResult } from '@bruno-types/common/auth';
-import { proxyPortSchema } from 'components/Preferences/ProxySettings/proxy-port-schema';
+import { isCollectionProxyPortValid } from 'components/Preferences/ProxySettings/proxy-port-schema';
 import { variableNameRegex } from 'utils/common/regex';
 
 /** Redux thunk action creator type */
@@ -2551,7 +2551,7 @@ export const saveCollectionSettings = (collectionUid: any, brunoConfig: Record<s
 
     const brunoConfigToSave = brunoConfig || (collectionCopy.draft && collectionCopy.draft.brunoConfig);
     const proxy = get(brunoConfigToSave, 'proxy');
-    if (proxy?.inherit === false && !proxy.disabled && !proxyPortSchema.isValidSync(proxy.config?.port)) {
+    if (!isCollectionProxyPortValid(proxy)) {
       if (!silent) {
         toast.error('Specify port between 1 and 65535');
       }

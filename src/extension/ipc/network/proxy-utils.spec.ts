@@ -25,6 +25,7 @@ const workers = vi.hoisted(() => [] as Array<{ worker: Worker; url: string; onli
 // Block the sibling before PAC evaluation, not just before result delivery.
 const evaluationGate = vi.hoisted(() => ({ url: '', buffer: undefined as SharedArrayBuffer | undefined }));
 const terminationGate = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined, started: false }));
+const startupFailure = vi.hoisted(() => ({ code: '' }));
 const beforeTerminationGate = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined, started: false }));
 const boundedAssertion = async (assertion: PromiseLike<unknown>): Promise<void> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -40,6 +41,9 @@ vi.mock('worker_threads', async (importOriginal) => {
   const actual = await importOriginal<typeof import('worker_threads')>();
   class ObservedWorker extends actual.Worker {
     constructor(filename: string | URL, options?: WorkerOptions) {
+      if (startupFailure.code) {
+        throw Object.assign(new Error('Worker startup failed'), { code: startupFailure.code });
+      }
       const url = String(options?.workerData?.requestUrl);
       const gate = url === evaluationGate.url ? evaluationGate.buffer : undefined;
       super(gate ? 'const { workerData } = require("worker_threads"); Atomics.wait(new Int32Array(workerData.gate), 0, 0); require(workerData.filename);' : filename,
@@ -691,6 +695,23 @@ describe('proxy routing using the shared requests package', () => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 10000);
+
+  it('does not select DIRECT when worker creation fails from resource exhaustion', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-worker-startup-'));
+    try {
+      const file = join(directory, 'proxy.pac');
+      await writeFile(file, 'function FindProxyForURL() { return "PROXY proxy.example.com:8080"; }');
+      const system = { pac_url: pathToFileURL(file).href };
+      const target = new URL('http://startup.test');
+      startupFailure.code = 'ERR_WORKER_INIT_FAILED';
+      await expect(resolveProxyRoute(target, 'system', undefined, system)).rejects.toMatchObject({ code: 'EBUSY' });
+      startupFailure.code = '';
+      await expect(resolveProxyRoute(target, 'system', undefined, system)).resolves.toMatchObject({ kind: 'proxy' });
+    } finally {
+      startupFailure.code = '';
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
 
   it('rejects excess concurrent PAC workers and admits a retry after an actual exit', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-worker-limit-'));
