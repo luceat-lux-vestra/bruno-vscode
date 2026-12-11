@@ -122,6 +122,7 @@ const parseDataFromResponse = (
 };
 
 interface BrunoRequest extends OAuth2CredentialRequest {
+  oauth2Credentials?: OAuth2CredentialsUpdate | null;
   uid?: string;
   /** The sandbox names the compiled script after this, so stack frames resolve. */
   pathname?: string;
@@ -404,9 +405,8 @@ const executeRequest = async (
         runtimeVariables: context.runtimeVariables,
         processEnvVars: context.processEnvVars
       }, certsAndProxyConfigFor);
-      const oauth2Result = (interpolatedRequest as unknown as Record<string, unknown>).oauth2Credentials;
-      if (oauth2Result) {
-        (request as unknown as Record<string, unknown>).oauth2Credentials = oauth2Result;
+      if (interpolatedRequest.oauth2Credentials) {
+        request.oauth2Credentials = interpolatedRequest.oauth2Credentials;
       }
     }
 
@@ -1277,7 +1277,7 @@ const registerNetworkIpc = (): void => {
       // Use scriptRequest so pre-request script changes are respected
       // scriptRequest will be mutated by interpolateVars inside executeRequest
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
-      const oauth2Credentials = (scriptRequest as { oauth2Credentials?: OAuth2CredentialsUpdate }).oauth2Credentials;
+      const oauth2Credentials = scriptRequest.oauth2Credentials;
       if (oauth2Credentials?.debugInfo || oauth2Credentials?.error) {
         const payload: OAuth2CredentialsUpdate = {
           collectionUid,
