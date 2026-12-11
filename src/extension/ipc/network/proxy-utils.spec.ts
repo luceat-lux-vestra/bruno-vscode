@@ -435,7 +435,7 @@ describe('proxy routing using the shared requests package', () => {
         }
       });
       const body = await new Promise<string>((resolve, reject) => {
-        const request = http.get(target, { agent, lookup }, (response) => {
+        const request = http.get(target, { agent, lookup, signal: AbortSignal.timeout(3000) }, (response) => {
           const chunks: Buffer[] = [];
           response.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
           response.on('error', reject);

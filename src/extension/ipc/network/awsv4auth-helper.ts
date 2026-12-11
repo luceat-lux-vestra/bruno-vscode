@@ -19,23 +19,48 @@ function isStrPresent(str: string | undefined | null): boolean {
   return Boolean(str && str !== '' && str !== 'undefined');
 }
 
+// SDK profile resolution can outlive a caller's preparation deadline. Keep
+// ownership until actual settlement; do not cache resolved credentials.
+type ProfileCredentials = Awaited<ReturnType<ReturnType<typeof fromIni>>>;
+const MAX_PENDING_PROFILE_LOOKUPS = 8;
+const pendingProfiles = new Map<string, Promise<ProfileCredentials>>();
+
+const lookupProfile = (profile: string): Promise<ProfileCredentials> => {
+  const pending = pendingProfiles.get(profile);
+  if (pending) {
+    return pending;
+  }
+  if (pendingProfiles.size >= MAX_PENDING_PROFILE_LOOKUPS) {
+    return Promise.reject(Object.assign(new Error('AWS profile resolution is busy; retry the request'), { code: 'EBUSY' }));
+  }
+  const operation = Promise.resolve().then(() => fromIni({ profile, ignoreCache: true })());
+  pendingProfiles.set(profile, operation);
+  const release = () => {
+    if (pendingProfiles.get(profile) === operation) {
+      pendingProfiles.delete(profile);
+    }
+  };
+  void operation.then(release, release);
+
+  return operation;
+};
+
 async function resolveAwsV4Credentials(request: RequestWithAwsConfig): Promise<AwsV4Config> {
-  const awsv4 = request.awsv4config;
+  const awsv4 = request.awsv4config ? { ...request.awsv4config } : undefined;
   if (!awsv4) {
     return {};
   }
 
   if (isStrPresent(awsv4.profileName)) {
     try {
-      const credentialsProvider = fromIni({
-        profile: awsv4.profileName,
-        ignoreCache: true
-      });
-      const credentials = await credentialsProvider();
+      const credentials = await lookupProfile(awsv4.profileName);
       awsv4.accessKeyId = credentials.accessKeyId;
       awsv4.secretAccessKey = credentials.secretAccessKey;
       awsv4.sessionToken = credentials.sessionToken;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'EBUSY') {
+        throw error;
+      }
       console.error('Failed to fetch credentials from AWS profile.');
     }
   }

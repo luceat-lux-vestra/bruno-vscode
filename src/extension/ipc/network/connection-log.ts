@@ -272,7 +272,7 @@ export const createConnectionLoggingTransport = (options: ConnectionLogOptions) 
       : transport.request(sendOptions, onResponse);
     observeOutgoingRequest(request, deadline);
     // Every explicit proxy agent can hold a socket before ClientRequest owns it.
-    const pendingConnection = options.useExplicitAgent && (
+    const pendingConnection = options.useExplicitAgent && !request.reusedSocket && (
       sendOptions.agent instanceof HttpProxyAgent || sendOptions.agent instanceof HttpsProxyAgent || sendOptions.agent instanceof SocksProxyAgent
     ) ? new AbortController() : undefined;
     if (pendingConnection) {

@@ -799,8 +799,17 @@ describe('axios-instance connection log', () => {
     const transport = { request: vi.fn() };
     const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
     try {
-      await instance.get('http://example.test/', { transport, adapter });
-      expect(adapter.mock.calls[0][0].transport.request).toBe(transport.request);
+      const httpAgent = new http.Agent();
+      const httpsAgent = new https.Agent();
+      try {
+        await instance.get('http://example.test/', { transport, adapter, httpAgent, httpsAgent });
+        expect(adapter.mock.calls[0][0].transport.request).toBe(transport.request);
+        expect(adapter.mock.calls[0][0].httpAgent).toBe(httpAgent);
+        expect(adapter.mock.calls[0][0].httpsAgent).toBe(httpsAgent);
+      } finally {
+        httpAgent.destroy();
+        httpsAgent.destroy();
+      }
     } finally {
       instance.dispose();
     }
@@ -1240,7 +1249,14 @@ describe('axios-instance connection log', () => {
       await cookieJar.removeAllCookies();
       await expect(instance.get(target, { timeout: 2000, headers: { Authorization: 'Bearer destination-only' } }))
         .rejects.toMatchObject({ code: 'EPROXYCONNECT', message: 'Proxy CONNECT rejected (HTTP ' + status + ')' });
-      await peerClosed;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([peerClosed, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Rejected CONNECT socket remained open')), 1000);
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
       expect(cookieJar.getCookieStringSync(target)).not.toContain('rejected-connect=');
       const wire = Buffer.concat(received).toString('latin1');
       expect(wire.match(/CONNECT /g)).toHaveLength(1);
@@ -1782,7 +1798,8 @@ describe('axios-instance connection log', () => {
       }
       expect(observed).toEqual([credential, credential]);
       const output = messages.join('\n');
-      expect(output).toContain('Creating new');
+      expect(output).toMatch(/\bhttp-proxy-agent\b[^\n]*Creating new/);
+      expect(output).toMatch(/\bhttps-proxy-agent\b[^\n]*Creating new/);
       for (const secret of [username, password, encodeURIComponent(username), encodeURIComponent(password), credential, 'test-body']) {
         expect(output).not.toContain(secret);
       }
@@ -2029,11 +2046,13 @@ describe('multipart file stream lifecycle', () => {
   it.each([false, true])('releases original and recreated parts after a 307 redirect (fails=%s)', async (fails) => {
     await withFile(async (directory, file) => {
       const bodies: string[] = [];
+      const contentTypes: string[] = [];
       const local = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
         req.on('end', () => {
           bodies.push(Buffer.concat(chunks).toString());
+          contentTypes.push(req.headers['content-type'] || '');
           if (req.url === '/start') {
             res.writeHead(307, { Location: '/next', 'Content-Length': 0 });
           }
@@ -2067,7 +2086,13 @@ describe('multipart file stream lifecycle', () => {
           expect(Buffer.concat(chunks).toString()).toBe('ok');
         }
         expect(bodies).toHaveLength(fails ? 1 : 2);
-        for (const body of bodies) expect(body).toContain('multipart payload');
+        for (const [index, body] of bodies.entries()) {
+          expect(body).toContain('multipart payload');
+          const boundary = /boundary=([^;]+)/.exec(contentTypes[index])?.[1];
+          expect(boundary).toBeTruthy();
+          expect(body).toContain('--' + boundary + '\r\n');
+          expect(body).toContain('--' + boundary + '--');
+        }
         expect(open).toHaveBeenCalledTimes(2);
         instance.dispose();
         const streams = open.mock.results.map((result) => result.value as fs.ReadStream);

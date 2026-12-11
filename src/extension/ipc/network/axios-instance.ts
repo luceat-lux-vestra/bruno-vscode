@@ -243,7 +243,8 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     // The instance's default transport is not a previously selected route.
     const previousTransport = requestConfig.transport?.request;
     const previousRoute = previousTransport === defaultTransport.request ? undefined : managedTransports.get(previousTransport);
-    if (target && route && route.kind !== 'vscode-managed') {
+    const callerOwnsTransport = proxyMode === 'off' && !timeline && previousTransport && !managedTransports.has(previousTransport);
+    if (target && route && route.kind !== 'vscode-managed' && !callerOwnsTransport) {
       const proxy = route.kind === 'proxy' ? route.url : undefined;
       const forwardProxy = proxy && target.protocol === 'http:' && !proxy.protocol.startsWith('socks');
       const endpointPort = proxy && (Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : proxy.protocol.startsWith('socks') ? 1080 : 80));
@@ -267,7 +268,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       // An explicit Bruno route must not be replaced by the extension host's proxy agent.
       // Keep the existing per-request TLS, timeout and logging behaviour.
       // A caller-supplied transport is an explicit override in off mode only.
-      if (!(proxyMode === 'off' && !timeline && previousTransport && !managedTransports.has(previousTransport))) {
+      {
         requestConfig.transport = makeTransport({
           log,
           timeout: requestedTimeout,
@@ -287,6 +288,11 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           } : undefined
         });
       }
+    }
+
+    if (callerOwnsTransport) {
+      requestConfig.proxy = false;
+      requestConfig.headers.delete('Proxy-Authorization');
     }
 
     // Refresh the per-hop timeout for the VS Code-managed route as well. A caller's

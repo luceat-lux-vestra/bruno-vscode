@@ -135,7 +135,20 @@ const readFinalConnectResponse = async (
       throw Object.assign(new Error('Invalid interim proxy CONNECT response'), { code: 'EPROXYCONNECT' });
     }
     const block = await new Promise<Buffer>((resolve, reject) => {
-      let buffered = head;
+      // The first detached chunk can contain tunnel bytes beyond the header limit.
+      const existingEnd = head.indexOf('\r\n\r\n');
+      if (existingEnd >= 0 && existingEnd + 4 <= http.maxHeaderSize) {
+        resolve(head);
+        return;
+      }
+      if (head.length >= http.maxHeaderSize) {
+        reject(Object.assign(new Error('Oversized proxy CONNECT response headers'), { code: 'HPE_HEADER_OVERFLOW' }));
+        return;
+      }
+      const buffered = Buffer.allocUnsafe(http.maxHeaderSize);
+      head.copy(buffered);
+      let length = head.length;
+      let searchFrom = 0;
       const cleanup = () => {
         socket.off('readable', read);
         socket.off('error', fail);
@@ -151,17 +164,17 @@ const readFinalConnectResponse = async (
       const aborted = () => fail(signal.reason instanceof Error ? signal.reason : new Error('Proxy CONNECT aborted'));
       const read = () => {
         while (true) {
-          const end = buffered.indexOf('\r\n\r\n');
+          const end = buffered.subarray(0, length).indexOf('\r\n\r\n', searchFrom);
           if (end >= 0 && end + 4 <= http.maxHeaderSize) {
             cleanup();
-            resolve(buffered);
+            resolve(buffered.subarray(0, length));
             return;
           }
-          if (buffered.length >= http.maxHeaderSize) {
+          if (length >= http.maxHeaderSize) {
             fail(Object.assign(new Error('Oversized proxy CONNECT response headers'), { code: 'HPE_HEADER_OVERFLOW' }));
             return;
           }
-          const available = Math.min(socket.readableLength, http.maxHeaderSize - buffered.length);
+          const available = Math.min(socket.readableLength, http.maxHeaderSize - length);
           const chunk = available ? socket.read(available) as Buffer | null : null;
           if (!chunk) {
             if (socket.destroyed || socket.readableEnded) {
@@ -169,7 +182,9 @@ const readFinalConnectResponse = async (
             }
             return;
           }
-          buffered = Buffer.concat([buffered, chunk]);
+          searchFrom = Math.max(0, length - 3);
+          chunk.copy(buffered, length);
+          length += chunk.length;
         }
       };
       socket.on('readable', read);

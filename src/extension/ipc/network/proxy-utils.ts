@@ -91,7 +91,8 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
         // before treating any no-PAC snapshot as proof of removal.
         const prior = knownPac;
         if (!system.pac_url && prior && (prior.provider !== 'macos' || system.source === 'environment')) {
-          if (!await confirmNoSystemPac(prior.provider)) {
+          const provider = ['gnome', 'kde', 'gnome+kde'].includes(prior.provider) ? 'gnome+kde' : prior.provider;
+          if (!await confirmNoSystemPac(provider)) {
             throw new Error('System proxy discovery failed; retry to refresh PAC configuration');
           }
         }

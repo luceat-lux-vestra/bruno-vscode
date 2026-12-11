@@ -125,6 +125,10 @@ export const confirmNoSystemPac = async (
     if (mode === null) {
       return true;
     }
+    if (mode === undefined) {
+      const schemas = await read('gsettings', ['list-schemas']);
+      return typeof schemas === 'string' && !schemas.split(/\r?\n/).some((schema) => schema.trim() === 'org.gnome.system.proxy');
+    }
     if (mode?.trim() === "'auto'") {
       const url = await read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']);
       return typeof url === 'string' && url.trim() === "''";
