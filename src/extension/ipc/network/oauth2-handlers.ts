@@ -309,11 +309,15 @@ export async function applyOAuth2ToRequest(
   if (result?.credentials) {
     placeOAuth2Token(request as { headers?: Record<string, string>; url?: string }, result.credentials, oauth2);
     populateOAuth2CredentialVariables(request, effectiveCredentialsId, result.credentials);
+  }
 
-    // Store oauth2Credentials on request for UI to read back
+  // Report failed exchanges independently of whether a token can be placed.
+  if (result) {
     const existingOauth2Creds = request.oauth2Credentials as { folderUid?: string } | undefined;
     request.oauth2Credentials = {
       credentials: result.credentials,
+      credentialsRetained: result.credentialsRetained,
+      error: result.error,
       url: result.url,
       collectionUid,
       credentialsId: effectiveCredentialsId,

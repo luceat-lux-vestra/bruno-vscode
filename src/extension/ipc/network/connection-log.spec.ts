@@ -453,6 +453,30 @@ describe('logConnection', () => {
     }
   });
 
+  it('destroys a reused proxy request when construction consumes its deadline', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const recorder = createRecorder();
+    const agent = createRequestAgent(new URL('http://example.test/'), new URL('http://proxy.test:8080'), {});
+    const stalled = createClientRequest({}, { reusedSocket: true, destroy: vi.fn() });
+    const construct = vi.spyOn(http, 'ClientRequest').mockImplementation(function () {
+      vi.advanceTimersByTime(101);
+      return stalled;
+    } as never);
+    try {
+      const transport = createConnectionLoggingTransport({
+        log: recorder.log, proxyModeMessage: 'Proxy mode: on', timeout: 100,
+        deadline: createRequestDeadline(100), useExplicitAgent: true
+      });
+      transport.request({ protocol: 'http:', host: 'example.test', path: '/', agent });
+      expect(stalled.destroy).toHaveBeenCalledWith(expect.objectContaining({ code: AxiosError.ECONNABORTED }));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      construct.mockRestore();
+      agent.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it('uses the configured timeout code and message in the transport timer', async () => {
     vi.useFakeTimers();
     const recorder = createRecorder();

@@ -403,6 +403,10 @@ const executeRequest = async (
         runtimeVariables: context.runtimeVariables,
         processEnvVars: context.processEnvVars
       }, certsAndProxyConfigFor);
+      const oauth2Result = (interpolatedRequest as unknown as Record<string, unknown>).oauth2Credentials;
+      if (oauth2Result) {
+        (request as unknown as Record<string, unknown>).oauth2Credentials = oauth2Result;
+      }
     }
 
     const preparedRequest = prepareRequest(interpolatedRequest as unknown as PrepareRequestType);
@@ -1271,18 +1275,18 @@ const registerNetworkIpc = (): void => {
       // Use scriptRequest so pre-request script changes are respected
       // scriptRequest will be mutated by interpolateVars inside executeRequest
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
-      await handleNetworkFailure(result, scriptRequest, scriptContext);
-
       const oauth2Credentials = (scriptRequest as {
         oauth2Credentials?: {
           credentials?: unknown;
+          credentialsRetained?: boolean;
+          error?: string;
           url?: string;
           credentialsId?: string;
           folderUid?: string;
           debugInfo?: { data: unknown[] };
         }
       }).oauth2Credentials;
-      if (oauth2Credentials?.debugInfo) {
+      if (oauth2Credentials?.debugInfo || oauth2Credentials?.error) {
         sendToWebview('main:credentials-update', {
           collectionUid,
           itemUid,
@@ -1290,10 +1294,12 @@ const registerNetworkIpc = (): void => {
           url: oauth2Credentials.url,
           credentialsId: oauth2Credentials.credentialsId,
           credentials: oauth2Credentials.credentials,
+          credentialsRetained: oauth2Credentials.credentialsRetained,
           debugInfo: oauth2Credentials.debugInfo
         });
       }
 
+      await handleNetworkFailure(result, scriptRequest, scriptContext);
       sendToWebview('main:run-request-event', {
         type: 'response-received',
         itemUid,

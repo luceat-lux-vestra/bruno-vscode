@@ -484,7 +484,8 @@ const useIpcEvents = () => {
         folderUid: credData.folderUid || null,
         url: credData.url || '',
         credentialsId: credData.credentialsId || 'credentials',
-        credentials: credData.credentials || {},
+        credentials: credData.credentials ?? null,
+        credentialsRetained: credData.credentialsRetained,
         debugInfo: credData.debugInfo
       };
       dispatch(collectionAddOauth2CredentialsByUrl(payload));

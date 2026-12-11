@@ -2552,9 +2552,8 @@ export const saveCollectionSettings = (collectionUid: any, brunoConfig: Record<s
     const brunoConfigToSave = brunoConfig || (collectionCopy.draft && collectionCopy.draft.brunoConfig);
     const proxy = get(brunoConfigToSave, 'proxy');
     if (!isCollectionProxyPortValid(proxy)) {
-      if (!silent) {
-        toast.error('Specify port between 1 and 65535');
-      }
+      toast.error('Specify port between 1 and 65535', { id: 'invalid-collection-proxy-port' });
+
       return reject(new Error('Specify port between 1 and 65535'));
     }
 
@@ -2898,6 +2897,7 @@ export const fetchOauth2Credentials = (payload: FetchOauth2CredentialsPayload): 
         );
         if (error) {
           reject(new Error(error));
+
           return;
         }
         resolve(credentials);

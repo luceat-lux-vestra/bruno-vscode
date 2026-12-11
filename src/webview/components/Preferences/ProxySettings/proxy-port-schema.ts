@@ -27,5 +27,6 @@ export const normalizeInactiveProxyPort = <T extends { disabled?: boolean; inher
 /** Both manual and automatic saves share this validation. */
 export const isCollectionProxyPortValid = (proxy: unknown): boolean => {
   const value = proxy as { inherit?: boolean; disabled?: boolean; config?: { port?: unknown } } | null | undefined;
+
   return value?.inherit !== false || Boolean(value.disabled) || proxyPortSchema.isValidSync(value.config?.port);
 };
