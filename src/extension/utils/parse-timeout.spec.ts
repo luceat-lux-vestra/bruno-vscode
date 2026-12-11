@@ -22,6 +22,16 @@ describe('saved HTTP timeout inheritance', () => {
     expect(parseRequest(source, { format: 'yml' }).settings.timeout).toBe(timeout ?? 'inherit');
   });
 
+  it.each([undefined, 0])('accepts custom-tagged YAML scalars with timeout %s', (timeout) => {
+    const source = [
+      'info:', '  name: !custom timeout', '  type: http', '  seq: 1',
+      'http:', '  method: GET', '  url: http://example.test',
+      'settings:', '  encodeUrl: true',
+      ...(timeout === undefined ? [] : ['  timeout: ' + timeout])
+    ].join('\n');
+    expect(parseRequest(source, { format: 'yml' }).settings.timeout).toBe(timeout ?? 'inherit');
+  });
+
   it('does not mistake script text for a real timeout setting', () => {
     const source = [
       'meta {', '  name: timeout', '  type: http', '  seq: 1', '}',

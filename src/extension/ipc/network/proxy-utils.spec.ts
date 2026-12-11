@@ -12,10 +12,11 @@ import { once } from 'events';
 import type { AddressInfo } from 'net';
 import { createRequestDeadline } from './request-lifecycle';
 import type { Worker, WorkerOptions } from 'worker_threads';
-import { discoverSystemProxy } from './system-proxy-discovery';
+import { confirmNoSystemPac, discoverSystemProxy } from './system-proxy-discovery';
 
 vi.mock('./system-proxy-discovery', () => ({
-  discoverSystemProxy: vi.fn(async () => ({ no_proxy: 'printer' }))
+  discoverSystemProxy: vi.fn(async () => ({ no_proxy: 'printer' })),
+  confirmNoSystemPac: vi.fn(async () => false)
 }));
 
 // Observe real worker startup and exit, without adding test hooks to production.
@@ -162,6 +163,24 @@ describe('proxy routing using the shared requests package', () => {
       await expect(getSystemProxyConfig(new URL('http://example.test'))).rejects.toThrow('discovery failed');
       discover.mockResolvedValueOnce({ source: 'system', pac_url: null });
       expect((await getSystemProxyConfig()).pac_url).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('clears a known PAC only after explicit native removal is confirmed', async () => {
+    const discover = vi.mocked(discoverSystemProxy);
+    const confirm = vi.mocked(confirmNoSystemPac);
+    try {
+      vi.stubEnv('http_proxy', 'http://pac-before.test:8080');
+      discover.mockResolvedValueOnce({ pac_url: 'https://pac.test/proxy.pac', source: 'system' });
+      expect((await getSystemProxyConfig()).pac_url).toBe('https://pac.test/proxy.pac');
+      vi.stubEnv('http_proxy', 'http://pac-after.test:8080');
+      discover.mockResolvedValueOnce({ source: 'environment' });
+      confirm.mockResolvedValueOnce(true);
+      expect((await getSystemProxyConfig()).http_proxy).toBe('http://pac-after.test:8080');
+      discover.mockResolvedValueOnce({ source: 'environment' });
+      await expect(getSystemProxyConfig()).resolves.toMatchObject({ source: 'environment' });
     } finally {
       vi.unstubAllEnvs();
     }

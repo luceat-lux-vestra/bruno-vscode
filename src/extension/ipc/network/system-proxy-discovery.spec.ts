@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { confirmWindowsBypass, discoverSystemProxy } from './system-proxy-discovery';
+import { confirmNoSystemPac, confirmWindowsBypass, discoverSystemProxy } from './system-proxy-discovery';
 
 describe('system proxy discovery environment boundary', () => {
   it('normalizes blank overrides only during the synchronous shared capture', async () => {
@@ -36,5 +36,23 @@ describe('Windows bypass provenance', () => {
     await expect(confirmWindowsBypass('printer*', read)).resolves.toBe(true);
     await expect(confirmWindowsBypass('other*', read)).resolves.toBe(false);
     await expect(confirmWindowsBypass('printer*', async () => undefined)).resolves.toBe(false);
+  });
+});
+
+describe('confirmed PAC removal', () => {
+  it('requires explicit Windows registry and WinHTTP evidence', async () => {
+    const disabled = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0';
+    const direct = 'Current WinHTTP proxy settings:\n    Direct access (no proxy server).';
+    await expect(confirmNoSystemPac('win32', '', async (command) => command === 'reg' ? disabled : direct)).resolves.toBe(true);
+    await expect(confirmNoSystemPac('win32', '', async (command) => command === 'reg' ? disabled : undefined)).resolves.toBe(false);
+    await expect(confirmNoSystemPac('win32', '', async (command) => command === 'reg' ? disabled + '\n    AutoConfigURL    REG_SZ    http://example.test/pac' : direct)).resolves.toBe(false);
+  });
+
+  it('requires an explicit disabled mode on a recognized Linux desktop', async () => {
+    await expect(confirmNoSystemPac('linux', 'ubuntu:GNOME', async () => "'none'")).resolves.toBe(true);
+    await expect(confirmNoSystemPac('linux', 'KDE', async () => '0')).resolves.toBe(true);
+    await expect(confirmNoSystemPac('linux', 'GNOME', async () => "'auto'")).resolves.toBe(false);
+    await expect(confirmNoSystemPac('linux', 'GNOME', async () => undefined)).resolves.toBe(false);
+    await expect(confirmNoSystemPac('linux', '', async () => "'none'")).resolves.toBe(false);
   });
 });

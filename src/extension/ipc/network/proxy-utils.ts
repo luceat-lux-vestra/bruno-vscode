@@ -8,7 +8,7 @@ import { createHash } from 'crypto';
 import type { AxiosRequestConfig } from 'axios';
 import type { ProxyConfigInput as ProxyConfig } from '@bruno-types/app/preferences';
 import { getPacScript, invalidatePacScript } from './pac-script-cache';
-import { discoverSystemProxy } from './system-proxy-discovery';
+import { confirmNoSystemPac, discoverSystemProxy } from './system-proxy-discovery';
 import { createRequestDeadline, monotonicNow, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -83,11 +83,16 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
   if (!discovery || discovery.key !== key || discovery.expiresAt <= monotonicNow()) {
     const entry: SystemProxyEntry = {
       key, expiresAt: Infinity,
-      result: discoverSystemProxy().then((system) => {
+      result: discoverSystemProxy().then(async (system) => {
         // The shared resolver returns source=environment on OS lookup failure.
         // Never interpret that fallback as confirmation that a known PAC was removed.
         if (system.source === 'environment' && knownPac) {
-          throw new Error('System proxy discovery failed; retry to refresh PAC configuration');
+          if (!await confirmNoSystemPac()) {
+            throw new Error('System proxy discovery failed; retry to refresh PAC configuration');
+          }
+          if (discovery === entry) {
+            knownPac = null;
+          }
         }
         const snapshot = {
           ...system,
