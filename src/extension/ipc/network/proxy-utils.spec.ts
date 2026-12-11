@@ -25,6 +25,7 @@ const workers = vi.hoisted(() => [] as Array<{ worker: Worker; url: string; onli
 // Block the sibling before PAC evaluation, not just before result delivery.
 const evaluationGate = vi.hoisted(() => ({ url: '', buffer: undefined as SharedArrayBuffer | undefined }));
 const terminationGate = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined, started: false }));
+const beforeTerminationGate = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined, started: false }));
 const boundedAssertion = async (assertion: PromiseLike<unknown>): Promise<void> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -54,6 +55,11 @@ vi.mock('worker_threads', async (importOriginal) => {
     }
 
     override async terminate(): Promise<number> {
+      const before = beforeTerminationGate.wait;
+      if (before) {
+        beforeTerminationGate.started = true;
+        await before;
+      }
       const gate = terminationGate.wait;
       const termination = super.terminate();
       if (gate) {
@@ -681,6 +687,9 @@ describe('proxy routing using the shared requests package', () => {
     const first = workers.length;
     const controllers = Array.from({ length: 4 }, () => new AbortController());
     let settlements: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    let releaseTermination!: () => void;
+    beforeTerminationGate.started = false;
+    beforeTerminationGate.wait = new Promise<void>((resolve) => { releaseTermination = resolve; });
     try {
       const file = join(directory, 'proxy.pac');
       await writeFile(file, 'function FindProxyForURL(url, host) { if (host !== "retry.test") { while (true) {} } return "DIRECT"; }');
@@ -696,10 +705,19 @@ describe('proxy routing using the shared requests package', () => {
       await expect(resolveProxyRoute(retry, 'system', undefined, system)).rejects.toMatchObject({ code: 'EBUSY' });
       expect(workers.slice(first)).toHaveLength(4);
       controllers[0].abort();
+      await vi.waitFor(() => expect(beforeTerminationGate.started).toBe(true));
+      await boundedAssertion(expect(pending[0]).rejects.toMatchObject({ code: AxiosError.ERR_CANCELED }));
+      expect(workers.slice(first).every(({ exited }) => !exited)).toBe(true);
+      await expect(resolveProxyRoute(retry, 'system', undefined, system)).rejects.toMatchObject({ code: 'EBUSY' });
+      expect(workers.slice(first)).toHaveLength(4);
+      releaseTermination();
+      beforeTerminationGate.wait = undefined;
       await vi.waitFor(() => expect(workers.slice(first).some(({ exited }) => exited)).toBe(true));
       await expect(resolveProxyRoute(retry, 'system', undefined, system)).resolves.toEqual({ kind: 'direct' });
       expect(workers.slice(first)).toHaveLength(5);
     } finally {
+      releaseTermination();
+      beforeTerminationGate.wait = undefined;
       controllers.forEach((controller) => controller.abort());
       await settlements;
       await Promise.all(workers.slice(first).map(({ worker }) => worker.terminate()));

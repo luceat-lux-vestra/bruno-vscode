@@ -1169,16 +1169,24 @@ describe('axios-instance connection log', () => {
     }
   }, 6000);
 
-  it.each(['http', 'https'] as const)('rejects truncated CONNECT rejection bodies over %s', async (protocol) => {
+  it.each([
+    ['http', 407, '12', 'partial'],
+    ['https', 407, '12', 'partial'],
+    ['http', 302, '0', ''],
+    ['https', 302, '0', '']
+  ] as const)('isolates rejected CONNECT over %s (HTTP %i)', async (protocol, status, length, body) => {
     const sockets = new Set<net.Socket>();
     let instance: ReturnType<typeof createAxiosInstance> | undefined;
     let closed!: () => void;
     const peerClosed = new Promise<void>((resolve) => { closed = resolve; });
+    const received: Buffer[] = [];
     const accept = (socket: net.Socket) => {
       socket.on('error', () => undefined);
       socket.once('close', closed);
+      socket.on('data', (chunk: Buffer) => received.push(chunk));
       socket.once('data', () => {
-        socket.write('HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 12\r\n\r\npartial');
+        socket.write('HTTP/1.1 ' + status + ' Proxy Rejection\r\nContent-Length: ' + length +
+          '\r\nLocation: https://redirect.invalid/\r\nSet-Cookie: rejected-connect=unexpected; Path=/\r\n\r\n' + body);
       });
     };
     const proxy = protocol === 'https' ? tls.createServer(proxyTestTls, accept) : net.createServer(accept);
@@ -1194,9 +1202,15 @@ describe('axios-instance connection log', () => {
         proxyConfig: { protocol, hostname: '127.0.0.1', port: (proxy.address() as net.AddressInfo).port },
         httpsAgentOptions: { rejectUnauthorized: false }
       });
-      await expect(instance.get('https://192.0.2.10/', { timeout: 2000, validateStatus: () => true }))
-        .rejects.toMatchObject({ code: 'EPROXYCONNECT', message: 'Proxy CONNECT rejected (HTTP 407)' });
+      const target = 'https://192.0.2.10/';
+      await cookieJar.removeAllCookies();
+      await expect(instance.get(target, { timeout: 2000, headers: { Authorization: 'Bearer destination-only' } }))
+        .rejects.toMatchObject({ code: 'EPROXYCONNECT', message: 'Proxy CONNECT rejected (HTTP ' + status + ')' });
       await peerClosed;
+      expect(cookieJar.getCookieStringSync(target)).not.toContain('rejected-connect=');
+      const wire = Buffer.concat(received).toString('latin1');
+      expect(wire.match(/CONNECT /g)).toHaveLength(1);
+      expect(wire).not.toContain('destination-only');
     } finally {
       instance?.dispose();
       sockets.forEach((socket) => socket.destroy());
@@ -1356,7 +1370,7 @@ describe('axios-instance connection log', () => {
     }
   }, 6000);
 
-  it.each(['http', 'socks5h'])('verifies the TLS destination rather than the %s proxy identity', async (protocol) => {
+  it.each([['http', 200], ['http', 201], ['socks5h', 200]] as const)('verifies the TLS destination rather than the %s proxy identity (CONNECT %i)', async (protocol, status) => {
     const sockets = new Set<net.Socket>();
     const sni: Array<string | false> = [];
     const track = (socket: net.Socket) => {
@@ -1422,7 +1436,7 @@ describe('axios-instance connection log', () => {
     proxy.on('connection', track);
     if (proxy instanceof http.Server) {
       proxy.on('connect', (_req, socket, head) =>
-        relay(socket as net.Socket, 'HTTP/1.1 200 Connection Established\r\n\r\n', head));
+        relay(socket as net.Socket, 'HTTP/1.1 ' + status + ' Connection Established\r\n\r\n', head));
     }
     try {
       origin.listen(0, '127.0.0.1');
