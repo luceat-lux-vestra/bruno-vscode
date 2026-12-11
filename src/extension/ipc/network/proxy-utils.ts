@@ -49,7 +49,7 @@ const { getHttpHttpsAgents } = require('@usebruno/requests') as {
 };
 
 const SYSTEM_PROXY_TTL_MS = 30_000;
-type SystemProxyEntry = { key: string; expiresAt: number; result: Promise<SystemProxyConfig> };
+type SystemProxyEntry = { key: string; expiresAt: number; result: Promise<SystemProxyConfig>; snapshot?: SystemProxyConfig };
 let discovery: SystemProxyEntry | undefined;
 let knownPac: { url: string; provider: PacProvider } | undefined;
 let snapshotListener: ((snapshot: SystemProxyConfig) => void) | undefined;
@@ -119,6 +119,7 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
         };
         // An environment-only fallback is retryable, even without a known PAC.
         entry.expiresAt = system.source === 'environment' ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
+        entry.snapshot = snapshot;
         if (discovery === entry) {
           knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
           publishSystemProxySnapshot(snapshot);
@@ -138,6 +139,16 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
   }
 
   return discovery.result;
+};
+
+// New renderers need a cached snapshot too. Pending discovery publishes on
+// settlement, but only while its entry is still current.
+export const refreshSystemProxySnapshot = (): void => {
+  const result = getSystemProxyConfig();
+  const entry = discovery;
+  if (entry?.result === result && entry.snapshot) {
+    publishSystemProxySnapshot(entry.snapshot);
+  }
 };
 
 const normalizeBypass = (value?: string | string[]): string =>

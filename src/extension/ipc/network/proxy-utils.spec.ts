@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { SocksProxyAgent } from 'socks-proxy-agent';
-import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, setSystemProxySnapshotListener } from './proxy-utils';
+import { createRequestAgent, getSystemProxyConfig, refreshSystemProxySnapshot, resolveProxyRoute, setSystemProxySnapshotListener } from './proxy-utils';
 import { AxiosError } from 'axios';
 import http from 'http';
 import net from 'net';
@@ -194,6 +194,51 @@ describe('proxy routing using the shared requests package', () => {
       expect(listener).toHaveBeenCalledTimes(2);
       expect(listener.mock.calls[1][0].discoveryError).toBeUndefined();
     } finally {
+      setSystemProxySnapshotListener(undefined);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([false, true])('does not publish superseded renderer discovery (failure=%s)', async (fails) => {
+    const listener = vi.fn();
+    const discover = vi.mocked(discoverSystemProxy);
+    let complete!: (snapshot: { source: string; no_proxy: string }) => void;
+    let reject!: (error: Error) => void;
+    setSystemProxySnapshotListener(listener);
+    try {
+      vi.stubEnv('http_proxy', 'http://old-renderer.test:8080');
+      discover.mockImplementationOnce(() => new Promise((resolve, fail) => {
+        complete = resolve;
+        reject = fail;
+      }));
+      refreshSystemProxySnapshot();
+      const old = getSystemProxyConfig();
+      vi.stubEnv('http_proxy', 'http://new-renderer.test:8080');
+      discover.mockResolvedValueOnce({ source: 'system', no_proxy: 'current.test' });
+      refreshSystemProxySnapshot();
+      const current = await getSystemProxyConfig();
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenLastCalledWith(current);
+
+      if (fails) {
+        reject(new Error('superseded discovery failed'));
+        await expect(old).rejects.toThrow('superseded discovery failed');
+      } else {
+        complete({ source: 'system', no_proxy: 'old.test' });
+        await old;
+      }
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenLastCalledWith(current);
+
+      // A later renderer still receives the current cached snapshot without
+      // starting discovery again.
+      const calls = discover.mock.calls.length;
+      refreshSystemProxySnapshot();
+      expect(discover).toHaveBeenCalledTimes(calls);
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(listener).toHaveBeenLastCalledWith(current);
+    } finally {
+      complete?.({ source: 'system', no_proxy: 'old.test' });
       setSystemProxySnapshotListener(undefined);
       vi.unstubAllEnvs();
     }
