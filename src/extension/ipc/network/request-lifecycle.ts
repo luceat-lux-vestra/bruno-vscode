@@ -191,7 +191,7 @@ export const getRequestDeadlineFailure = (request: ClientRequest): AxiosError | 
 };
 
 /** Consume a complete body, retaining the actual timeout on transport teardown. */
-export const readResponseBody = async (stream: Readable, request: unknown, signal?: RequestSignal): Promise<Buffer> => {
+export const readResponseBody = async (stream: Readable, request: unknown, signal?: RequestSignal, retainBody = true): Promise<Buffer> => {
   const chunks: Buffer[] = [];
   const cancellation = new CanceledError();
   const deadline = request instanceof ClientRequest ? outgoingDeadlines.get(request) : undefined;
@@ -218,7 +218,9 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   // Attach the iterator before destruction so its error handler owns abort.
   const reading = (async () => {
     for await (const chunk of stream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      if (retainBody) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
     }
   })();
   signal?.addEventListener?.('abort', abort, { once: true });

@@ -1668,9 +1668,22 @@ describe('axios-instance connection log', () => {
     try {
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
-      await expect(instance.get('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, {
-        timeout: 150, signal: AbortSignal.timeout(3000)
-      })).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      let guard: ReturnType<typeof setTimeout> | undefined;
+      const controller = new AbortController();
+      try {
+        const pending = instance.get('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, {
+          timeout: 150, signal: controller.signal
+        });
+        await Promise.race([
+          expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED }),
+          new Promise<never>((_, reject) => {
+            guard = setTimeout(() => reject(new Error('NTLM challenge did not settle after deadline')), 2500);
+          })
+        ]);
+      } finally {
+        clearTimeout(guard);
+        controller.abort();
+      }
       expect(attempts).toBe(1);
     } finally {
       instance.dispose();

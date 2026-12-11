@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, remainingRequestTime, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, waitForOutgoingRequest, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -583,10 +583,28 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
 
       return config;
     });
+    const httpAdapter = axios.getAdapter('http');
     instance.defaults.adapter = (requestConfig) => ntlmClient.request({
       ...requestConfig,
       headers: { ...requestConfig.headers },
-      adapter: axios.getAdapter('http')
+      adapter: async (config) => {
+        try {
+          return await httpAdapter(config);
+        } catch (error) {
+          const response = (error as AxiosError)?.response;
+          // axios-ntlm drains retryable challenges with a close-only listener.
+          // Consume them with our deadline-aware reader before its interceptor
+          // runs so abort/error cannot strand the authentication chain.
+          const challenge = response?.headers['www-authenticate'];
+          if (response?.status === 401 && typeof challenge === 'string' &&
+              challenge.includes('NTLM') && config.headers['X-retry'] !== 'false' &&
+              config.responseType === 'stream' && response.data instanceof Readable) {
+            await readResponseBody(response.data, response.request, config.signal, false);
+            await waitForOutgoingRequest(response.request, config.signal);
+          }
+          throw error;
+        }
+      }
     });
   }
 
