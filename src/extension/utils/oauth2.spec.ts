@@ -868,7 +868,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   );
 
-  test.each([true, false])('keeps refresh failure distinct from fresh grant (auto-fetch=%s)', async (autoFetchToken) => {
+  test.each([[true, true], [true, false], [false, false]])('keeps refresh failure distinct from fresh grant (auto-fetch=%s, fresh-success=%s)', async (autoFetchToken, freshSuccess) => {
     const previous = { access_token: 'expired', refresh_token: 'retained', expires_in: 1, created_at: 1 };
     const replacement = { access_token: 'new-access', refresh_token: 'new-refresh' };
     const originalAdapter = axios.defaults.adapter;
@@ -877,15 +877,16 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue(undefined);
     const adapter = vi.fn(async (config) => {
       const refresh = String(config.data).includes('grant_type=refresh_token');
+      const failed = refresh || !freshSuccess;
       const response = {
-        status: refresh ? 400 : 200,
-        statusText: refresh ? 'Bad Request' : 'OK',
+        status: failed ? 400 : 200,
+        statusText: failed ? 'Bad Request' : 'OK',
         headers: { 'content-type': 'application/json' },
         config,
-        data: Buffer.from(JSON.stringify(refresh ? { error: 'invalid_request' } : replacement))
+        data: Buffer.from(JSON.stringify(failed ? { error: 'invalid_request' } : replacement))
       };
-      if (refresh) {
-        throw new AxiosError('refresh failed', AxiosError.ERR_BAD_REQUEST, config, undefined, response);
+      if (failed) {
+        throw new AxiosError('token exchange failed', AxiosError.ERR_BAD_REQUEST, config, undefined, response);
       }
 
       return response;
@@ -898,9 +899,12 @@ describe('OAuth2 refresh credential lifecycle', () => {
           clientId: 'id', autoRefreshToken: true, autoFetchToken } }
       });
       expect(adapter).toHaveBeenCalledTimes(autoFetchToken ? 2 : 1);
-      expect(result.credentials).toEqual(autoFetchToken ? replacement : null);
+      expect(result.credentials).toEqual(autoFetchToken && freshSuccess ? replacement : null);
       expect(clear).not.toHaveBeenCalled();
-      expect(update).toHaveBeenCalledTimes(autoFetchToken ? 1 : 0);
+      expect(update).toHaveBeenCalledTimes(autoFetchToken && freshSuccess ? 1 : 0);
+      if (!autoFetchToken || !freshSuccess) {
+        expect(result.credentialsRetained).toBe(true);
+      }
     } finally {
       axios.defaults.adapter = originalAdapter;
       read.mockRestore();

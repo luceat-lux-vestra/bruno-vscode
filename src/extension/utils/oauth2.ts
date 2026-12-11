@@ -324,7 +324,7 @@ const resolveStoredCredentials = async ({
   requestCopy?: Record<string, unknown>;
   forceFetch: boolean;
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
-}): Promise<{ shouldFetch: boolean; result?: OAuth2TokenResult }> => {
+}): Promise<{ shouldFetch: boolean; result?: OAuth2TokenResult; credentialsRetained?: boolean }> => {
   if (forceFetch) return { shouldFetch: true };
 
   const storedCredentials = getStoredOauth2Credentials({ collectionUid, url, credentialsId });
@@ -339,13 +339,13 @@ const resolveStoredCredentials = async ({
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
         if (!refreshed.credentials && autoFetchToken) {
-          return { shouldFetch: true };
+          return { shouldFetch: true, credentialsRetained: refreshed.credentialsRetained };
         }
 
         return { shouldFetch: false, result: { ...refreshed, url, credentialsId } };
       } catch {
         if (autoFetchToken) {
-          return { shouldFetch: true };
+          return { shouldFetch: true, credentialsRetained: true };
         }
 
         return { shouldFetch: false, result: { collectionUid, url, credentials: null, credentialsId, credentialsRetained: true } };
@@ -422,10 +422,12 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
   debugInfo.data.push(requestDetails);
 
-  if (credentials) {
+  const successful = Boolean(credentials?.access_token && !credentials.error);
+  if (successful) {
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
-  return { collectionUid, url, credentials, credentialsId: credentialsId || 'default', debugInfo };
+  return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
+    ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
 };
 
 export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
@@ -493,10 +495,12 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
   debugInfo.data.push(requestDetails);
 
-  if (credentials) {
+  const successful = Boolean(credentials?.access_token && !credentials.error);
+  if (successful) {
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
-  return { collectionUid, url, credentials, credentialsId: credentialsId || 'default', debugInfo };
+  return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
+    ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
 };
 
 
@@ -573,7 +577,7 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   }
 
   if (!authResult.authorizationCode) {
-    return { error: 'No authorization code received', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid, debugInfo };
+    return { error: 'No authorization code received', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid, credentialsRetained: resolved.credentialsRetained, debugInfo };
   }
 
   // Exchange authorization code for token
@@ -600,10 +604,12 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
   debugInfo.data.push(requestDetails);
 
-  if (credentials) {
+  const successful = Boolean(credentials?.access_token && !credentials.error);
+  if (successful) {
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
-  return { collectionUid, url, credentials, credentialsId: credentialsId || 'default', debugInfo };
+  return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
+    ...(!successful && resolved.credentialsRetained && { credentialsRetained: true }), debugInfo };
 };
 
 

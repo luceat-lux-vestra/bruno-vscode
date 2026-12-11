@@ -657,10 +657,18 @@ describe('axios-instance connection log', () => {
     }
   });
 
-  it('refreshes a provisional environment snapshot on a redirect', async () => {
-    const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig')
-      .mockResolvedValueOnce({ http_proxy: 'http://proxy.test:8080', source: 'environment-pending' })
-      .mockResolvedValueOnce({ https_proxy: 'http://next-proxy.test:8080' });
+  it('refreshes an environment-only snapshot on a redirect', async () => {
+    vi.stubEnv('http_proxy', '');
+    vi.stubEnv('HTTP_PROXY', '');
+    vi.stubEnv('https_proxy', '');
+    vi.stubEnv('HTTPS_PROXY', '');
+    vi.stubEnv('all_proxy', '');
+    vi.stubEnv('ALL_PROXY', '');
+    vi.stubEnv('no_proxy', '');
+    vi.stubEnv('NO_PROXY', '');
+    const discovery = vi.mocked(discoverSystemProxy).mockClear()
+      .mockResolvedValueOnce({ http_proxy: 'http://proxy.test:8080', source: 'environment' })
+      .mockResolvedValueOnce({ https_proxy: 'http://next-proxy.test:8080', source: 'system' });
     const instance = createAxiosInstance({ proxyMode: 'system' });
     const adapter = vi.fn(createStubAdapter([
       { status: 302, headers: { location: 'https://next.test/' } }, { status: 200 }
@@ -672,7 +680,37 @@ describe('axios-instance connection log', () => {
       expect(adapter.mock.calls[1][0].httpsAgent.proxy.hostname).toBe('next-proxy.test');
     } finally {
       instance.dispose();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not consume a new request redirect allowance after failed discovery on a previous chain', async () => {
+    const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig')
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error('discovery failed'))
+      .mockResolvedValue({});
+    const instance = createAxiosInstance({ proxyMode: 'system', requestMaxRedirects: 1 });
+    const first = vi.fn(createStubAdapter([{ status: 302, headers: { location: 'http://failed.test/next' } }]));
+    const second = vi.fn(createStubAdapter([{ status: 302, headers: { location: 'http://second.test/next' } }, { status: 200 }]));
+    try {
+      await expect(instance.get('http://first.test/', { adapter: first })).rejects.toThrow('discovery failed');
+      await expect(instance.get('http://second.test/', { adapter: second })).resolves.toMatchObject({ status: 200 });
+      expect(second).toHaveBeenCalledTimes(2);
+    } finally {
+      instance.dispose();
       discovery.mockRestore();
+    }
+  });
+
+  it('does not restart an expired preparation deadline at dispatch', async () => {
+    const instance = createAxiosInstance({ proxyMode: 'off', timeout: 100 });
+    const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
+    try {
+      const config = { adapter, initialDeadline: { expiresAt: performance.now() - 1, timeout: 100 } };
+      await expect(instance.get('http://example.test/', config)).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(adapter).not.toHaveBeenCalled();
+    } finally {
+      instance.dispose();
     }
   });
 

@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, MAX_TIMER_DELAY_MS, waitForProxyResolution } from './request-lifecycle';
+import { createRequestDeadline, MAX_TIMER_DELAY_MS, remainingRequestTime, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -31,7 +31,7 @@ const { addDigestInterceptor, handleNtlmRedirect } = require('@usebruno/requests
 const redirectResponseCodes = [301, 302, 303, 307, 308];
 
 /** Set per hop, so a redirect chain times each request. */
-type TimedRequestConfig = InternalAxiosRequestConfig & { metadata?: { startTime: number; requestedTimeout?: number } };
+type TimedRequestConfig = InternalAxiosRequestConfig & { metadata?: { startTime: number; requestedTimeout?: number; redirectCount?: number }; initialDeadline?: RequestDeadline };
 
 const getHttpVersion = (response: AxiosResponse): string | undefined =>
   (response.request as { res?: { httpVersion?: string } } | undefined)?.res?.httpVersion;
@@ -191,9 +191,14 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     }
     const startTime = Date.now();
     const timeoutPolicy = { timeoutErrorMessage: requestConfig.timeoutErrorMessage, transitional: requestConfig.transitional };
-    const requestedTimeout = (requestConfig as TimedRequestConfig).metadata?.requestedTimeout ?? requestConfig.timeout;
-    const deadline = createRequestDeadline(requestedTimeout, timeoutPolicy);
-    (requestConfig as TimedRequestConfig).metadata = { startTime, requestedTimeout };
+    const timed = requestConfig as TimedRequestConfig;
+    const requestedTimeout = timed.metadata?.requestedTimeout ?? requestConfig.timeout;
+    const deadline = timed.initialDeadline ? { ...timed.initialDeadline, policy: timeoutPolicy } : createRequestDeadline(requestedTimeout, timeoutPolicy);
+    delete timed.initialDeadline;
+    if (deadline) {
+      remainingRequestTime(deadline);
+    }
+    timed.metadata = { startTime, requestedTimeout, redirectCount: timed.metadata?.redirectCount ?? 0 };
     requestConfig.headers['request-start-time'] = startTime;
 
     // Resolve against the final URL, not the original collection item. The same interceptor
@@ -337,8 +342,6 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     return requestConfig;
   });
 
-  let redirectCount = 0;
-
   instance.interceptors.response.use(
     (response: AxiosResponse) => {
       const elapsedMs = getElapsedMs(response.config);
@@ -353,8 +356,6 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       if (response.config.url && shouldStoreCookies()) {
         saveCookies(response.config.url, response.headers as Record<string, string | string[]>);
       }
-
-      redirectCount = 0;
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers['location'];
@@ -401,12 +402,10 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           saveCookies(originalRequest.url, error.response.headers as Record<string, string | string[]>);
         }
 
+        const redirectCount = (originalRequest as TimedRequestConfig).metadata?.redirectCount ?? 0;
         if (redirectCount >= requestMaxRedirects) {
-          redirectCount = 0;
           return Promise.reject(error);
         }
-
-        redirectCount++;
 
         const locationHeader = error.response.headers['location'];
         if (!locationHeader) {
@@ -423,10 +422,11 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           log('info', `Resolving relative redirect URL: ${locationHeader} → ${redirectUrl}`);
         }
 
-        const requestConfig: AxiosRequestConfig = {
+        const requestConfig: AxiosRequestConfig & Pick<TimedRequestConfig, 'metadata'> = {
           ...originalRequest,
           url: redirectUrl,
-          headers: { ...originalRequest.headers }
+          headers: { ...originalRequest.headers },
+          metadata: { ...(originalRequest as TimedRequestConfig).metadata, startTime: Date.now(), redirectCount: redirectCount + 1 }
         };
 
         if (originalRequest.url) {

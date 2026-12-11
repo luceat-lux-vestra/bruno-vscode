@@ -25,7 +25,7 @@ import { getPreferences, preferencesUtil } from '../../store/preferences';
 import { getProcessEnvVars } from '../../store/process-env';
 import { getRuntimeVariables, setRuntimeVariables } from '../../store/runtime-variables';
 import { getCertsAndProxyConfig } from './cert-utils';
-import { readResponseBody, waitForResponseUpload } from './request-lifecycle';
+import { createRequestDeadline, readResponseBody, waitForProxyResolution, waitForResponseUpload, type RequestDeadline } from './request-lifecycle';
 import {
   getEnvVars,
   getTreePathFromCollectionToItem,
@@ -406,6 +406,14 @@ const executeRequest = async (
     }
 
     const preparedRequest = prepareRequest(interpolatedRequest as unknown as PrepareRequestType);
+    // Interactive OAuth authorization and its token exchanges have their own
+    // budgets. The API request budget begins before its asynchronous preparation.
+    const preferences = getPreferences();
+    const timeout = preparedRequest.timeout ?? request.settings?.timeout ?? preferences?.request?.timeout ?? 0;
+    const deadline = createRequestDeadline(timeout);
+    const waitForPreparation = <T>(work: () => Promise<T>): Promise<T> =>
+      waitForProxyResolution(work, abortController.signal, deadline);
+    (preparedRequest as typeof preparedRequest & { initialDeadline?: RequestDeadline }).initialDeadline = deadline;
 
     if (request.body?.mode === 'multipartForm' && request.body.multipartForm) {
       const enabledFields = request.body.multipartForm.filter(f => f.enabled !== false);
@@ -424,7 +432,7 @@ const executeRequest = async (
     }
 
     if (request.body?.mode === 'file') {
-      const fileBody = await readFileBody(request.body.file, context.collectionPath);
+      const fileBody = await waitForPreparation(() => readFileBody(request.body.file, context.collectionPath));
       preparedRequest.data = fileBody?.data;
       if (fileBody) {
         const contentTypeSet = Object.keys(preparedRequest.headers).some((key) => key.toLowerCase() === 'content-type');
@@ -434,9 +442,7 @@ const executeRequest = async (
       }
     }
 
-    const preferences = getPreferences();
-
-    const certsAndProxyConfig = await certsAndProxyConfigFor(request.url);
+    const certsAndProxyConfig = await waitForPreparation(() => certsAndProxyConfigFor(request.url));
 
     const followRedirects = request.settings?.followRedirects ?? true;
     let requestMaxRedirects = request.settings?.maxRedirects ?? (request as unknown as { maxRedirects?: number }).maxRedirects ?? 5;
@@ -447,7 +453,7 @@ const executeRequest = async (
     }
 
     const axiosOptions: AxiosInstanceOptions = {
-      timeout: preparedRequest.timeout ?? request.settings?.timeout ?? preferences?.request?.timeout ?? 0,
+      timeout,
       ...axiosOptionsFromCertsAndProxyConfig(certsAndProxyConfig),
       requestMaxRedirects,
       digestConfig: request.digestConfig,
@@ -502,7 +508,7 @@ const executeRequest = async (
     axiosInstance = createAxiosInstance(axiosOptions);
 
     if (request.awsv4config) {
-      request.awsv4config = await resolveAwsV4Credentials(request);
+      request.awsv4config = await waitForPreparation(() => resolveAwsV4Credentials(request));
       addAwsV4Interceptor(axiosInstance, request);
       // The interceptor already holds the credentials, so drop them from the request object
       delete request.awsv4config;
