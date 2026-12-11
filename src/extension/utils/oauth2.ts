@@ -187,7 +187,10 @@ const fetchTokenFromUrl = async (
     if (httpError) {
       throw httpError;
     }
-    parsedResponseData = safeParseJSONBuffer(response.data);
+    const decoded = safeParseJSONBuffer(response.data);
+    remainingRequestTime(deadline);
+    signal.throwIfAborted();
+    parsedResponseData = decoded;
     requestDetails = {
       request: {
         url: requestConfig.url,
@@ -339,7 +342,9 @@ const resolveStoredCredentials = async ({
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
         if (!refreshed.credentials && autoFetchToken) {
-          return { shouldFetch: true, credentialsRetained: refreshed.credentialsRetained };
+          // A separate refresh URL may invalidate only its own storage entry.
+          const credentialsRetained = refreshed.url === url ? refreshed.credentialsRetained : true;
+          return { shouldFetch: true, credentialsRetained };
         }
 
         return { shouldFetch: false, result: { ...refreshed, url, credentialsId } };

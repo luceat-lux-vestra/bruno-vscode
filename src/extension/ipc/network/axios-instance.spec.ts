@@ -1547,9 +1547,9 @@ describe('axios-instance connection log', () => {
     }
   });
 
-  it('does not send a request through a direct route when manual proxy configuration is incomplete', async () => {
+  it('does not send a request through a direct route when manual proxy configuration is malformed', async () => {
     const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
-    await expect(createAxiosInstance({ proxyMode: 'on', proxyConfig: {} }).request({
+    await expect(createAxiosInstance({ proxyMode: 'on', proxyConfig: { hostname: 'invalid/host' } }).request({
       url: 'http://example.test', adapter
     })).rejects.toThrow('Invalid proxy configuration');
     expect(adapter).not.toHaveBeenCalled();

@@ -79,6 +79,9 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
   }
 };
 
+const isResourceExhaustion = (error: unknown): boolean =>
+  ['EMFILE', 'ENFILE'].includes((error as NodeJS.ErrnoException)?.code || '');
+
 const getLocalPac = (source: string): Promise<string | undefined> => {
   const key = fileURLToPath(source);
   const pending = localReads.get(key);
@@ -94,6 +97,9 @@ const getLocalPac = (source: string): Promise<string | undefined> => {
   const operation = readLocalPac(source, controller.signal);
   const result = waitForProxyResolution(() => operation, undefined, deadline)
     .catch((error: unknown): undefined => {
+      if (isResourceExhaustion(error)) {
+        throw new PacLoaderBusyError();
+      }
       if (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT)) {
         throw error;
       }
@@ -189,11 +195,31 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
       // the Node transport boundary, where they survive VS Code agent replacement.
       // Custom transports bypass Axios's redirect handler, so follow bounded
       // redirects explicitly with the same trust policy and download budget.
+      let rawResponse: http.IncomingMessage | undefined;
+      const discardRawResponse = async () => {
+        const raw = rawResponse;
+        rawResponse = undefined;
+        if (!raw || raw.readableEnded || raw.closed) {
+          return;
+        }
+        // A decoded stream can close before its underlying HTTP response.
+        // Wait for the discarded raw message, not its potentially pooled socket.
+        await new Promise<void>((resolve) => {
+          raw.once('close', resolve);
+          raw.destroy();
+        });
+      };
       const transport = {
-        request: (options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) =>
-          options.protocol === 'https:'
-            ? https.request({ ...options, ...trust }, callback)
-            : http.request(options, callback)
+        request: (options: http.RequestOptions, callback: (response: http.IncomingMessage) => void) => {
+          const capture = (response: http.IncomingMessage) => {
+            rawResponse = response;
+            callback(response);
+          };
+
+          return options.protocol === 'https:'
+            ? https.request({ ...options, ...trust }, capture)
+            : http.request(options, capture);
+        }
       };
       for (let redirects = 0; ; redirects++) {
         if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -203,12 +229,18 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
         if (remaining <= 0) {
           throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
         }
-        const response = await axios.get<Readable>(url.href, {
+        let response;
+        try {
+          response = await axios.get<Readable>(url.href, {
           timeout: remaining, signal, proxy: false, responseType: 'stream',
           maxRedirects: 0, httpsAgent: agent, transport,
           // Own every response stream, including non-success responses.
-          validateStatus: () => true
-        });
+            validateStatus: () => true
+          });
+        } catch (error) {
+          await discardRawResponse();
+          throw error;
+        }
         const abortBody = () => { response.data.destroy(); };
         // Observe a late response even if the caller's bounded wait expired.
         signal.addEventListener('abort', abortBody, { once: true });
@@ -240,11 +272,15 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
         } finally {
           signal.removeEventListener('abort', abortBody);
           response.data.destroy();
+          await discardRawResponse();
         }
       }
     } catch (error) {
       if (error instanceof PacLoaderBusyError) {
         throw error;
+      }
+      if (isResourceExhaustion(error)) {
+        throw new PacLoaderBusyError();
       }
       if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
           (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT))) {

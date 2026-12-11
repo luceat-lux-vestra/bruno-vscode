@@ -128,9 +128,8 @@ const normalizeBypass = (value?: string | string[]): string =>
   (Array.isArray(value) ? value.join(',') : value || '').trim().toLowerCase();
 
 const normalizeConfig = (config: ProxyConfig, manual = false): ProxyConfig => {
-  // A legacy explicit port with a blank host targeted localhost. Do not
-  // turn a wholly missing manual configuration into an implicit endpoint.
-  const hostname = manual && (config.hostname == null || config.hostname === '') && config.port != null && config.port !== ''
+  // Preserve the legacy manual endpoint (localhost:8080 when both fields are blank).
+  const hostname = manual && (config.hostname == null || config.hostname === '')
     ? 'localhost' : config.hostname?.trim();
   // A manual proxy must not silently become a direct connection. Reject URI
   // delimiters as well, since this field is a hostname, not a complete URL.
@@ -397,7 +396,10 @@ export const resolveProxyRoute = async (
   let agents: SharedAgents | undefined;
   try {
     const systemUrl = target.protocol === 'https:' ? system?.https_proxy : system?.http_proxy;
-    const selected = mode === 'on' ? (config || {}) : systemUrl?.trim() ? fromSystemUrl(systemUrl.trim()) : undefined;
+    if (mode === 'on' && !config) {
+      throw new Error('Invalid proxy configuration');
+    }
+    const selected = mode === 'on' ? config : systemUrl?.trim() ? fromSystemUrl(systemUrl.trim()) : undefined;
     const normalized = selected && normalizeConfig(selected, mode === 'on');
     // No route for this scheme is not an explicit DIRECT decision. Retain
     // the extension host's proxy settings, including VS Code's http.proxy.

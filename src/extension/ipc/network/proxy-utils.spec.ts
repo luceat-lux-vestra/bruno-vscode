@@ -228,8 +228,10 @@ describe('proxy routing using the shared requests package', () => {
     await expect(resolveProxyUrl(new URL('https://example.test'), 'on', { hostname: '', port: 3128 })).resolves.toEqual(new URL('http://localhost:3128/'));
   });
 
-  it('rejects missing hosts and preserves the existing manual 8080 fallback', async () => {
-    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', {})).rejects.toThrow('Invalid proxy configuration');
+  it('preserves the existing manual localhost:8080 fallback and rejects missing configurations', async () => {
+    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', {})).resolves.toEqual(new URL('http://localhost:8080/'));
+    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: '', port: '' })).resolves.toEqual(new URL('http://localhost:8080/'));
+    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: '', port: 0 })).rejects.toThrow('Invalid proxy configuration');
     await expect(resolveProxyUrl(new URL('https://example.com'), 'on')).rejects.toThrow('Invalid proxy configuration');
     expect((await resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: 'proxy.example.com' }))?.href)
       .toBe('http://proxy.example.com:8080/');

@@ -248,7 +248,13 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
       throw cancellation;
     }
   } catch (error) {
-    throw timeout ?? (canceled ? cancellation : normalizeResponseBodyError(request, error));
+    if (timeout || canceled) {
+      throw timeout ?? cancellation;
+    }
+    if (deadline && (decodedAt ?? monotonicNow()) >= deadline.expiresAt) {
+      throw requestTimeoutError(deadline.timeout, deadline.policy);
+    }
+    throw normalizeResponseBodyError(request, error);
   } finally {
     clearDecodedDeadline?.();
     signal?.removeEventListener?.('abort', abort);
