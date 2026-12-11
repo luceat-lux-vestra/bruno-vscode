@@ -248,6 +248,9 @@ const proxyFromAgent = (agent: http.Agent): URL | undefined => {
 const PAC_EVALUATION_TIMEOUT_MS = 5000;
 const MAX_ACTIVE_PAC_WORKERS = 4;
 let activePacWorkers = 0;
+const pacWorkerBusyError = (): Error => Object.assign(new Error('PAC evaluator is busy; retry the request'), { code: 'EBUSY' });
+const isWorkerResourceError = (error: unknown): boolean =>
+  ['ERR_WORKER_INIT_FAILED', 'ERR_WORKER_OUT_OF_MEMORY', 'EAGAIN', 'ENOMEM', 'EMFILE', 'ENFILE'].includes((error as NodeJS.ErrnoException)?.code || '');
 
 type PacWorkerResult =
   | { kind: 'directive'; directive: string | null }
@@ -276,10 +279,10 @@ const resolvePacProxy = async (
     }
     const evaluationDeadline = createRequestDeadline(PAC_EVALUATION_TIMEOUT_MS)!;
     budget = deadline && deadline.expiresAt <= evaluationDeadline.expiresAt ? deadline : evaluationDeadline;
-    const result = await waitForProxyResolution(() => new Promise<PacWorkerResult>((resolve) => {
+    const result = await waitForProxyResolution(() => new Promise<PacWorkerResult>((resolve, reject) => {
       // Reject overload rather than enqueueing unbounded work or bypassing a proxy.
       if (activePacWorkers >= MAX_ACTIVE_PAC_WORKERS) {
-        throw Object.assign(new Error('PAC evaluator is busy; retry the request'), { code: 'EBUSY' });
+        throw pacWorkerBusyError();
       }
       // Startup errors and early exits use the same fallback as evaluation errors.
       // Cancellation and deadline errors remain outside this fallback.
@@ -287,7 +290,11 @@ const resolvePacProxy = async (
         worker = new Worker(join(__dirname, 'pac-worker.js'), {
           workerData: { script, requestUrl: target.href }
         });
-      } catch {
+      } catch (error) {
+        if (isWorkerResourceError(error)) {
+          reject(pacWorkerBusyError());
+          return;
+        }
         resolve({ kind: 'resolution-failed' });
 
         return;
@@ -302,7 +309,13 @@ const resolvePacProxy = async (
         }
         resolve(message);
       });
-      worker.once('error', () => resolve({ kind: 'resolution-failed' }));
+      worker.once('error', (error) => {
+        if (isWorkerResourceError(error)) {
+          reject(pacWorkerBusyError());
+        } else {
+          resolve({ kind: 'resolution-failed' });
+        }
+      });
       worker.once('exit', () => resolve({ kind: 'resolution-failed' }));
     }), signal, budget);
     evaluated = true;

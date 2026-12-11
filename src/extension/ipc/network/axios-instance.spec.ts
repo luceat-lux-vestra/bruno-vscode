@@ -658,14 +658,10 @@ describe('axios-instance connection log', () => {
   });
 
   it('refreshes an environment-only snapshot on a redirect', async () => {
-    vi.stubEnv('http_proxy', '');
-    vi.stubEnv('HTTP_PROXY', '');
-    vi.stubEnv('https_proxy', '');
-    vi.stubEnv('HTTPS_PROXY', '');
-    vi.stubEnv('all_proxy', '');
-    vi.stubEnv('ALL_PROXY', '');
-    vi.stubEnv('no_proxy', '');
-    vi.stubEnv('NO_PROXY', '');
+    const names = ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
+    for (const name of process.platform === 'win32' ? names : [...names, ...names.map((name) => name.toUpperCase())]) {
+      vi.stubEnv(name, '');
+    }
     const discovery = vi.mocked(discoverSystemProxy).mockClear()
       .mockResolvedValueOnce({ http_proxy: 'http://proxy.test:8080', source: 'environment' })
       .mockResolvedValueOnce({ https_proxy: 'http://next-proxy.test:8080', source: 'system' });

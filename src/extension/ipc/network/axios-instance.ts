@@ -461,6 +461,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           }
         }
         if (unfinishedUpload) {
+          if (!previousRequest.destroyed) {
+            previousRequest.destroy();
+          }
           releaseFormData(originalRequest.data);
         }
 

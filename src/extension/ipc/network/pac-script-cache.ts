@@ -18,6 +18,8 @@ const MAX_CACHE_ENTRIES = 32;
 export const MAX_PAC_SCRIPT_BYTES = 1024 * 1024;
 type Entry = { expiresAt: number; script: Promise<string | undefined> };
 const cache = new Map<string, Entry>();
+const MAX_PENDING_HTTP_DOWNLOADS = 8;
+const httpDownloads = new Map<string, Promise<string | undefined>>();
 
 /** Evict only the cached promise that supplied a script which failed to initialize. */
 export const invalidatePacScript = (script: Promise<string | undefined>): void => {
@@ -36,7 +38,7 @@ export class PacLoaderBusyError extends Error {
   readonly code = 'EBUSY';
 
   constructor() {
-    super('Local PAC loader is busy; retry the request');
+    super('PAC loader is busy; retry the request');
     this.name = 'PacLoaderBusyError';
   }
 }
@@ -152,19 +154,30 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   } catch {
     // Invalid file URLs use the existing download-failure handling below.
   }
+  const activeDownload = httpDownloads.get(key);
+  if (activeDownload) {
+    return activeDownload;
+  }
   const cached = cache.get(key);
   if (cached && cached.expiresAt > now) {
     return cached.script;
   }
   cache.delete(key);
 
-  const entry: Entry = {
-    expiresAt: now + CACHE_TTL_MS,
-    script: (async (): Promise<string | undefined> => {
+  let isHttp = false;
+  try {
+    isHttp = ['http:', 'https:'].includes(new URL(source).protocol);
+  } catch {
+    // Invalid URLs retain the ordinary fallback.
+  }
+  if (isHttp && httpDownloads.size >= MAX_PENDING_HTTP_DOWNLOADS) {
+    return Promise.reject(new PacLoaderBusyError());
+  }
+  const controller = new AbortController();
+  const deadline = createRequestDeadline(DOWNLOAD_TIMEOUT_MS)!;
+  const signal = controller.signal;
+  const operation = (async (): Promise<string | undefined> => {
       let agent: https.Agent | undefined;
-      const deadline = createRequestDeadline(DOWNLOAD_TIMEOUT_MS)!;
-      // Bound DNS, connection establishment, response body and redirects.
-      const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
       try {
         let url = new URL(source);
         if (url.protocol === 'file:') {
@@ -191,13 +204,20 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
           if (remaining <= 0) {
             throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
           }
-          const response = await waitForProxyResolution(() => axios.get<Readable>(url.href, {
+          const response = await axios.get<Readable>(url.href, {
             timeout: remaining, signal, proxy: false, responseType: 'stream',
             maxRedirects: 0, httpsAgent: agent, transport,
             // Own every response stream, including non-success responses.
             validateStatus: () => true
-          }), signal, deadline);
+          });
+          const abortBody = () => { response.data.destroy(); };
+          // Observe a late response even if the caller's bounded wait expired.
+          signal.addEventListener('abort', abortBody, { once: true });
           try {
+            if (signal.aborted) {
+              response.data.destroy();
+              throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
+            }
             if (response.status >= 300 && response.status < 400) {
               const location = response.headers?.location;
               if (redirects >= MAX_REDIRECTS || typeof location !== 'string' || !location) {
@@ -217,8 +237,9 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
               return undefined;
             }
 
-            return await waitForProxyResolution(() => readHttpPac(response.data), signal, deadline);
+            return await readHttpPac(response.data);
           } finally {
+            signal.removeEventListener('abort', abortBody);
             response.data.destroy();
           }
         }
@@ -235,8 +256,20 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
       } finally {
         agent?.destroy();
       }
-    })()
-  };
+    })();
+  // The HTTP reservation follows the underlying operation, not the evictable
+  // cached result or a caller's deadline. Local reads have their own registry.
+  const script = isHttp ? waitForProxyResolution(() => operation, undefined, deadline).finally(() => controller.abort()) : operation;
+  if (isHttp) {
+    httpDownloads.set(key, script);
+    const release = () => {
+      if (httpDownloads.get(key) === script) {
+        httpDownloads.delete(key);
+      }
+    };
+    void operation.then(release, release);
+  }
+  const entry: Entry = { expiresAt: now + CACHE_TTL_MS, script };
   cache.set(key, entry);
   while (cache.size > MAX_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value;

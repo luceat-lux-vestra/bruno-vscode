@@ -27,7 +27,8 @@ export const getSelectedFileBodyEntry = (files: FileBodyEntry[] | null | undefin
  */
 export const readFileBody = async (
   files: FileBodyEntry[] | null | undefined,
-  collectionPath: string
+  collectionPath: string,
+  signal?: AbortSignal
 ): Promise<FileBody | null> => {
   const entry = getSelectedFileBodyEntry(files);
   if (!entry) {
@@ -37,13 +38,15 @@ export const readFileBody = async (
   const filePath = (entry.filePath as string).trim();
   const resolvedPath = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(collectionPath, filePath);
 
+  signal?.throwIfAborted();
   const stats = await fs.promises.stat(resolvedPath).catch((): null => null);
+  signal?.throwIfAborted();
   if (!stats?.isFile()) {
     throw new Error(`File not found for request body: ${filePath}`);
   }
 
   return {
-    data: await fs.promises.readFile(resolvedPath),
+    data: await fs.promises.readFile(resolvedPath, { signal }),
     contentType: (entry.contentType || '').trim() || DEFAULT_FILE_BODY_CONTENT_TYPE
   };
 };

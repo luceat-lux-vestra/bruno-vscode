@@ -570,6 +570,7 @@ describe('proxy routing using the shared requests package', () => {
         vi.waitFor(() => expect(terminationGate.started).toBe(true), { timeout: 3000 }).then(async () => {
           if (mode === 'cancel') {
             controller.abort();
+            await boundedAssertion(result);
           } else if (mode === 'timeout') {
             clock.mockReturnValue(2001);
             // The real scheduled timer must expire before the gate opens.

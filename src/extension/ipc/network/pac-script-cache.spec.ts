@@ -46,6 +46,33 @@ describe('PAC download cache', () => {
     }
   });
 
+  it('bounds concurrent HTTP downloads and keeps timed-out reservations until the adapter settles', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const releases: Array<(value: any) => void> = [];
+    const get = vi.spyOn(axios, 'get').mockImplementation(() => new Promise((resolve) => { releases.push(resolve); }));
+    const source = (index: number) => 'http://pending-http-' + index + '.test/proxy.pac';
+    try {
+      const requests = Array.from({ length: 8 }, (_, index) => getPacScript(source(index), {}));
+      const settled = Promise.allSettled(requests);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(releases).toHaveLength(8);
+      expect(getPacScript(source(0), {})).toBe(requests[0]);
+      await expect(getPacScript(source(8), {})).rejects.toBeInstanceOf(PacLoaderBusyError);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect((await settled).every((result) => result.status === 'rejected' && result.reason.code === 'ECONNABORTED')).toBe(true);
+      await expect(getPacScript(source(8), {})).rejects.toBeInstanceOf(PacLoaderBusyError);
+      releases[0]({ status: 200, data: Readable.from(['late']) });
+      await vi.advanceTimersByTimeAsync(0);
+      get.mockResolvedValueOnce({ status: 200, data: Readable.from(['retry']) });
+      await expect(getPacScript(source(8), {})).resolves.toBe('retry');
+    } finally {
+      releases.forEach((release) => release({ status: 200, data: Readable.from(['late']) }));
+      await vi.advanceTimersByTimeAsync(0);
+      get.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('applies the configured TLS trust after an HTTP-to-HTTPS redirect', async () => {
     const script = 'function FindProxyForURL() { return "DIRECT"; }';
     // Mimic VS Code replacing the caller's agent without carrying its TLS options.

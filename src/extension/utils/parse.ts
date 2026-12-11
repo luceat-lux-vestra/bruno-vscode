@@ -33,8 +33,6 @@ interface ParsedRequest {
   };
 }
 
-// Collection files go through these wrappers so a marker persisted by an older build still
-// parses. See dirty-marker.ts.
 /**
  * The pinned parsers supply zero when settings omit timeout. Preserve the
  * user's explicit zero, and distinguish it from the inherited default.
@@ -161,6 +159,8 @@ const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean
   return result;
 };
 
+// Collection files go through these wrappers so a marker persisted by an older build still
+// parses. See dirty-marker.ts.
 export const parseRequest = (content: string, options?: ParseOptions): any => {
   const source = stripDirtyMarker(content);
   const item = parseRequestFile(source, options);
@@ -182,6 +182,7 @@ export const parseRequestViaWorker = async (content: string, options?: ParseOpti
   if (probeDisposed || generation !== probeGeneration) {
     throw new Error('Timeout recovery worker is disposed');
   }
+
   // Never reparse a full document on the extension host after the shared worker.
   return restoreOmittedTimeout(options?.format, item, await probeTimeoutViaWorker(source, options?.format));
 };

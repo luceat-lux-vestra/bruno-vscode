@@ -432,7 +432,15 @@ const executeRequest = async (
     }
 
     if (request.body?.mode === 'file') {
-      const fileBody = await waitForPreparation(() => readFileBody(request.body.file, context.collectionPath));
+      // The wait owns its budget; also abort the private file read on expiry
+      // or cancellation without affecting any shared discovery operation.
+      const fileController = new AbortController();
+      let fileBody: Awaited<ReturnType<typeof readFileBody>>;
+      try {
+        fileBody = await waitForPreparation(() => readFileBody(request.body.file, context.collectionPath, fileController.signal));
+      } finally {
+        fileController.abort();
+      }
       preparedRequest.data = fileBody?.data;
       if (fileBody) {
         const contentTypeSet = Object.keys(preparedRequest.headers).some((key) => key.toLowerCase() === 'content-type');
