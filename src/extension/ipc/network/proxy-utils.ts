@@ -63,17 +63,23 @@ const environmentProxy = (values: Array<string | undefined>, protocol: 'http' | 
 const environmentBypass = (...values: Array<string | undefined>): string | undefined =>
   values.map((value) => value?.split(/[,;\s]+/).filter(Boolean).join(',')).find(Boolean);
 
+export const getEnvironmentProxyConfig = (): SystemProxyConfig => {
+  const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
+  return {
+    http_proxy: environmentProxy([http_proxy, HTTP_PROXY, all_proxy, ALL_PROXY], 'http'),
+    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY], 'https'),
+    no_proxy: environmentBypass(no_proxy, NO_PROXY),
+    source: 'environment'
+  };
+};
+
 /** Share only complete discovery results; a provisional route cannot establish OS policy. */
 export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> => {
   const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
   const key = createHash('sha256').update(JSON.stringify([
     http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY
   ])).digest('hex');
-  const environment = {
-    http_proxy: environmentProxy([http_proxy, HTTP_PROXY, all_proxy, ALL_PROXY], 'http'),
-    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY], 'https'),
-    no_proxy: environmentBypass(no_proxy, NO_PROXY)
-  };
+  const environment = getEnvironmentProxyConfig();
   if (!discovery || discovery.key !== key || discovery.expiresAt <= monotonicNow()) {
     const entry: SystemProxyEntry = {
       key, expiresAt: Infinity,
@@ -231,6 +237,8 @@ const proxyFromAgent = (agent: http.Agent): URL | undefined => {
 
 // Bound evaluation even if the request itself has no timeout.
 const PAC_EVALUATION_TIMEOUT_MS = 5000;
+const MAX_ACTIVE_PAC_WORKERS = 4;
+let activePacWorkers = 0;
 
 type PacWorkerResult =
   | { kind: 'directive'; directive: string | null }
@@ -260,6 +268,10 @@ const resolvePacProxy = async (
     const evaluationDeadline = createRequestDeadline(PAC_EVALUATION_TIMEOUT_MS)!;
     budget = deadline && deadline.expiresAt <= evaluationDeadline.expiresAt ? deadline : evaluationDeadline;
     const result = await waitForProxyResolution(() => new Promise<PacWorkerResult>((resolve) => {
+      // Reject overload rather than enqueueing unbounded work or bypassing a proxy.
+      if (activePacWorkers >= MAX_ACTIVE_PAC_WORKERS) {
+        throw Object.assign(new Error('PAC evaluator is busy; retry the request'), { code: 'EBUSY' });
+      }
       // Startup errors and early exits use the same fallback as evaluation errors.
       // Cancellation and deadline errors remain outside this fallback.
       try {
@@ -271,6 +283,8 @@ const resolvePacProxy = async (
 
         return;
       }
+      activePacWorkers += 1;
+      worker.once('exit', () => { activePacWorkers -= 1; });
       worker.once('message', (message: PacWorkerResult) => {
         // A reported initialization failure is independent of caller cancellation
         // during cleanup; only the exact failed cache entry may be evicted.

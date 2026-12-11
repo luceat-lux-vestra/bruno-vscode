@@ -199,7 +199,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     // Resolve against the final URL, not the original collection item. The same interceptor
     // also runs on redirects, OAuth token requests and digest authentication retries.
     let target: URL | undefined;
-    if (options.proxyMode !== undefined && (requestConfig.url || requestConfig.baseURL)) {
+    if (options.proxyMode !== undefined && !requestConfig.socketPath && (requestConfig.url || requestConfig.baseURL)) {
       try {
         target = new URL(instance.getUri({ ...requestConfig, params: null }));
       } catch {
@@ -261,24 +261,27 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       requestConfig.httpsAgent = target.protocol === 'https:' ? agent : undefined;
       // An explicit Bruno route must not be replaced by the extension host's proxy agent.
       // Keep the existing per-request TLS, timeout and logging behaviour.
-      requestConfig.transport = makeTransport({
-        log,
-        timeout: requestedTimeout,
-        deadline,
-        timeoutPolicy,
-        signal: requestConfig.signal,
-        caCertificatesCount: caCertificatesCount as Partial<CACertificatesCount> | undefined,
-        proxyModeMessage: proxy ? proxyModeMessage + ' | ' + proxy.protocol + '//' + proxy.host : proxyModeMessage,
-        tlsOptions,
-        useExplicitAgent: true,
-        destinationHostname: target.hostname,
-        forwardProxyOrigin: forwardProxy ? target.origin : undefined,
-        proxyEndpoint: proxy ? {
-          host: proxy.hostname,
-          port: endpointPort,
-          secure: proxy.protocol === 'https:'
-        } : undefined
-      });
+      // A caller-supplied transport is an explicit override in off mode only.
+      if (!(proxyMode === 'off' && !timeline && previousTransport && !managedTransports.has(previousTransport))) {
+        requestConfig.transport = makeTransport({
+          log,
+          timeout: requestedTimeout,
+          deadline,
+          timeoutPolicy,
+          signal: requestConfig.signal,
+          caCertificatesCount: caCertificatesCount as Partial<CACertificatesCount> | undefined,
+          proxyModeMessage: proxy ? proxyModeMessage + ' | ' + proxy.protocol + '//' + proxy.host : proxyModeMessage,
+          tlsOptions,
+          useExplicitAgent: true,
+          destinationHostname: target.hostname,
+          forwardProxyOrigin: forwardProxy ? target.origin : undefined,
+          proxyEndpoint: proxy ? {
+            host: proxy.hostname,
+            port: endpointPort,
+            secure: proxy.protocol === 'https:'
+          } : undefined
+        });
+      }
     }
 
     // Refresh the per-hop timeout for the VS Code-managed route as well. A caller's

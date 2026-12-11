@@ -119,7 +119,8 @@ export async function transformBrunoConfigAfterRead(brunoConfig: BrunoConfig, co
         config: {
           protocol: proxy.protocol || 'http',
           hostname: proxy.hostname || '',
-          port: proxy.port ?? null,
+          // Legacy zero was treated as an unset port; new endpoints reject zero.
+          port: proxy.port === 0 ? null : proxy.port ?? null,
           auth: {
             username: get(proxy, 'auth.username', ''),
             password: get(proxy, 'auth.password', '')

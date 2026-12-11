@@ -23,6 +23,16 @@ const workers = vi.hoisted(() => [] as Array<{ worker: Worker; url: string; onli
 // Block the sibling before PAC evaluation, not just before result delivery.
 const evaluationGate = vi.hoisted(() => ({ url: '', buffer: undefined as SharedArrayBuffer | undefined }));
 const terminationGate = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined, started: false }));
+const boundedAssertion = async (assertion: PromiseLike<unknown>): Promise<void> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([assertion, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Cancellation did not settle before termination gate release')), 1000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
 vi.mock('worker_threads', async (importOriginal) => {
   const actual = await importOriginal<typeof import('worker_threads')>();
   class ObservedWorker extends actual.Worker {
@@ -558,7 +568,7 @@ describe('proxy routing using the shared requests package', () => {
       await vi.waitFor(() => expect(workers[first]?.online).toBe(true), { timeout: 3000 });
       controller.abort();
       await vi.waitFor(() => expect(terminationGate.started).toBe(true));
-      await assertion;
+      await boundedAssertion(assertion);
     } finally {
       controller.abort();
       release();
@@ -584,7 +594,7 @@ describe('proxy routing using the shared requests package', () => {
       const assertion = expect(pending).rejects.toMatchObject({ code: AxiosError.ERR_CANCELED });
       await vi.waitFor(() => expect(terminationGate.started).toBe(true), { timeout: 3000 });
       controller.abort();
-      await assertion;
+      await boundedAssertion(assertion);
       release();
       terminationGate.wait = undefined;
       await writeFile(file, 'function FindProxyForURL() { return "PROXY proxy.example.com:8080"; }');

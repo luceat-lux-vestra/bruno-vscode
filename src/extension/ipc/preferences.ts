@@ -2,7 +2,7 @@
 import * as vscode from 'vscode';
 import { registerHandler, registerEventListener, emit, sendToWebview, broadcastToAllWebviews } from './handlers';
 import { getPreferences, savePreferences } from '../store/preferences';
-import { getSystemProxyConfig } from './network/proxy-utils';
+import { getEnvironmentProxyConfig, getSystemProxyConfig } from './network/proxy-utils';
 import { toSystemProxyDisplay } from './system-proxy-display';
 import { globalEnvironmentsStore } from '../store/global-environments';
 
@@ -15,7 +15,7 @@ const registerPreferencesIpc = (): void => {
     // Don't delay renderer readiness or use the transient IPC context after awaiting.
     void getSystemProxyConfig().then((config) => {
       broadcastToAllWebviews('main:load-system-proxy-env', toSystemProxyDisplay(config));
-    }).catch(() => broadcastToAllWebviews('main:load-system-proxy-env', { discoveryError: true }));
+    }).catch(() => broadcastToAllWebviews('main:load-system-proxy-env', toSystemProxyDisplay(getEnvironmentProxyConfig())));
 
     try {
       const globalEnvironments = globalEnvironmentsStore.getGlobalEnvironments();

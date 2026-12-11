@@ -160,6 +160,40 @@ describe('waitForOutgoingRequest', () => {
     return { request, destroy };
   };
 
+  it('classifies upload finish using a single clock sample', async () => {
+    const { request } = pendingRequest();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const deadline = createRequestDeadline(100);
+      const completion = observeOutgoingRequest(request, deadline);
+      clock.mockReturnValueOnce(99).mockReturnValue(101);
+      request.emit('finish');
+      await expect(completion).resolves.toBeUndefined();
+      await expect(waitForOutgoingRequest(request, undefined, deadline)).resolves.toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('rejects decoded response completion after the transport deadline', async () => {
+    const { request } = pendingRequest();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const deadline = createRequestDeadline(100);
+      observeOutgoingRequest(request, deadline);
+      const stream = new PassThrough();
+      recordResponseCompletion(request, deadline);
+      const body = readResponseBody(stream, request);
+      const assertion = expect(body).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      clock.mockReturnValue(101);
+      stream.end('decoded');
+      await assertion;
+      request.emit('finish');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('bounds an outstanding upload independently of the transport timer', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {

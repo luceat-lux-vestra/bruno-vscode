@@ -186,6 +186,10 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
       request.destroy(cancellation);
     }
   };
+  // Sample decoded completion at the stream's end, not a later continuation.
+  let decodedAt: number | undefined = stream.readableEnded ? monotonicNow() : undefined;
+  const onEnd = () => { decodedAt = monotonicNow(); };
+  stream.once('end', onEnd);
   // Attach the iterator before destruction so its error handler owns abort.
   const reading = (async () => {
     for await (const chunk of stream) {
@@ -205,11 +209,17 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     throw canceled ? cancellation : normalizeResponseBodyError(request, error);
   } finally {
     signal?.removeEventListener?.('abort', abort);
+    stream.off('end', onEnd);
   }
 
   const lateResponse = request instanceof ClientRequest ? responseCompletionTimeouts.get(request) : undefined;
   if (lateResponse) {
     throw lateResponse;
+  }
+
+  const deadline = request instanceof ClientRequest ? outgoingDeadlines.get(request) : undefined;
+  if (deadline && (decodedAt ?? monotonicNow()) >= deadline.expiresAt) {
+    throw requestTimeoutError(deadline.timeout, deadline.policy);
   }
 
   return Buffer.concat(chunks);
@@ -224,16 +234,17 @@ export const observeOutgoingRequest = (request: ClientRequest, deadline?: Reques
     return existing;
   }
   const completion = new Promise<Error | undefined>((resolve) => {
-    const settle = (error?: Error) => {
+    const settle = (error?: Error, completedAt = monotonicNow()) => {
       request.off('finish', onFinish);
       request.off('error', onError);
       request.off('close', onClose);
-      settledUploads.set(request, monotonicNow());
+      settledUploads.set(request, completedAt);
       resolve(error);
     };
     const onFinish = () => {
+      const completedAt = monotonicNow();
       const budget = outgoingDeadlines.get(request);
-      settle(budget && requestTimeLeft(budget) <= 0 ? requestTimeoutError(budget.timeout, budget.policy) : undefined);
+      settle(budget && completedAt >= budget.expiresAt ? requestTimeoutError(budget.timeout, budget.policy) : undefined, completedAt);
     };
     const onError = (error: Error) => settle(error);
     // If close wins before the observed finish event, buffered bytes may

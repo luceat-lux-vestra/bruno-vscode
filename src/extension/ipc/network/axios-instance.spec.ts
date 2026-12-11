@@ -504,6 +504,7 @@ describe('axios-instance connection log', () => {
       socket.once('close', () => connections.delete(socket));
     });
     const instance = createAxiosInstance({ proxyMode: 'off' });
+    const destroy = vi.spyOn(http.Agent.prototype, 'destroy');
     try {
       local.listen(0, '127.0.0.1');
       await once(local, 'listening');
@@ -520,10 +521,14 @@ describe('axios-instance connection log', () => {
       for await (const chunk of response.data as Readable) chunks.push(Buffer.from(chunk));
       expect(Buffer.concat(chunks).toString()).toBe('body');
       await waitForResponseUpload(response.request, undefined);
+      const agent = response.config.httpAgent as http.Agent;
+      expect(destroy.mock.contexts).not.toContain(agent);
       instance.dispose();
+      expect(destroy.mock.contexts).toContain(agent);
       await vi.waitFor(() => expect(connections.size).toBe(0));
     } finally {
       instance.dispose();
+      destroy.mockRestore();
       local.closeAllConnections();
       await new Promise<void>((resolve) => local.close(() => resolve()));
     }
