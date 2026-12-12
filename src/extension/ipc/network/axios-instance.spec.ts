@@ -817,6 +817,32 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each(['exclude', 'only'] as const)('keeps explicit default ports only across redirects inheriting the authority (KDE %s)', async (kdeBypass) => {
+    const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({
+      https_proxy: 'http://proxy.test:3128', no_proxy: 'service.test:443,other.test:443', kdeBypass
+    });
+    const instance = createAxiosInstance({ proxyMode: 'system' });
+    const adapter = vi.fn(createStubAdapter([
+      { status: 302, headers: { location: '/next' } },
+      { status: 302, headers: { location: '?key=:443' } },
+      { status: 302, headers: { location: '//service.test/implicit' } },
+      { status: 302, headers: { location: '//other.test:443/explicit' } },
+      { status: 302, headers: { location: 'https://other.test/implicit' } },
+      { status: 200 }
+    ]));
+    try {
+      await instance.get('https://service.test:443/start', { adapter });
+      const matched = kdeBypass === 'only';
+      expect(adapter.mock.calls.map(([config]) => Boolean(config.httpsAgent.proxy)))
+        .toEqual([matched, matched, matched, !matched, matched, !matched]);
+      expect(adapter.mock.calls[1][0].url).toBe('https://service.test:443/next');
+      expect(adapter.mock.calls[2][0].url).toBe('https://service.test:443/next?key=:443');
+    } finally {
+      instance.dispose();
+      discovery.mockRestore();
+    }
+  });
+
   it('restores the host transport and default agent when a redirect has no system route', async () => {
     const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({ http_proxy: 'http://proxy.test:8080' });
     const instance = createAxiosInstance({ proxyMode: 'system' });

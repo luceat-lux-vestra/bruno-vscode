@@ -34,6 +34,31 @@ const { addDigestInterceptor, handleNtlmRedirect } = require('@usebruno/requests
 
 const redirectResponseCodes = [301, 302, 303, 307, 308];
 
+// WHATWG URL removes a written default port, but KDE exception rules
+// distinguish an omitted port from :80 or :443. Look only at the authority.
+const writtenAuthority = (value: string): string | undefined =>
+  /^(?:https?:)?[\\/]{2,}([^\\/?#]*)/i.exec(value.trim().replace(/[\r\n\t]/g, ''))?.[1];
+
+const hasPort = (authority?: string): boolean => !!authority && /:\d+$/.test(authority);
+
+const resolveRelativeRedirect = (location: string, base?: string): string => {
+  const resolved = new URL(location, base);
+  if (resolved.port || !['http:', 'https:'].includes(resolved.protocol)) {
+    return resolved.href;
+  }
+  // A network-path reference (//host/path) supplies its own authority,
+  // even if its normalized origin happens to match the original one.
+  const authority = writtenAuthority(location) ??
+    (base && new URL(base).origin === resolved.origin ? writtenAuthority(base) : undefined);
+  if (!hasPort(authority)) {
+    return resolved.href;
+  }
+  const path = resolved.href.indexOf('/', resolved.protocol.length + 2);
+  const port = resolved.protocol === 'https:' ? ':443' : ':80';
+
+  return resolved.href.slice(0, path) + port + resolved.href.slice(path);
+};
+
 /** Set per hop, so a redirect chain times each request. */
 type TimedRequestConfig = InternalAxiosRequestConfig & { metadata?: { startTime: number; requestedTimeout?: number; redirectCount?: number }; initialDeadline?: RequestDeadline };
 
@@ -357,9 +382,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         }
         try {
           target = new URL(serialized);
-          // WHATWG URL strips an explicit default port. KIO distinguishes
-          // an omitted port from :80 or :443 when matching exceptions.
-          explicitPort = !!target.port || /^https?:\/\/[^/?#\\]*:\d+(?:[/?#\\]|$)/i.test(serialized.trim());
+          explicitPort = !!target.port || hasPort(writtenAuthority(serialized));
         } catch {
           throw new AxiosError('An absolute request URL or a valid baseURL is required', AxiosError.ERR_INVALID_URL, requestConfig);
         }
@@ -589,7 +612,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         let redirectUrl = locationHeader;
         if (!locationHeader.match(/^https?:\/\//i)) {
           try {
-            redirectUrl = new URL(locationHeader, originalRequest.url).toString();
+            redirectUrl = resolveRelativeRedirect(locationHeader, originalRequest.url);
           } catch {
             redirectUrl = locationHeader;
           }
