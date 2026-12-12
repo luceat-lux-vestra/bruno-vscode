@@ -2,9 +2,9 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { registerWsEventHandlers } from './ws-event-handlers';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
 
-const { handlers, read, connect, queue } = vi.hoisted(() => ({
+const { handlers, read, connect, queue, status } = vi.hoisted(() => ({
   handlers: new Map<string, (args: unknown[]) => Promise<unknown>>(),
-  read: vi.fn(), connect: vi.fn(), queue: vi.fn()
+  read: vi.fn(), connect: vi.fn(), queue: vi.fn(), status: vi.fn()
 }));
 
 vi.mock('../handlers', () => ({ registerHandler: handlers.set.bind(handlers), sendToWebview: vi.fn() }));
@@ -15,7 +15,12 @@ vi.mock('./prepare-request', () => ({ setAuthHeaders: (item: unknown) => item, a
 vi.mock('./interpolate-vars', () => ({ interpolateVars: vi.fn() }));
 vi.mock('./cert-utils', () => ({ getCertsAndProxyConfig: read }));
 vi.mock('@usebruno/requests', () => ({
-  WsClient: class { startConnection = connect; queueMessage = queue; close = vi.fn(); },
+  WsClient: class {
+    startConnection = connect;
+    queueMessage = queue;
+    connectionStatus = status;
+    close = vi.fn();
+  },
   GrpcClient: class { startConnection = connect; cancel = vi.fn(); }
 }));
 
@@ -38,11 +43,22 @@ it.each(['ws', 'grpc'])('invalidates only the pending %s start when closed durin
   const pending = start([params]);
   await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
   await close(ws ? ['tab'] : [{ requestId: 'tab' }]);
-  const next = start([params]);
+  await vi.waitFor(() => expect(read.mock.calls[0][0].signal.aborted).toBe(true));
   await expect(pending).resolves.toEqual({ success: false });
-  expect(read.mock.calls[0][0].signal.aborted).toBe(true);
+  expect(connect).not.toHaveBeenCalled();
+  expect(queue).not.toHaveBeenCalled();
+  const next = start([params]);
   complete();
   await expect(next).resolves.toEqual({ success: true });
   expect(connect).toHaveBeenCalledOnce();
   expect(queue).toHaveBeenCalledTimes(ws ? 1 : 0);
+});
+
+it.each(['connected', 'connecting', 'disconnecting', 'disconnected'])('queues messages only for a live WebSocket (%s)', async (state) => {
+  const item = { uid: 'tab', request: { url: 'ws://test', body: { ws: [{ content: 'hello' }] } } };
+  const send = handlers.get('renderer:ws:queue-message')!;
+  status.mockReturnValueOnce(state);
+  const live = state === 'connected' || state === 'connecting';
+  await expect(send([{ item, collection: { uid: 'collection' } }])).resolves.toEqual({ success: live });
+  expect(queue).toHaveBeenCalledTimes(live ? 1 : 0);
 });

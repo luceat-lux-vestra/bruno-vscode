@@ -311,12 +311,16 @@ const registerGrpcEventHandlers = (): void => {
         verifyOptions
       });
 
-      if (start.signal.aborted) return { success: false };
+      if (start.signal.aborted) {
+        return { success: false };
+      }
       sendEvent('grpc:request', preparedRequest.uid, collection.uid, requestSent);
 
       return { success: true };
     } catch (error) {
-      if (start.signal.aborted) return { success: false };
+      if (start.signal.aborted) {
+        return { success: false };
+      }
       console.error('Error starting gRPC connection:', error);
       if (error instanceof Error) {
         sendEvent('grpc:error', request.uid, collection.uid, { error: error.message });
@@ -325,7 +329,9 @@ const registerGrpcEventHandlers = (): void => {
       sendEvent('grpc:error', request.uid, collection.uid, { error: String(error) });
       return { success: false, error: String(error) };
     } finally {
-      if (pendingStarts.get(request.uid) === start) pendingStarts.delete(request.uid);
+      if (pendingStarts.get(request.uid) === start) {
+        pendingStarts.delete(request.uid);
+      }
     }
   });
 

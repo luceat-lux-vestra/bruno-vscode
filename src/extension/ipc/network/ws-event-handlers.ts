@@ -268,12 +268,16 @@ const registerWsEventHandlers = (): void => {
         }
       });
 
-      if (start.signal.aborted) return { success: false };
+      if (start.signal.aborted) {
+        return { success: false };
+      }
       sendEvent('main:ws:request', preparedRequest.uid, collection.uid, requestSent);
 
       return { success: true };
     } catch (error) {
-      if (start.signal.aborted) return { success: false };
+      if (start.signal.aborted) {
+        return { success: false };
+      }
       console.error('Error starting WebSocket connection:', error);
       if (error instanceof Error) {
         sendEvent('main:ws:error', request.uid, collection.uid, { error: error.message });
@@ -282,7 +286,9 @@ const registerWsEventHandlers = (): void => {
       sendEvent('main:ws:error', request.uid, collection.uid, { error: String(error) });
       return { success: false, error: String(error) };
     } finally {
-      if (pendingStarts.get(request.uid) === start) pendingStarts.delete(request.uid);
+      if (pendingStarts.get(request.uid) === start) {
+        pendingStarts.delete(request.uid);
+      }
     }
   });
 
@@ -311,6 +317,12 @@ const registerWsEventHandlers = (): void => {
     try {
       const itemCopy = cloneDeep(item);
       const preparedRequest = await prepareWsRequest(itemCopy, collection, environment, runtimeVariables, {});
+
+      // Close can also arrive between a successful start and this IPC call.
+      const status = wsClient?.connectionStatus(preparedRequest.uid);
+      if (status !== 'connected' && status !== 'connecting') {
+        return { success: false };
+      }
 
       // If messageContent is provided, find and queue that specific message (interpolated)
       // Otherwise, queue all messages
