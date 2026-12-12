@@ -1200,7 +1200,13 @@ describe('axios-instance connection log', () => {
     const instance = createAxiosInstance({ timeout: 100 });
     const stream = new PassThrough();
     try {
-      const pending = instance.get(baseUrl, { adapter: createStubAdapter([{ status, data: stream }]) });
+      let adapterSignal: InternalAxiosRequestConfig['signal'];
+      const adapter = createStubAdapter([{ status, data: stream }]);
+      const pending = instance.get(baseUrl, { adapter: (config) => {
+        adapterSignal = config.signal;
+
+        return adapter(config);
+      } });
       const response = status === 400
         ? await pending.catch((error: AxiosError) => error.response!)
         : await pending;
@@ -1211,6 +1217,7 @@ describe('axios-instance connection log', () => {
       await vi.advanceTimersByTimeAsync(1);
       await assertion;
       expect(stream.destroyed).toBe(true);
+      expect(adapterSignal?.aborted).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       stream.destroy();

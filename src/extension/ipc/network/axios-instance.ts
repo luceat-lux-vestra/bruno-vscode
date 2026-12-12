@@ -213,7 +213,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     };
     const trackBody = (response?: AxiosResponse) => {
       if (customAdapter && response?.data instanceof Readable) {
-        trackAdapterResponseBody(response.data, response.request, budget);
+        trackAdapterResponseBody(response.data, response.request, budget, (error) => controller?.abort(error));
         const body = response.data;
         if (controller && !body.destroyed && !body.readableEnded) {
           retainCallerSignal = true;

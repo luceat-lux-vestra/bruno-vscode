@@ -70,7 +70,7 @@ describe('PAC download cache', () => {
     }
   });
 
-  it.each(['EMFILE', 'ENFILE', 'ENOMEM', 'EAI_MEMORY'])('rejects resource exhaustion %s for local and HTTP PAC sources', async (code) => {
+  it.each(['EMFILE', 'ENFILE', 'ENOMEM', 'EAI_MEMORY', 'EADDRNOTAVAIL'])('rejects resource exhaustion %s for local and HTTP PAC sources', async (code) => {
     const error = Object.assign(new Error('resource exhausted'), { code });
     const open = vi.mocked(fsPromises.open).mockRejectedValueOnce(error);
     const get = vi.spyOn(axios, 'get').mockRejectedValueOnce(error);

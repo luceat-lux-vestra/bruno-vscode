@@ -439,6 +439,11 @@ describe('confirmed PAC removal', () => {
     }
   });
 
+  it('assembles many short systemd continuation lines without rescanning the accumulated prefix', () => {
+    const input = 'DefaultEnvironment=' + 'X=1 \\\n'.repeat(60000) + 'HTTP_PROXY=proxy.test:3128';
+    expect(parseLinuxFallback(input)).toMatchObject({ http_proxy: 'http://proxy.test:3128' });
+  });
+
   it('keeps complete quoted systemd assignments across continuations and resets empty directives', () => {
     const input = 'DefaultEnvironment="HTTP_PROXY=http://a=b@proxy.test:8080" \\\n# ignored\n  HTTPS_PROXY=secure.test:3128';
     expect(parseLinuxFallback(input)).toMatchObject({ http_proxy: 'http://a=b@proxy.test:8080', https_proxy: 'http://secure.test:3128' });

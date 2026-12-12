@@ -245,7 +245,9 @@ export const getRequestDeadlineFailure = (request: ClientRequest, observedAt?: n
 // responses. Keep their original budget even between headers and consumption.
 type AdapterBodyState = { deadline: RequestDeadline; settledAt?: number; timeout?: AxiosError };
 const adapterBodies = new WeakMap<Readable, AdapterBodyState>();
-export const trackAdapterResponseBody = (stream: Readable, request: unknown, deadline: RequestDeadline): void => {
+export const trackAdapterResponseBody = (
+  stream: Readable, request: unknown, deadline: RequestDeadline, onTimeout?: (error: AxiosError) => void
+): void => {
   if ((request instanceof ClientRequest && outgoingDeadlines.has(request)) || adapterBodies.has(stream)) {
     return;
   }
@@ -271,6 +273,7 @@ export const trackAdapterResponseBody = (stream: Readable, request: unknown, dea
     if (state.settledAt === undefined) {
       state.timeout = requestTimeoutError(deadline.timeout, deadline.policy);
       stream.destroy(state.timeout);
+      onTimeout?.(state.timeout);
       if (request instanceof ClientRequest && !request.destroyed && !request.writableFinished) {
         request.destroy(state.timeout);
       }

@@ -451,17 +451,17 @@ export const parseLinuxFallback = (content: string): SystemProxyConfig | null =>
       variables[name] = value.trim().replace(/^["']|["']$/g, '');
     }
   };
-  let continued = '';
+  const continued: string[] = [];
   for (const physical of content.split(/\r?\n/)) {
     if (/^\s*[#;]/.test(physical)) {
       continue;
     }
-    const line = continued + physical;
-    continued = '';
-    if (line.endsWith('\\')) {
-      continued = line.slice(0, -1) + ' ';
+    if (physical.endsWith('\\')) {
+      continued.push(physical.slice(0, -1), ' ');
       continue;
     }
+    const line = continued.length ? continued.join('') + physical : physical;
+    continued.length = 0;
     const directive = line.trim().match(/^(?:Default)?Environment\s*=\s*(.*)$/i);
     if (directive) {
       if (!directive[1]) {
