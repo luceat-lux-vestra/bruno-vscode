@@ -137,6 +137,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
   // Axios clones plain transport objects during config merge. Track the function instead
   // so redirects and auth retries refresh our per-hop transport without replacing custom ones.
   const managedTransports = new WeakMap<object, ConnectionLogOptions>();
+  const ntlmAdapters = new WeakSet<object>();
   const ntlmRequests = new WeakMap<object, http.ClientRequest>();
   const makeTransport = (transportOptions: ConnectionLogOptions) => {
     const transport = createConnectionLoggingTransport(transportOptions);
@@ -450,6 +451,16 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           metadata: { ...(originalRequest as TimedRequestConfig).metadata, startTime: Date.now(), redirectCount: redirectCount + 1 }
         };
 
+        // A redirect before the first challenge still carries our private
+        // adapter. Re-enter NTLM only for the same origin. The shared
+        // redirect policy below handles already authenticated requests.
+        if (typeof requestConfig.adapter === 'function' && ntlmAdapters.has(requestConfig.adapter)) {
+          if (isSameOrigin(originalRequest.url || '', redirectUrl)) {
+            delete requestConfig.adapter;
+          } else {
+            requestConfig.adapter = 'http';
+          }
+        }
         if (originalRequest.url) {
           handleNtlmRedirect(requestConfig, originalRequest.url, redirectUrl, true);
         }
@@ -636,6 +647,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           throw error;
         }
       };
+      ntlmAdapters.add(adapter);
       try {
         return await ntlmClient.request({
           ...requestConfig,

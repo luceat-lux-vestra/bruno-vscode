@@ -57,6 +57,7 @@ const connectSocks = async (
       : host;
     signal.throwIfAborted();
 
+    if (deadline) remainingRequestTime(deadline);
     const handshakeTimeout = agent.timeout || DEFAULT_SOCKS_TIMEOUT;
     const handshakeStart = monotonicNow();
     socket = net.connect({ ...agent.socketOptions, host: agent.proxy.host, port: agent.proxy.port });
@@ -64,6 +65,7 @@ const connectSocks = async (
     handshakeTimer = setTimeout(() => socket?.destroy(new Error('SOCKS proxy connection timed out')), handshakeTimeout);
     await once(socket, 'connect', { signal });
     signal.throwIfAborted();
+    if (deadline) remainingRequestTime(deadline);
     try {
       await SocksClient.createConnection({
         proxy: agent.proxy,

@@ -1631,6 +1631,29 @@ describe('axios-instance connection log', () => {
     expect(adapter).not.toHaveBeenCalled();
   });
 
+  it('negotiates NTLM after a same-origin redirect before the first challenge', async () => {
+    const local = http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(302, { Location: '/challenge' });
+      } else if (!req.headers.authorization) {
+        res.writeHead(401, { 'WWW-Authenticate': 'NTLM' });
+      }
+      res.end(req.headers.authorization ? 'authenticated' : 'challenge');
+    });
+    const instance = createAxiosInstance({ proxyMode: 'off', ntlmConfig: { username: 'user', password: 'pass' } });
+    try {
+      local.listen(0, '127.0.0.1');
+      await once(local, 'listening');
+      const response = await instance.get('http://127.0.0.1:' + (local.address() as { port: number }).port);
+      const chunks: Buffer[] = [];
+      for await (const chunk of response.data as Readable) chunks.push(Buffer.from(chunk));
+      expect(Buffer.concat(chunks).toString()).toBe('authenticated');
+    } finally {
+      instance.dispose();
+      await new Promise<void>((resolve) => local.close(() => resolve()));
+    }
+  });
+
   it('reuses and disposes the host-managed NTLM HTTP agent', async () => {
     const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({});
     const sockets = new Set<net.Socket>();
