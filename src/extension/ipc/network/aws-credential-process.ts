@@ -1,107 +1,63 @@
-import { execFile, spawn } from 'child_process';
+import childProcess from 'child_process';
 import { join } from 'path';
-import { externalDataInterceptor } from '@smithy/core/config';
+import type { AwsV4Config } from './awsv4auth-helper';
 
-// The SDK promisifies its exec hook and validates the resulting JSON itself.
-// Bound the actual process, independently of any one request waiting for it.
-const PROCESS_TIMEOUT_MS = 30_000;
-const MAX_OUTPUT_BYTES = 1024 * 1024;
+type ProfileCredentials = Pick<AwsV4Config, 'accessKeyId' | 'secretAccessKey' | 'sessionToken'>;
 
-type ExecCallback = (error: Error | null, result?: { stdout: string }) => void;
+// Preserve the previous helper budget as an outer bound on one shared SDK
+// lookup. The public provider has no AbortSignal for credential_process.
+const PROFILE_TIMEOUT_MS = 30_000;
+// Retain the existing Windows cleanup budget so a stalled taskkill does
+// not block settlement after the SDK process itself has exited.
+const TASKKILL_TIMEOUT_MS = 5000;
 
-const runCredentialProcess = (command: string, callback: ExecCallback): void => {
-  const windows = process.platform === 'win32';
-  // Keep the SDK's shell command semantics. On POSIX the shell and helper
-  // need a separate process group so killing the shell cannot orphan the helper.
-  const child = spawn(command, {
-    shell: true, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
-  });
-  let failure: Error | undefined;
-  const chunks: Buffer[] = [];
-  const stop = () => {
-    if (failure) {
-      return;
-    }
-    failure = new Error('AWS credential process exceeded its time or output limit');
-    child.stdout.destroy();
-    child.stderr.destroy();
-    if (!child.pid) {
-      return;
-    }
-    if (windows) {
-      if (child.exitCode !== null || child.signalCode !== null) {
+export const lookupAwsProfile = (options: { profile: string; ignoreCache: true }): Promise<ProfileCredentials> =>
+  new Promise((resolve, reject) => {
+    const windows = process.platform === 'win32';
+    const child = childProcess.fork(join(__dirname, 'aws-profile.js'), [], {
+      detached: !windows,
+      execArgv: [],
+      env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+    });
+    let credentials: ProfileCredentials | undefined;
+    let failed = false;
+    let stopping: Promise<void> | undefined;
+    const timer = setTimeout(() => {
+      failed = true;
+      const pid = child.pid;
+      if (!pid || child.exitCode !== null || child.signalCode !== null) {
         return;
       }
-      if (!process.env.SystemRoot) {
-        child.kill();
-
-        return;
-      }
-      const taskkill = join(process.env.SystemRoot, 'System32', 'taskkill.exe');
-      execFile(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, (error) => {
-        if (error && child.exitCode === null && child.signalCode === null) {
-          child.kill();
+      // The SDK runs inside the process we own, so a shell exiting before
+      // its helper does not make us lose the root of the lookup.
+      if (windows && process.env.SystemRoot) {
+        const taskkill = join(process.env.SystemRoot, 'System32', 'taskkill.exe');
+        stopping = new Promise<void>((done) => {
+          childProcess.execFile(taskkill, ['/PID', String(pid), '/T', '/F'], {
+            windowsHide: true, timeout: TASKKILL_TIMEOUT_MS
+          }, () => done());
+        });
+      } else if (!windows) {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          // Never kill only the parent or release its slot on a failed stop.
+          // Wait for the actual close, just as for a failed taskkill.
         }
-      });
-    } else {
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        // The group may already have exited.
-        child.kill('SIGKILL');
       }
-    }
-  };
-  const timer = setTimeout(stop, PROCESS_TIMEOUT_MS);
-  let stdoutBytes = 0;
-  let stderrBytes = 0;
-  child.stdout.on('data', (data: Buffer) => {
-    stdoutBytes += data.length;
-    if (stdoutBytes > MAX_OUTPUT_BYTES) {
-      stop();
-    } else {
-      chunks.push(data);
-    }
-  });
-  child.stderr.on('data', (data: Buffer) => {
-    stderrBytes += data.length;
-    if (stderrBytes > MAX_OUTPUT_BYTES) {
-      stop();
-    }
-  });
-  child.on('error', (error) => { failure = error; });
-  child.stdout.on('error', stop);
-  child.stderr.on('error', stop);
-  // The lookup owns its slot until the child and its pipes have closed.
-  child.once('close', (code) => {
-    clearTimeout(timer);
-    if (failure || code !== 0) {
-      callback(failure || new Error('AWS credential process failed'));
+    }, PROFILE_TIMEOUT_MS);
+    child.once('message', (result: ProfileCredentials) => { credentials = result; });
+    child.on('error', () => { failed = true; });
+    child.once('close', async (code) => {
+      clearTimeout(timer);
+      await stopping;
+      if (failed || code !== 0 || !credentials) {
+        reject(new Error('AWS profile lookup failed'));
 
-      return;
-    }
-    callback(null, { stdout: Buffer.concat(chunks).toString('utf8') });
+        return;
+      }
+      resolve(credentials);
+    });
+    child.send(options);
   });
-};
-
-// The locked SDK consults Smithy's exec hook even for nested source profiles.
-// Scope it to overlapping lookups in this bundle, leaving Node's exec untouched.
-let activeLookups = 0;
-export const withBoundedCredentialProcess = async <T>(lookup: () => Promise<T>): Promise<T> => {
-  const tokens = externalDataInterceptor.getTokenRecord();
-  if (!activeLookups) {
-    if (tokens.exec !== undefined) {
-      throw new Error('AWS credential process hook already configured');
-    }
-    externalDataInterceptor.interceptToken('exec', runCredentialProcess);
-  }
-  activeLookups++;
-  try {
-    return await lookup();
-  } finally {
-    activeLookups--;
-    if (!activeLookups && tokens.exec === runCredentialProcess) {
-      delete tokens.exec;
-    }
-  }
-};

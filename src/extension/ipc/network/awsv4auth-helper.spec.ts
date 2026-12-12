@@ -3,7 +3,10 @@ import axios, { AxiosAdapter, AxiosResponse, InternalAxiosRequestConfig } from '
 import { addAwsV4Interceptor, resolveAwsV4Credentials, AwsV4Config } from './awsv4auth-helper';
 
 const mockFromIni = vi.hoisted(() => vi.fn());
-vi.mock('@aws-sdk/credential-providers', () => ({ fromIni: mockFromIni }));
+// Stub the process boundary. The integration tests exercise the real SDK.
+vi.mock('./aws-credential-process', () => ({
+  lookupAwsProfile: (options: unknown) => mockFromIni(options)()
+}));
 
 const accessKeyId = 'AKIAEXAMPLE';
 const profileAccessKeyId = 'PROFILE-KEY';
