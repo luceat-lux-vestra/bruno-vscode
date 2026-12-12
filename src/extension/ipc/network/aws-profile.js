@@ -3,11 +3,13 @@
 const { fromIni } = require('@aws-sdk/credential-providers');
 
 process.once('message', async (options) => {
+  let result;
   try {
     const { accessKeyId, secretAccessKey, sessionToken } = await fromIni(options)();
-    process.send({ accessKeyId, secretAccessKey, sessionToken });
+    result = { accessKeyId, secretAccessKey, sessionToken };
   } catch {
     // Provider errors can contain commands and credentials.
-    process.exitCode = 1;
+    result = 'provider-error';
   }
+  process.send(result);
 });

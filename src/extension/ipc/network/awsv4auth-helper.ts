@@ -33,14 +33,17 @@ const lookupProfile = (profile: string): Promise<ProfileCredentials> => {
   if (pendingProfiles.size >= MAX_PENDING_PROFILE_LOOKUPS) {
     return Promise.reject(Object.assign(new Error('AWS profile resolution is busy; retry the request'), { code: 'EBUSY' }));
   }
-  const operation = lookupAwsProfile({ profile, ignoreCache: true });
+  // Callers can fail before the OS finishes cleanup. Keep sharing that
+  // result until close so retries cannot start another worker in its place.
+  const operation = new Promise<ProfileCredentials>((resolve, reject) => {
+    const lookup = lookupAwsProfile({ profile, ignoreCache: true }, () =>
+      reject(Object.assign(new Error('AWS profile lookup timed out'), { code: 'ETIMEDOUT' }))
+    );
+    const release = () => pendingProfiles.delete(profile);
+    void lookup.then(release, release);
+    void lookup.then(resolve, reject);
+  });
   pendingProfiles.set(profile, operation);
-  const release = () => {
-    if (pendingProfiles.get(profile) === operation) {
-      pendingProfiles.delete(profile);
-    }
-  };
-  void operation.then(release, release);
 
   return operation;
 };
@@ -58,7 +61,8 @@ async function resolveAwsV4Credentials(request: RequestWithAwsConfig): Promise<A
       awsv4.secretAccessKey = credentials.secretAccessKey;
       awsv4.sessionToken = credentials.sessionToken;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'EBUSY') {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'EBUSY' || code === 'ETIMEDOUT' || code === 'EAWSPROFILE') {
         throw error;
       }
       console.error('Failed to fetch credentials from AWS profile.');

@@ -6,6 +6,25 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { resolveAwsV4Credentials } from './awsv4auth-helper';
 
+const timeoutError = { code: 'ETIMEDOUT', message: 'AWS profile lookup timed out' };
+
+const helperStopped = async (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    if (process.platform === 'linux') {
+      const stat = await readFile('/proc/' + pid + '/stat', 'utf8');
+
+      return stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z ');
+    }
+
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH' || code === 'ENOENT') return true;
+    throw error;
+  }
+};
+
 describe('AWS credential_process', () => {
   it('reloads a static profile with the public SDK without changing another profile', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-aws-'));
@@ -30,7 +49,20 @@ describe('AWS credential_process', () => {
     }
   });
 
-  it.each(['close', 'taskkill'])('holds the Windows lookup until both cleanup events settle (%s first)', async (first) => {
+  it('fails closed on worker startup errors without exposing paths or retaining the failed slot', async () => {
+    const fork = vi.spyOn(childProcess, 'fork').mockImplementation(() => { throw new Error('/private/path'); });
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(resolveAwsV4Credentials({ awsv4config: { profileName: 'startup' } }))
+          .rejects.toMatchObject({ code: 'EAWSPROFILE', message: 'AWS profile worker failed' });
+      }
+      expect(fork).toHaveBeenCalledTimes(2);
+    } finally {
+      fork.mockRestore();
+    }
+  });
+
+  it.each(['close', 'taskkill', 'retry'])('holds the Windows lookup until both cleanup events settle (%s first)', async (first) => {
     const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, send: vi.fn() });
     const fork = vi.spyOn(childProcess, 'fork').mockReturnValue(child as unknown as childProcess.ChildProcess);
     let finishStop!: () => void;
@@ -42,7 +74,7 @@ describe('AWS credential_process', () => {
     vi.stubEnv('SystemRoot', tmpdir());
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const pending = lookup();
+      const pending = expect(lookup()).rejects.toMatchObject(timeoutError);
       expect(fork).toHaveBeenCalledOnce();
       expect(fork.mock.calls[0][2]).toMatchObject({ detached: false });
       await vi.advanceTimersByTimeAsync(30_000);
@@ -51,10 +83,25 @@ describe('AWS credential_process', () => {
       const events = first === 'close' ? [close, finishStop] : [finishStop, close];
       events[0]();
       await vi.advanceTimersByTimeAsync(0);
-      const duplicate = lookup();
+      await pending;
+      await expect(lookup()).rejects.toMatchObject(timeoutError);
       expect(fork).toHaveBeenCalledOnce();
+      if (first === 'retry') {
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(stop).toHaveBeenCalledTimes(2);
+        finishStop();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await expect(lookup()).rejects.toMatchObject(timeoutError);
+        expect(fork).toHaveBeenCalledOnce();
+        expect(stop).toHaveBeenCalledTimes(2);
+      }
       events[1]();
-      await expect(Promise.all([pending, duplicate])).resolves.toEqual([{ profileName: 'windows' }, { profileName: 'windows' }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const retried = lookup();
+      expect(fork).toHaveBeenCalledTimes(2);
+      child.emit('message', { accessKeyId: 'new', secretAccessKey: 'secret' });
+      child.emit('close', 0);
+      await expect(retried).resolves.toMatchObject({ accessKeyId: 'new' });
     } finally {
       child.emit('close', 1);
       finishStop?.();
@@ -71,6 +118,7 @@ describe('AWS credential_process', () => {
     const config = join(directory, 'config');
     const helper = join(directory, 'helper.cjs');
     const marker = join(directory, 'started');
+    const fork = vi.spyOn(childProcess, 'fork');
     const lookup = () => resolveAwsV4Credentials({ awsv4config: { profileName: 'helper' } });
     try {
       vi.stubEnv('AWS_CONFIG_FILE', config);
@@ -81,25 +129,37 @@ describe('AWS credential_process', () => {
         'setTimeout(() => process.exit(1), 8000);'
       ].join('\n'));
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      const stalled = lookup();
+      const stalled = expect(lookup()).rejects.toMatchObject(timeoutError);
       const pid = await vi.waitFor(async () => {
         const value = Number(await readFile(marker, 'utf8'));
         expect(value).toBeGreaterThan(0);
 
         return value;
       }, { timeout: 3000 });
-      const duplicate = lookup();
+      const duplicate = expect(lookup()).rejects.toMatchObject(timeoutError);
       await vi.advanceTimersByTimeAsync(30_000);
       vi.useRealTimers();
       // Check before awaiting the result so a helper that merely exits on
       // its own after eight seconds cannot satisfy the timeout assertion.
-      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
-      await expect(stalled).resolves.toEqual({ profileName: 'helper' });
-      await expect(duplicate).resolves.toEqual({ profileName: 'helper' });
+      await vi.waitFor(async () => expect(await helperStopped(pid)).toBe(true), { timeout: 3000 });
+      await Promise.all([stalled, duplicate]);
 
       await writeFile(helper, 'console.log(JSON.stringify({ Version: 1, AccessKeyId: "key", SecretAccessKey: "secret" }));');
-      await expect(lookup()).resolves.toMatchObject({ accessKeyId: 'key', secretAccessKey: 'secret' });
+      // Poll only for release of the old lookup. Once a new process starts,
+      // await that single SDK result under the original integration test budget.
+      const { retry } = await vi.waitFor(async () => {
+        const retry = lookup();
+        if (fork.mock.calls.length === 1) {
+          await expect(retry).rejects.toMatchObject(timeoutError);
+          throw new Error('SDK worker has not closed');
+        }
+
+        return { retry };
+      });
+      await expect(retry).resolves.toMatchObject({ accessKeyId: 'key', secretAccessKey: 'secret' });
+      expect(fork).toHaveBeenCalledTimes(2);
     } finally {
+      fork.mockRestore();
       vi.useRealTimers();
       vi.unstubAllEnvs();
       await rm(directory, { recursive: true, force: true, maxRetries: 5 });

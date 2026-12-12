@@ -11,22 +11,33 @@ const PROFILE_TIMEOUT_MS = 30_000;
 // not block settlement after the SDK process itself has exited.
 const TASKKILL_TIMEOUT_MS = 5000;
 
-export const lookupAwsProfile = (options: { profile: string; ignoreCache: true }): Promise<ProfileCredentials> =>
+const workerFailure = () => Object.assign(new Error('AWS profile worker failed'), { code: 'EAWSPROFILE' });
+
+export const lookupAwsProfile = (
+  options: { profile: string; ignoreCache: true }, onTimeout: () => void
+): Promise<ProfileCredentials> =>
   new Promise((resolve, reject) => {
     const windows = process.platform === 'win32';
-    const child = childProcess.fork(join(__dirname, 'aws-profile.js'), [], {
-      detached: !windows,
-      execArgv: [],
-      env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc']
-    });
-    let credentials: ProfileCredentials | undefined;
+    let child: childProcess.ChildProcess;
+    try {
+      child = childProcess.fork(join(__dirname, 'aws-profile.js'), [], {
+        detached: !windows,
+        execArgv: [],
+        env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
+        stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+      });
+    } catch {
+      reject(workerFailure());
+      return;
+    }
+    let credentials: ProfileCredentials | 'provider-error' | undefined;
     let failed = false;
     let stopping: Promise<void> | undefined;
-    const timer = setTimeout(() => {
-      failed = true;
+    let closed = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const stop = (canRetry: boolean) => {
       const pid = child.pid;
-      if (!pid || child.exitCode !== null || child.signalCode !== null) {
+      if (closed || !pid || child.exitCode !== null || child.signalCode !== null) {
         return;
       }
       // The SDK runs inside the process we own, so a shell exiting before
@@ -34,9 +45,18 @@ export const lookupAwsProfile = (options: { profile: string; ignoreCache: true }
       if (windows && process.env.SystemRoot) {
         const taskkill = join(process.env.SystemRoot, 'System32', 'taskkill.exe');
         stopping = new Promise<void>((done) => {
-          childProcess.execFile(taskkill, ['/PID', String(pid), '/T', '/F'], {
-            windowsHide: true, timeout: TASKKILL_TIMEOUT_MS
-          }, () => done());
+          const finish = (error: unknown) => {
+            // Retry a failed tree stop once, after the same cleanup interval.
+            if (error && canRetry && !closed) retry = setTimeout(() => stop(false), TASKKILL_TIMEOUT_MS);
+            done();
+          };
+          try {
+            childProcess.execFile(taskkill, ['/PID', String(pid), '/T', '/F'], {
+              windowsHide: true, timeout: TASKKILL_TIMEOUT_MS
+            }, finish);
+          } catch (error) {
+            finish(error);
+          }
         });
       } else if (!windows) {
         try {
@@ -46,18 +66,31 @@ export const lookupAwsProfile = (options: { profile: string; ignoreCache: true }
           // Wait for the actual close, just as for a failed taskkill.
         }
       }
+    };
+    const timer = setTimeout(() => {
+      failed = true;
+      onTimeout();
+      stop(true);
     }, PROFILE_TIMEOUT_MS);
-    child.once('message', (result: ProfileCredentials) => { credentials = result; });
+    child.once('message', (result: ProfileCredentials | 'provider-error') => { credentials = result; });
     child.on('error', () => { failed = true; });
     child.once('close', async (code) => {
+      closed = true;
+      clearTimeout(retry);
       clearTimeout(timer);
       await stopping;
       if (failed || code !== 0 || !credentials) {
+        reject(workerFailure());
+      } else if (credentials === 'provider-error') {
         reject(new Error('AWS profile lookup failed'));
-
-        return;
+      } else {
+        resolve(credentials);
       }
-      resolve(credentials);
     });
-    child.send(options);
+    try {
+      child.send(options);
+    } catch {
+      failed = true;
+      stop(true);
+    }
   });
