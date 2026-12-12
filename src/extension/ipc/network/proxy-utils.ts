@@ -1,3 +1,4 @@
+import { parseProxyHostname } from '../../../utils/proxy-hostname';
 import http from 'http';
 import https from 'https';
 import net from 'net';
@@ -8,7 +9,7 @@ import { createHash } from 'crypto';
 import type { AxiosRequestConfig } from 'axios';
 import type { ProxyConfigInput as ProxyConfig } from '@bruno-types/app/preferences';
 import { getPacScript, invalidatePacScript } from './pac-script-cache';
-import { confirmNoSystemPac, discoverSystemProxy, type PacProvider } from './system-proxy-discovery';
+import { confirmSystemProxyReplacement, discoverSystemProxy, type PacProvider } from './system-proxy-discovery';
 import { createRequestDeadline, monotonicNow, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -24,7 +25,7 @@ export interface SystemProxyConfig {
   no_proxy?: string | null;
   pac_url?: string | null;
   source?: string;
-  windowsBypass?: boolean;
+  windowsBypass?: 'wininet' | 'winhttp';
   pacProvider?: PacProvider;
   discoveryError?: boolean;
 }
@@ -100,25 +101,25 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
     const entry: SystemProxyEntry = {
       key, expiresAt: Infinity,
       result: discoverSystemProxy().then(async (system) => {
-        // Windows and Linux may return lower-priority registry/environment
-        // snapshots after a failed PAC lookup. Confirm the original provider
-        // before treating any no-PAC snapshot as proof of removal.
+        // Select the verified replacement, including any preferred provider
+        // that recovered after provisional discovery.
         const prior = knownPac;
-        if (!system.pac_url && prior && (prior.provider !== 'macos' || system.source === 'environment')) {
-          const provider = ['gnome', 'kde', 'gnome+kde'].includes(prior.provider) ? 'gnome+kde' : prior.provider;
-          if (!await confirmNoSystemPac(provider)) {
+        if (!system.pac_url && prior) {
+          const replacement = await confirmSystemProxyReplacement(prior.provider, system, discoverSystemProxy);
+          if (!replacement) {
             throw new Error('System proxy discovery failed; retry to refresh PAC configuration');
           }
+          system = replacement;
         }
         const snapshot = {
           ...system,
           http_proxy: environment.http_proxy || system.http_proxy,
           https_proxy: environment.https_proxy || system.https_proxy,
           no_proxy: environment.no_proxy || system.no_proxy?.trim(),
-          windowsBypass: !environment.no_proxy && system.windowsBypass === true
+          windowsBypass: environment.no_proxy ? undefined : system.windowsBypass
         };
         // An environment-only fallback is retryable, even without a known PAC.
-        entry.expiresAt = system.source === 'environment' ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
+        entry.expiresAt = system.discoveryError || system.source === 'environment' ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
         entry.snapshot = snapshot;
         if (discovery === entry) {
           knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
@@ -155,17 +156,8 @@ const normalizeBypass = (value?: string | string[]): string =>
   (Array.isArray(value) ? value.join(',') : value || '').trim().toLowerCase();
 
 const normalizeConfig = (config: ProxyConfig, manual = false): ProxyConfig => {
-  // Preserve the legacy manual endpoint (localhost:8080 when both fields are blank).
-  const hostname = manual && (config.hostname == null || config.hostname === '')
-    ? 'localhost' : config.hostname?.trim();
-  // A manual proxy must not silently become a direct connection. Reject URI
-  // delimiters as well, since this field is a hostname, not a complete URL.
-  if (!hostname || /[\s/@?#\\%]/.test(hostname) || (hostname.startsWith('[') && !hostname.endsWith(']'))) {
-    throw new Error('Invalid proxy hostname');
-  }
-  const host = hostname.includes(':') && !hostname.startsWith('[') ? '[' + hostname + ']' : hostname;
-  const parsed = new URL('http://' + host);
-  if (parsed.port || parsed.username || parsed.password || !parsed.hostname || parsed.pathname !== '/') {
+  const hostname = parseProxyHostname(config.hostname);
+  if (!hostname || (!manual && !config.hostname)) {
     throw new Error('Invalid proxy hostname');
   }
   // VS Code's existing manual proxy configuration uses 8080 for blank ports.
@@ -189,7 +181,7 @@ const normalizeConfig = (config: ProxyConfig, manual = false): ProxyConfig => {
   return {
     ...config,
     protocol,
-    hostname: parsed.hostname,
+    hostname,
     port,
     auth: { ...auth, disabled: Boolean(auth?.disabled || !(auth?.username || auth?.password)) },
     bypassProxy: normalizeBypass(config.bypassProxy)

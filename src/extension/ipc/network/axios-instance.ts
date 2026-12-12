@@ -267,14 +267,18 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         requestConfig.headers.delete('Proxy-Authorization');
       }
       const cacheKey = target.protocol + '|' + (proxy?.href || '');
-      let agent = agents.get(cacheKey);
+      const agentField = target.protocol === 'http:' ? 'httpAgent' : 'httpsAgent';
+      let agent = (proxyMode === 'off' && requestConfig[agentField]) || agents.get(cacheKey);
       if (!agent) {
         agent = createRequestAgent(target, proxy, tlsOptions);
         agents.set(cacheKey, agent);
       }
       requestConfig.proxy = false;
-      requestConfig.httpAgent = target.protocol === 'http:' ? agent : undefined;
-      requestConfig.httpsAgent = target.protocol === 'https:' ? agent : undefined;
+      if (proxyMode !== 'off') {
+        requestConfig.httpAgent = undefined;
+        requestConfig.httpsAgent = undefined;
+      }
+      requestConfig[agentField] = agent;
       // An explicit Bruno route must not be replaced by the extension host's proxy agent.
       // Keep the existing per-request TLS, timeout and logging behaviour.
       // A caller-supplied transport is an explicit override in off mode only.

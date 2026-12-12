@@ -226,6 +226,7 @@ describe('waitForOutgoingRequest', () => {
       const result = readResponseBody(stream, request);
       const assertion = elapsed < 100 ? expect(result).rejects.toBe(failure)
         : expect(result).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      stream.once('error', () => clock.mockReturnValue(101));
       clock.mockReturnValue(elapsed);
       stream.destroy(failure);
       await assertion;
@@ -427,7 +428,7 @@ describe('waitForOutgoingRequest', () => {
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
-  it('bounds an untimed upload after a complete response', async () => {
+  it('bounds an upload with unknown transport policy after a complete response', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {
       const { request, destroy } = pendingRequest();
@@ -442,14 +443,14 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
-  it('allows an untimed upload to finish within the response grace period', async () => {
+  it('keeps an explicitly untimed upload alive beyond the response grace period', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {
       const { request, destroy } = pendingRequest();
       const timeline: NetworkLogEntry[] = [];
-      observeOutgoingRequest(request);
+      observeOutgoingRequest(request, null);
       const waiting = waitForResponseUpload(request, undefined, timeline);
-      await vi.advanceTimersByTimeAsync(RESPONSE_UPLOAD_GRACE_MS - 1);
+      await vi.advanceTimersByTimeAsync(RESPONSE_UPLOAD_GRACE_MS + 1);
       expect(destroy).not.toHaveBeenCalled();
       Object.defineProperty(request, 'writableFinished', { value: true });
       request.emit('finish');

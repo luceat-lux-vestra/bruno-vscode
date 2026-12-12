@@ -121,6 +121,11 @@ describe('PAC download cache', () => {
       for (const [options] of replacement.mock.calls) {
         expect(options).not.toHaveProperty('cert');
         expect(options).not.toHaveProperty('key');
+        const originalOptions = (options as https.RequestOptions).agent;
+        if (originalOptions instanceof https.Agent) {
+          expect(originalOptions.options).not.toHaveProperty('cert');
+          expect(originalOptions.options).not.toHaveProperty('key');
+        }
       }
     } finally {
       replacement.mockRestore();
@@ -266,7 +271,8 @@ describe('PAC download cache', () => {
     const read = vi.fn(() => new Promise<{ bytesRead: number; buffer: Buffer }>((resolve) => {
       finishRead = resolve;
     }));
-    const close = vi.fn(async () => undefined);
+    let finishClose!: () => void;
+    const close = vi.fn(() => new Promise<void>((resolve) => { finishClose = resolve; }));
     const open = vi.mocked(fsPromises.open).mockClear().mockResolvedValueOnce({
       stat: async () => ({ isFile: () => true, size: 0 }), read, close
     } as unknown as Awaited<ReturnType<typeof fsPromises.open>>);
@@ -296,6 +302,9 @@ describe('PAC download cache', () => {
       finishRead({ bytesRead: 0, buffer: Buffer.alloc(0) });
       await vi.advanceTimersByTimeAsync(0);
       expect(close).toHaveBeenCalledTimes(1);
+      await expect(getPacScript(source, {})).rejects.toMatchObject({ code: 'EBUSY' });
+      finishClose();
+      await vi.advanceTimersByTimeAsync(0);
       const retryClose = vi.fn(async () => undefined);
       const script = Buffer.from('function FindProxyForURL() { return "DIRECT"; }');
       const retryRead = vi.fn().mockImplementationOnce((buffer: Buffer) => {
@@ -310,6 +319,8 @@ describe('PAC download cache', () => {
       expect(retryClose).toHaveBeenCalledTimes(1);
     } finally {
       finishRead?.({ bytesRead: 0, buffer: Buffer.alloc(0) });
+      await vi.advanceTimersByTimeAsync(0);
+      finishClose?.();
       await vi.advanceTimersByTimeAsync(0);
       open.mockReset();
       vi.useRealTimers();

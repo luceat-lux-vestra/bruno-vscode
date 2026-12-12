@@ -60,7 +60,7 @@ export const scheduleRequestDeadline = (deadline: RequestDeadline, expire: () =>
 
 // Agent-base calls connect asynchronously, before ClientRequest receives its socket.
 // Keep the signal request-scoped even when the agent is shared by several requests.
-export const pendingProxyConnections = new WeakMap<ClientRequest, { signal: AbortSignal; onStart: () => void }>();
+export const pendingProxyConnections = new WeakMap<ClientRequest, { signal: AbortSignal; deadline?: RequestDeadline; onStart: () => void }>();
 
 /** Bound only the caller's wait; shared discovery may still be needed by another request. */
 export const waitForProxyResolution = <T>(
@@ -143,7 +143,8 @@ export const waitForProxyResolution = <T>(
 // consumer starts waiting is retained. Resolve (rather than reject) until awaited.
 const outgoingRequests = new WeakMap<ClientRequest, Promise<Error | undefined>>();
 const settledUploads = new WeakMap<ClientRequest, number>();
-const outgoingDeadlines = new WeakMap<ClientRequest, RequestDeadline>();
+// null records an explicitly unlimited transport timeout.
+const outgoingDeadlines = new WeakMap<ClientRequest, RequestDeadline | null>();
 const responseTeardownTimeouts = new WeakMap<ClientRequest, AxiosError>();
 const responseCompletionTimeouts = new WeakMap<ClientRequest, AxiosError>();
 
@@ -198,8 +199,9 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   let timeout: AxiosError | undefined;
   let clearDecodedDeadline: (() => void) | undefined;
   let canceled = false;
+  let decodedAt: number | undefined = stream.readableEnded ? monotonicNow() : undefined;
   const abort = () => {
-    if (stream.readableEnded) {
+    if (decodedAt !== undefined || stream.readableEnded) {
       return;
     }
     canceled = true;
@@ -208,13 +210,13 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
       request.destroy(cancellation);
     }
   };
-  // Sample decoded completion at the stream's end, not a later continuation.
-  let decodedAt: number | undefined = stream.readableEnded ? monotonicNow() : undefined;
-  const onEnd = () => {
-    decodedAt = monotonicNow();
+  // Sample the first terminal event before later listeners or promise continuations.
+  const onDecodedSettlement = () => {
+    decodedAt ??= monotonicNow();
     clearDecodedDeadline?.();
   };
-  stream.once('end', onEnd);
+  stream.once('end', onDecodedSettlement);
+  stream.prependOnceListener('error', onDecodedSettlement);
   // Attach the iterator before destruction so its error handler owns abort.
   const reading = (async () => {
     for await (const chunk of stream) {
@@ -258,7 +260,8 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   } finally {
     clearDecodedDeadline?.();
     signal?.removeEventListener?.('abort', abort);
-    stream.off('end', onEnd);
+    stream.off('end', onDecodedSettlement);
+    stream.off('error', onDecodedSettlement);
   }
 
   const lateResponse = request instanceof ClientRequest ? responseCompletionTimeouts.get(request) : undefined;
@@ -273,8 +276,8 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   return Buffer.concat(chunks);
 };
 
-export const observeOutgoingRequest = (request: ClientRequest, deadline?: RequestDeadline): Promise<Error | undefined> => {
-  if (deadline) {
+export const observeOutgoingRequest = (request: ClientRequest, deadline?: RequestDeadline | null): Promise<Error | undefined> => {
+  if (deadline !== undefined) {
     outgoingDeadlines.set(request, deadline);
   }
   const existing = outgoingRequests.get(request);
@@ -379,8 +382,7 @@ export const RESPONSE_UPLOAD_GRACE_MS = 5000;
 
 export const waitForResponseUpload = async (request: unknown, signal: RequestSignal, timeline?: NetworkLogEntry[]): Promise<void> => {
   try {
-    // A complete response must not be withheld indefinitely by an unfinished
-    // upload. Timed requests retain their original budget.
+    // Use grace only for transports with no recorded timeout policy.
     const grace = request instanceof ClientRequest && !outgoingDeadlines.has(request)
       ? createRequestDeadline(RESPONSE_UPLOAD_GRACE_MS) : undefined;
     await waitForOutgoingRequest(request, signal, grace);

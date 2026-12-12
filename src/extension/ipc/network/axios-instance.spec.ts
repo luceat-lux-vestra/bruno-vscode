@@ -817,6 +817,29 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it('uses the caller HTTPS agent and its private CA on an explicit direct route', async () => {
+    const local = https.createServer(proxyTestTls, (_req, res) => res.end('trusted'));
+    const instance = createAxiosInstance({ proxyMode: 'off' });
+    const httpsAgent = new https.Agent({ ca: proxyTestTls.cert });
+    const destroy = vi.spyOn(httpsAgent, 'destroy');
+    try {
+      local.listen(0, '127.0.0.1');
+      await once(local, 'listening');
+      const response = await instance.get('https://127.0.0.1:' + (local.address() as net.AddressInfo).port, {
+        httpsAgent, responseType: 'text'
+      });
+      expect(response.data).toBe('trusted');
+      expect(response.config.httpsAgent).toBe(httpsAgent);
+      instance.dispose();
+      expect(destroy).not.toHaveBeenCalled();
+    } finally {
+      instance.dispose();
+      httpsAgent.destroy();
+      local.closeAllConnections();
+      await new Promise<void>((resolve) => local.close(() => resolve()));
+    }
+  });
+
   it('preserves a caller-supplied transport in off mode without a timeline', async () => {
     const instance = createAxiosInstance({ proxyMode: 'off' });
     const transport = { request: vi.fn() };
@@ -1695,7 +1718,7 @@ describe('axios-instance connection log', () => {
       const controller = new AbortController();
       try {
         const pending = instance.get('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, {
-          timeout: 150, signal: controller.signal
+          timeout: malformed ? 0 : 150, signal: controller.signal
         });
         await Promise.race([
           malformed ? expect(pending).rejects.toThrow('Invalid message signature') : expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED }),

@@ -8,7 +8,7 @@ import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { SocksClient } from 'socks';
-import { pendingProxyConnections, monotonicNow, waitForProxyResolution } from './request-lifecycle';
+import { pendingProxyConnections, monotonicNow, remainingRequestTime, type RequestDeadline, waitForProxyResolution } from './request-lifecycle';
 
 // Preserve the SOCKS library's default connect/handshake timeout when the
 // request has no shorter deadline. TCP setup is included in this budget.
@@ -20,7 +20,7 @@ const connectSocks = async (
   agent: SocksProxyAgent,
   request: http.ClientRequest,
   options: Parameters<SocksProxyAgent['connect']>[1],
-  signal: AbortSignal
+  signal: AbortSignal, deadline?: RequestDeadline
 ): Promise<net.Socket> => {
   signal.throwIfAborted();
   const { host, port, lookup = dns.lookup } = options;
@@ -53,7 +53,7 @@ const connectSocks = async (
             reject(new Error('Expected a single DNS address'));
           }
         });
-      }), signal)
+      }), signal, deadline)
       : host;
     signal.throwIfAborted();
 
@@ -85,6 +85,9 @@ const connectSocks = async (
       throw new Error(message || 'SOCKS proxy negotiation failed');
     }
     signal.throwIfAborted();
+    if (deadline) {
+      remainingRequestTime(deadline);
+    }
 
     if (options.secureEndpoint) {
       const { host: tlsHost, port: _port, path: _path, ...tlsOptions } = options;
@@ -99,6 +102,9 @@ const connectSocks = async (
       tunnel.once('error', () => socket?.destroy());
     }
     // Transfer ownership only when the request receives the socket, not at handshake completion.
+    if (deadline) {
+      remainingRequestTime(deadline);
+    }
     request.once('socket', release);
     request.once('close', release);
 
@@ -238,7 +244,7 @@ const connectHttpTunnel = async (
   proxyOptions: ProxyConnectionOptions,
   request: http.ClientRequest,
   options: Parameters<HttpsProxyAgent<string>['connect']>[1],
-  signal: AbortSignal
+  signal: AbortSignal, deadline?: RequestDeadline
 ): Promise<net.Socket> => {
   signal.throwIfAborted();
   const { host, port } = options;
@@ -308,6 +314,9 @@ const connectHttpTunnel = async (
     request.emit('proxyConnect', connect);
     agent.emit('proxyConnect', connect, request);
     signal.throwIfAborted();
+    if (deadline) {
+      remainingRequestTime(deadline);
+    }
 
     if (response.statusCode >= 200 && response.statusCode < 300) {
       if (head.length) {
@@ -334,6 +343,9 @@ const connectHttpTunnel = async (
       });
     }
     signal.throwIfAborted();
+    if (deadline) {
+      remainingRequestTime(deadline);
+    }
     request.once('socket', release);
     request.once('close', release);
 
@@ -369,7 +381,7 @@ export const enablePendingProxyCancellation = (
       pending?.signal.throwIfAborted();
       pending?.onStart();
 
-      return connectSocks(agent, request, options, pending?.signal || new AbortController().signal);
+      return connectSocks(agent, request, options, pending?.signal || new AbortController().signal, pending?.deadline);
     };
   } else if (agent instanceof HttpsProxyAgent) {
     agent.connect = async (request, options) => {
@@ -386,7 +398,7 @@ export const enablePendingProxyCancellation = (
         ? { ...destinationOptions, servername: '', checkServerIdentity: (_host: string, cert: tls.PeerCertificate) =>
             (destinationOptions.checkServerIdentity || tls.checkServerIdentity)(destination, cert) }
         : destinationOptions;
-      return connectHttpTunnel(agent, proxy, proxyOptions, request, verify, signal || new AbortController().signal);
+      return connectHttpTunnel(agent, proxy, proxyOptions, request, verify, signal || new AbortController().signal, pending?.deadline);
     };
   } else {
     // HttpProxyAgent.addRequest already sets the absolute request-target and
@@ -407,6 +419,9 @@ export const enablePendingProxyCancellation = (
       try {
         await once(socket, secureProxy ? 'secureConnect' : 'connect', { signal });
         signal?.throwIfAborted();
+        if (pending?.deadline) {
+          remainingRequestTime(pending.deadline);
+        }
 
         return socket;
       } catch (error) {

@@ -1,3 +1,4 @@
+import { isValidProxyHostname } from '../../../../utils/proxy-hostname';
 import React, { useEffect, useCallback } from 'react';
 import { useFormik } from 'formik';
 import * as Yup from 'yup';
@@ -37,6 +38,11 @@ const ProxySettings = ({
         password: Yup.string().max(1024)
       }).optional(),
       bypassProxy: Yup.string().optional().max(1024)
+    }).when(['disabled', 'inherit'], {
+      is: (disabled: boolean, inherit: boolean) => !disabled && !inherit,
+      then: (schema) => schema.shape({
+        hostname: Yup.string().max(1024).test('hostname', 'Specify a valid proxy hostname', isValidProxyHostname)
+      })
     }).required()
   }).transform((values) => normalizeInactiveProxyPort(values, preferences.proxy.config?.port));
 

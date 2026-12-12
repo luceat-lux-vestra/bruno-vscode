@@ -12,15 +12,14 @@ import { once } from 'events';
 import type { AddressInfo } from 'net';
 import { createRequestDeadline } from './request-lifecycle';
 import type { Worker, WorkerOptions } from 'worker_threads';
-import { confirmNoSystemPac, discoverSystemProxy } from './system-proxy-discovery';
+import { confirmSystemProxyReplacement, discoverSystemProxy } from './system-proxy-discovery';
 
 vi.mock('./system-proxy-discovery', () => ({
   discoverSystemProxy: vi.fn(async () => ({ no_proxy: 'printer' })),
-  confirmNoSystemPac: vi.fn(async () => false)
+  confirmSystemProxyReplacement: vi.fn(async () => null)
 }));
 
 // Observe real worker startup and exit, without adding test hooks to production.
-const confirmNoSystemPacMock = () => vi.mocked(confirmNoSystemPac);
 const workers = vi.hoisted(() => [] as Array<{ worker: Worker; url: string; online: boolean; exited: boolean }>);
 // Block the sibling before PAC evaluation, not just before result delivery.
 const evaluationGate = vi.hoisted(() => ({ url: '', buffer: undefined as SharedArrayBuffer | undefined }));
@@ -173,7 +172,7 @@ describe('proxy routing using the shared requests package', () => {
       discover.mockResolvedValueOnce({ source: 'environment' });
       await expect(getSystemProxyConfig(new URL('http://example.test'))).rejects.toThrow('discovery failed');
       discover.mockResolvedValueOnce({ source: 'system', pac_url: null });
-      confirmNoSystemPacMock().mockResolvedValueOnce(true);
+      vi.mocked(confirmSystemProxyReplacement).mockResolvedValueOnce({ source: 'system', pac_url: null });
       expect((await getSystemProxyConfig()).pac_url).toBeNull();
     } finally {
       vi.unstubAllEnvs();
@@ -246,7 +245,7 @@ describe('proxy routing using the shared requests package', () => {
 
   it('clears a known PAC only after explicit native removal is confirmed', async () => {
     const discover = vi.mocked(discoverSystemProxy);
-    const confirm = vi.mocked(confirmNoSystemPac);
+    const confirm = vi.mocked(confirmSystemProxyReplacement);
     try {
       vi.stubEnv('http_proxy', 'http://pac-before.test:8080');
       discover.mockResolvedValueOnce({ pac_url: 'https://pac.test/proxy.pac', source: 'system', pacProvider: 'wininet' });
@@ -255,9 +254,9 @@ describe('proxy routing using the shared requests package', () => {
       discover.mockResolvedValueOnce({ source: 'windows-system', pac_url: null });
       await expect(getSystemProxyConfig()).rejects.toThrow('discovery failed');
       discover.mockResolvedValueOnce({ source: 'environment' });
-      confirm.mockResolvedValueOnce(true);
+      confirm.mockResolvedValueOnce({ source: 'environment' });
       expect((await getSystemProxyConfig()).http_proxy).toBe('http://pac-after.test:8080');
-      expect(confirm).toHaveBeenLastCalledWith('wininet');
+      expect(confirm).toHaveBeenLastCalledWith('wininet', { source: 'environment' }, discoverSystemProxy);
       discover.mockResolvedValueOnce({ source: 'environment' });
       await expect(getSystemProxyConfig()).resolves.toMatchObject({ source: 'environment' });
     } finally {
@@ -265,16 +264,24 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
+  it.each(['localhost', 'loopback', '127.0.0.1', '[::1]'])('honors WinINet implicit bypass and its override for %s', async (host) => {
+    const target = new URL('http://' + host);
+    const system = { http_proxy: 'http://proxy.test:8080', windowsBypass: 'wininet' as const };
+    expect((await resolveProxyRoute(target, 'system', undefined, system)).kind).toBe('direct');
+    expect((await resolveProxyRoute(target, 'system', undefined, { ...system, no_proxy: '<-LOOPBACK>' })).kind).toBe('proxy');
+    expect((await resolveProxyRoute(target, 'system', undefined, { ...system, windowsBypass: undefined })).kind).toBe('proxy');
+  });
+
   it('applies Windows wildcard bypass only to OS-provided patterns', async () => {
-    const system = { http_proxy: 'http://proxy.test:8080', no_proxy: 'printer*', windowsBypass: true };
+    const system = { http_proxy: 'http://proxy.test:8080', no_proxy: 'printer*', windowsBypass: 'winhttp' as const };
     const printer = new URL('http://printer1/');
     expect(await resolveProxyRoute(printer, 'system', undefined, system)).toEqual({ kind: 'direct' });
     expect((await resolveProxyRoute(new URL('http://unrelated.test/'), 'system', undefined, system)).kind).toBe('proxy');
-    expect((await resolveProxyRoute(printer, 'system', undefined, { ...system, windowsBypass: false })).kind).toBe('proxy');
+    expect((await resolveProxyRoute(printer, 'system', undefined, { ...system, windowsBypass: undefined })).kind).toBe('proxy');
     const ipSystem = { ...system, no_proxy: '192.168.*' };
     expect(await resolveProxyRoute(new URL('http://192.168.1.10/'), 'system', undefined, ipSystem)).toEqual({ kind: 'direct' });
     expect((await resolveProxyRoute(new URL('http://192.169.1.10/'), 'system', undefined, ipSystem)).kind).toBe('proxy');
-    expect((await resolveProxyRoute(new URL('http://192.168.1.10/'), 'system', undefined, { ...ipSystem, windowsBypass: false })).kind).toBe('proxy');
+    expect((await resolveProxyRoute(new URL('http://192.168.1.10/'), 'system', undefined, { ...ipSystem, windowsBypass: undefined })).kind).toBe('proxy');
   });
 
   it.each([
@@ -286,8 +293,8 @@ describe('proxy routing using the shared requests package', () => {
     ['https://printer1/', 'https://printer*:8443', false]
   ])('honors native Windows bypass scheme and port: %s / %s', async (target, bypass, direct) => {
     const system = { http_proxy: 'http://proxy.test:8080', https_proxy: 'http://proxy.test:8080', no_proxy: String(bypass) };
-    expect((await resolveProxyRoute(new URL(String(target)), 'system', undefined, { ...system, windowsBypass: true })).kind).toBe(direct ? 'direct' : 'proxy');
-    expect((await resolveProxyRoute(new URL(String(target)), 'system', undefined, { ...system, windowsBypass: false })).kind).toBe('proxy');
+    expect((await resolveProxyRoute(new URL(String(target)), 'system', undefined, { ...system, windowsBypass: 'winhttp' as const })).kind).toBe(direct ? 'direct' : 'proxy');
+    expect((await resolveProxyRoute(new URL(String(target)), 'system', undefined, { ...system, windowsBypass: undefined })).kind).toBe('proxy');
   });
 
   it('distinguishes no system route from explicit direct routing', async () => {

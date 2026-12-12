@@ -133,14 +133,20 @@ const splitHostPort = (entry: string): { host: string; port: number } | undefine
  * passed to this request, never mutate process.env or perform DNS lookups.
  * Manual proxy matching and PAC evaluation remain in the shared package.
  */
-export const matchesSystemBypass = (target: URL, bypass?: string | null, windowsBypass = false): boolean => {
+export const matchesSystemBypass = (target: URL, bypass?: string | null, windowsBypass?: 'wininet' | 'winhttp'): boolean => {
   const host = normalizeHost(target.hostname);
   if (!host) {
     return false;
   }
   const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
 
-  return (bypass || '').split(/[,;\s]+/).some((entry) => {
+  const entries = (bypass || '').split(/[,;\s]+/);
+  if (windowsBypass === 'wininet' && ['localhost', 'loopback', '127.0.0.1', '::1'].includes(host) &&
+      !entries.some((entry) => entry.toLowerCase() === '<-loopback>')) {
+    return true;
+  }
+
+  return entries.some((entry) => {
     if (!entry) {
       return false;
     }

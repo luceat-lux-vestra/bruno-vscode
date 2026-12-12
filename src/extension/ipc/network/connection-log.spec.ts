@@ -3,6 +3,7 @@ import type { Mock } from 'vitest';
 import { EventEmitter, once } from 'events';
 import http from 'http';
 import https from 'https';
+import net from 'net';
 import type { ClientRequest } from 'http';
 import type { NetworkLogEntry } from '@bruno-types';
 import { AxiosError } from 'axios';
@@ -457,6 +458,52 @@ describe('logConnection', () => {
     } finally {
       httpSpy.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  it.each([99, 100])('checks a fresh proxy socket at handoff with %i ms elapsed', async (elapsed) => {
+    const proxy = http.createServer((_req, res) => res.end('ok'));
+    let requests = 0;
+    proxy.on('request', () => { requests++; });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    let agent: http.Agent | undefined;
+    const connect = net.connect;
+    const open = vi.spyOn(net, 'connect').mockImplementation(((options: net.NetConnectOpts) => {
+      const socket = connect(options);
+      socket.prependOnceListener('connect', () => clock.mockReturnValue(elapsed));
+
+      return socket;
+    }) as typeof net.connect);
+    try {
+      proxy.listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
+      const target = new URL('http://api.example.test/');
+      agent = createRequestAgent(target, new URL('http://127.0.0.1:' + (proxy.address() as net.AddressInfo).port), {});
+      const transport = createConnectionLoggingTransport({
+        log: createRecorder().log, proxyModeMessage: 'Proxy mode: on', useExplicitAgent: true,
+        deadline: createRequestDeadline(100)
+      });
+      const done = new Promise<void>((resolve, reject) => {
+        const request = transport.request({ protocol: 'http:', host: target.hostname, path: '/', agent }, (response) => {
+          response.once('end', resolve);
+          response.resume();
+        });
+        request.once('error', reject);
+        request.end();
+      });
+      if (elapsed < 100) {
+        await done;
+        expect(requests).toBe(1);
+      } else {
+        await expect(done).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+        expect(requests).toBe(0);
+      }
+    } finally {
+      open.mockRestore();
+      clock.mockRestore();
+      agent?.destroy();
+      proxy.closeAllConnections();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
     }
   });
 

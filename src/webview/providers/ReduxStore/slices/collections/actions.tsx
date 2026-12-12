@@ -1,3 +1,4 @@
+import { isValidProxyHostname } from '../../../../../utils/proxy-hostname';
 import React from 'react';
 import { collectionSchema, environmentSchema, itemSchema } from '@usebruno/schema';
 import { extractPromptVariables, getDataTypeFromValue } from '@usebruno/common/utils';
@@ -2551,6 +2552,12 @@ export const saveCollectionSettings = (collectionUid: any, brunoConfig: Record<s
 
     const brunoConfigToSave = brunoConfig || (collectionCopy.draft && collectionCopy.draft.brunoConfig);
     const proxy = get(brunoConfigToSave, 'proxy');
+    if (proxy?.inherit === false && !proxy.disabled && !isValidProxyHostname(proxy.config?.hostname)) {
+      const message = 'Specify a valid proxy hostname';
+      toast.error(message, { id: 'invalid-collection-proxy-hostname' });
+
+      return reject(new Error(message));
+    }
     if (!isCollectionProxyPortValid(proxy)) {
       toast.error('Specify port between 1 and 65535', { id: 'invalid-collection-proxy-port' });
 

@@ -8,18 +8,18 @@ const { getSystemProxy } = require('@usebruno/requests') as {
 };
 
 // null = executable proven absent; undefined = unsuccessful lookup (including timeout).
-type ReadWindowsSetting = (command: string, args: string[]) => Promise<string | null | undefined>;
-const readSetting = (timeout: number): ReadWindowsSetting => (command, args) =>
+type ReadSetting = (command: string, args: string[]) => Promise<string | null | undefined>;
+const readSetting = (timeout: number): ReadSetting => (command, args) =>
   new Promise((resolve) => {
     execFile(command, args, { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
       resolve(error ? (error.code === 'ENOENT' ? null : undefined) : stdout);
     });
   });
-const readWindowsSetting = readSetting(1500);
+const readNativeSetting = readSetting(1500);
 // Match the shared Windows discovery's per-command budget.
 const readWindowsProxySetting = readSetting(10_000);
 
-export type PacProvider = 'wininet' | 'gnome' | 'kde' | 'gnome+kde' | 'macos' | 'unknown';
+export type PacProvider = 'wininet' | 'linux' | 'macos' | 'unknown';
 
 const registryPath = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const registryHeader = /^HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings$/i;
@@ -64,8 +64,7 @@ const nativeProxyConfig = (server: string, bypass?: string): SystemProxyConfig =
 // The shared resolver collapses all four providers into windows-system.
 // Select the endpoint and bypass grammar from the same read instead of
 // re-reading another provider and comparing only its bypass text.
-const readWindowsProxySnapshot = async (read: ReadWindowsSetting): Promise<WindowsProxySnapshot | undefined> => {
-  const registry = await read('reg', ['query', registryPath]);
+const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): Promise<WindowsProxySnapshot | undefined> => {
   if (registry) {
     const value = (name: string) => registryValue(registry, name);
     const enabled = /^(?:0x0*1|1)$/i.test(value('ProxyEnable') || '');
@@ -105,7 +104,7 @@ const readWindowsProxySnapshot = async (read: ReadWindowsSetting): Promise<Windo
   return undefined;
 };
 
-export const discoverWindowsProxy = async (read: ReadWindowsSetting = readWindowsProxySetting): Promise<SystemProxyConfig> => {
+export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxySetting): Promise<SystemProxyConfig> => {
   // Capture the process overrides before the first await, just as the shared resolver does.
   const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
   const environment = {
@@ -113,9 +112,12 @@ export const discoverWindowsProxy = async (read: ReadWindowsSetting = readWindow
     https_proxy: normalizeProxyUrl(https_proxy || HTTPS_PROXY || all_proxy || ALL_PROXY),
     no_proxy: normalizeBypass(no_proxy || NO_PROXY)
   };
-  const snapshot = await readWindowsProxySnapshot(read);
+  const registry = await read('reg', ['query', registryPath]);
+  const validRegistry = registry && registry.split(/\r?\n/).some((line) => registryHeader.test(line.trim()));
+  const status = validRegistry ? {} : { discoveryError: true };
+  const snapshot = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   if (!snapshot) {
-    return { ...environment, source: 'environment' };
+    return { ...environment, ...status, source: 'environment' };
   }
   const { provider, config } = snapshot;
   const native = provider === 'wininet' || provider === 'winhttp';
@@ -126,98 +128,106 @@ export const discoverWindowsProxy = async (read: ReadWindowsSetting = readWindow
     no_proxy: environment.no_proxy || config.no_proxy,
     pac_url: config.pac_url || null,
     source: environment.http_proxy || environment.https_proxy ? 'windows-system + environment' : 'windows-system',
-    windowsBypass: native && !environment.no_proxy && !config.pac_url && Boolean(config.no_proxy),
+    ...status,
+    windowsBypass: native && !environment.no_proxy && !config.pac_url ? provider : undefined,
     ...(config.pac_url && { pacProvider: 'wininet' as const })
   };
 };
 
-/** Corroborate Linux PAC provenance against the pinned resolver's provider order. */
-export const identifyPacProvider = async (
-  snapshot: SystemProxyConfig, read: ReadWindowsSetting = readWindowsSetting
-): Promise<PacProvider> => {
-  if (snapshot.source?.startsWith('windows-system')) {
-    // WinINet is the only PAC URL provider in the pinned Windows resolver.
-    return 'wininet';
+// null means a PAC is still configured or its removal could not be verified.
+// An empty config allows the next provider to participate.
+const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfig | null> => {
+  const schema = 'org.gnome.system.proxy';
+  const get = (key: string, group = schema) => read('gsettings', ['get', group, key]);
+  const rawMode = await get('mode');
+  if (rawMode === null) {
+    return {};
   }
-  if (snapshot.source?.startsWith('macos-system')) {
-    return 'macos';
-  }
-  if (snapshot.source?.startsWith('linux-system') && snapshot.pac_url) {
-    const [gnomeMode, gnome, kdeMode, kde] = await Promise.all([
-      read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']),
-      read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']),
-      read('kreadconfig5', ['--default', '0', '--group', 'Proxy Settings', '--key', 'ProxyType']),
-      read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'Proxy Config Script'])
-    ]);
-    const matchesGnome = gnomeMode?.trim() === "'auto'" && gnome?.trim().replace(/^'|'$/g, '') === snapshot.pac_url;
-    const matchesKde = kdeMode?.trim() === '2' && kde?.trim() === snapshot.pac_url;
-    // A missing executable rules a provider out. An unsuccessful read
-    // does not. GNOME takes precedence in the shared resolver; KDE is only
-    // certain when GNOME is confirmed inactive or absent.
-    if (matchesGnome && (kdeMode === null || ['0', '1', '4'].includes(kdeMode?.trim() || ''))) {
-      return 'gnome';
-    }
-    if (matchesKde && (gnomeMode === null || gnomeMode?.trim() === "'none'" || gnomeMode?.trim() === "'manual'")) {
-      return 'kde';
-    }
-    return 'gnome+kde';
-  }
+  const mode = rawMode?.trim();
+  if (mode === undefined) {
+    const schemas = await read('gsettings', ['list-schemas']);
 
-  return 'unknown';
+    return schemas === null || (typeof schemas === 'string' && !schemas.split(/\r?\n/).includes(schema)) ? {} : null;
+  }
+  if (mode === "'none'") {
+    return {};
+  }
+  if (mode === "'auto'") {
+    const url = await get('autoconfig-url');
+
+    return typeof url === 'string' && /^'\s*'$/.test(url.trim()) && (await get('mode'))?.trim() === mode ? {} : null;
+  }
+  if (mode !== "'manual'") {
+    return null;
+  }
+  // Read the replacement itself. An earlier linux-system result may be from KDE.
+  const [httpHost, httpPort, httpsHost, httpsPort, bypass] = await Promise.all([
+    get('host', schema + '.http'), get('port', schema + '.http'),
+    get('host', schema + '.https'), get('port', schema + '.https'), get('ignore-hosts')
+  ]);
+  if ([httpHost, httpPort, httpsHost, httpsPort, bypass].some((value) => typeof value !== 'string') ||
+      (await get('mode'))?.trim() !== mode) {
+    return null;
+  }
+  const endpoint = (host: string, port: string) => {
+    const name = host.trim().replace(/^'|'$/g, '');
+
+    return name && port.trim() ? normalizeProxyUrl(name + ':' + port.trim()) : null;
+  };
+  const http_proxy = endpoint(httpHost, httpPort);
+  const https_proxy = endpoint(httpsHost, httpsPort);
+
+  return http_proxy || https_proxy
+    ? { http_proxy, https_proxy, no_proxy: normalizeBypass(bypass.replace(/^@as\s+/, '').replace(/[\[\]']/g, '')), source: 'linux-system' }
+    : {};
 };
 
-/** Prove that the provider of the previous PAC no longer supplies a PAC.
- * A failed command or ambiguous provider is not evidence of removal.
- * WinHTTP supplies manual proxies only in the pinned resolver, so its
- * localized text is not needed to verify removal of a WinINet PAC.
- */
-export const confirmNoSystemPac = async (
-  provider: PacProvider,
-  read: ReadWindowsSetting = readWindowsSetting
-): Promise<boolean> => {
-  if (provider === 'wininet') {
-    const registry = await read('reg', ['query', registryPath]);
-    if (!registry || !registry.split(/\r?\n/).some((line) => registryHeader.test(line.trim()))) {
-      return false;
-    }
-
-    return !registryValue(registry, 'AutoConfigURL');
+const kdeHasNoPac = async (read: ReadSetting): Promise<boolean> => {
+  const args = ['--group', 'Proxy Settings', '--key'];
+  const getMode = () => read('kreadconfig5', ['--default', '0', ...args, 'ProxyType']);
+  const mode = await getMode();
+  if (mode === null || ['0', '1', '4'].includes(mode?.trim() || '')) {
+    return true;
   }
-  if (provider === 'gnome+kde') {
-    const results = await Promise.all([confirmNoSystemPac('gnome', read), confirmNoSystemPac('kde', read)]);
-    return results.every(Boolean);
-  }
-  if (provider === 'gnome') {
-    const mode = await read('gsettings', ['get', 'org.gnome.system.proxy', 'mode']);
-    if (mode === null) {
-      return true;
-    }
-    if (mode === undefined) {
-      const schemas = await read('gsettings', ['list-schemas']);
-      return typeof schemas === 'string' && !schemas.split(/\r?\n/).some((schema) => schema.trim() === 'org.gnome.system.proxy');
-    }
-    if (mode?.trim() === "'auto'") {
-      const url = await read('gsettings', ['get', 'org.gnome.system.proxy', 'autoconfig-url']);
-      return typeof url === 'string' && /^'\s*'$/.test(url.trim());
-    }
+  if (mode?.trim() === '2') {
+    const url = await read('kreadconfig5', [...args, 'Proxy Config Script']);
 
-    return mode?.trim() === "'none'" || mode?.trim() === "'manual'";
-  }
-  if (provider === 'kde') {
-    const mode = await read('kreadconfig5', ['--default', '0', '--group', 'Proxy Settings', '--key', 'ProxyType']);
-
-    if (mode === null) {
-      return true;
-    }
-    if (mode?.trim() === '2') {
-      const url = await read('kreadconfig5', ['--group', 'Proxy Settings', '--key', 'Proxy Config Script']);
-      return typeof url === 'string' && url.trim() === '';
-    }
-
-    return ['0', '1', '4'].includes(mode?.trim() || '');
+    return typeof url === 'string' && url.trim() === '' && (await getMode())?.trim() === '2';
   }
 
   return false;
+};
+
+export const confirmSystemProxyReplacement = async (
+  provider: PacProvider, candidate: SystemProxyConfig, rediscover: () => Promise<SystemProxyConfig>,
+  read: ReadSetting = readNativeSetting
+): Promise<SystemProxyConfig | null> => {
+  if (provider === 'wininet') {
+    // A successful discovery already checked AutoConfigURL in the same
+    // registry read as the route. Retry a failed read once, using its route.
+    const current = candidate.discoveryError ? await rediscover() : candidate;
+
+    return current.discoveryError ? null : current;
+  }
+  if (provider !== 'linux') {
+    return provider === 'macos' && candidate.source?.startsWith('macos-system') ? candidate : null;
+  }
+  const before = await readGnomeReplacement(read);
+  if (!before || before.source) {
+    return before;
+  }
+  const current = await rediscover();
+  if (current.pac_url) {
+    return current;
+  }
+  if (!await kdeHasNoPac(read)) {
+    return null;
+  }
+  // GNOME has precedence. Bracket the KDE observation so a PAC moving
+  // from KDE to GNOME cannot turn two partial reads into proof of removal.
+  const after = await readGnomeReplacement(read);
+
+  return after && (after.source ? after : current);
 };
 
 export const discoverSystemProxy = (resolve = getSystemProxy, platform = process.platform): Promise<SystemProxyConfig> => {
@@ -244,9 +254,12 @@ export const discoverSystemProxy = (resolve = getSystemProxy, platform = process
       return discoverWindowsProxy();
     }
 
-    return resolve().then(async (system) => {
+    return resolve().then((system) => {
       if (system.pac_url) {
-        return { ...system, pacProvider: await identifyPacProvider(system) };
+        const pacProvider: PacProvider = platform === 'linux' && system.source?.startsWith('linux-system') ? 'linux'
+          : platform === 'darwin' && system.source?.startsWith('macos-system') ? 'macos' : 'unknown';
+
+        return { ...system, pacProvider };
       }
 
       return system;

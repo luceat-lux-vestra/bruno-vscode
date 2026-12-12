@@ -1,3 +1,4 @@
+import { isValidProxyHostname } from '../../utils/proxy-hostname';
 import * as Yup from 'yup';
 import * as vscode from 'vscode';
 import { get, merge } from 'lodash';
@@ -135,6 +136,11 @@ const preferencesSchema = Yup.object().shape({
         password: Yup.string().max(1024)
       }).optional(),
       bypassProxy: Yup.string().optional().max(1024)
+    }).when(['disabled', 'inherit'], {
+      is: (disabled: boolean, inherit: boolean) => !disabled && !inherit,
+      then: (schema) => schema.shape({
+        hostname: Yup.string().max(1024).test('hostname', 'Specify a valid proxy hostname', isValidProxyHostname)
+      })
     }).required()
   }),
   layout: Yup.object({
