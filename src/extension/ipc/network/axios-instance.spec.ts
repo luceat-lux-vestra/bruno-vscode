@@ -2432,11 +2432,41 @@ describe('multipart file stream lifecycle', () => {
     });
   }, 15000);
 
+  it.each(['multipart payload', ''])('measures lazy file parts without opening them (payload=%j)', async (payload) => {
+    await withFile(async (directory, file) => {
+      await writeFile(file, payload);
+      const open = vi.spyOn(fs, 'createReadStream');
+      const form = createFormData([{ name: 'upload', type: 'file', value: [file, file, file] }], directory);
+      try {
+        const length = await new Promise<number>((resolve, reject) => {
+          form.getLength((error, size) => error ? reject(error) : resolve(size));
+        });
+        expect(open).not.toHaveBeenCalled();
+        const chunks: Buffer[] = [];
+        const complete = new Promise<void>((resolve, reject) => {
+          form.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+          form.once('end', resolve);
+          form.once('error', reject);
+        });
+        form.resume();
+        await complete;
+        expect(Buffer.concat(chunks).length).toBe(length);
+        expect(open).toHaveBeenCalledTimes(3);
+        expect(open.mock.results.every(({ value }) => value.closed)).toBe(true);
+      } finally {
+        releaseFormData(form);
+        open.mockRestore();
+      }
+    });
+  });
+
   it('uploads more than two file parts without opening them ahead of consumption', async () => {
     await withFile(async (directory, file) => {
       const open = vi.spyOn(fs, 'createReadStream');
       const chunks: Buffer[] = [];
+      let declaredLength: string | undefined;
       const local = http.createServer((req, res) => {
+        declaredLength = req.headers['content-length'];
         req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
         req.on('end', () => res.end('ok'));
       });
@@ -2450,6 +2480,7 @@ describe('multipart file stream lifecycle', () => {
         await readResponseBody(response.data, response.request);
         expect(open).toHaveBeenCalledTimes(3);
         expect(Buffer.concat(chunks).toString().match(/multipart payload/g)).toHaveLength(3);
+        expect(declaredLength).toBe(String(Buffer.concat(chunks).length));
         expect(open.mock.results.every(({ value }) => value.closed)).toBe(true);
       } finally {
         instance.dispose();

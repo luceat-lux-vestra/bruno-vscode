@@ -91,7 +91,9 @@ const ownedFileStreams = new WeakMap<FormData, Readable[]>();
 
 // FormData consumes each part sequentially. Open only when it requests
 // data, reserve across actual file I/O, and wait for close before advancing
-// to the next part. The path property preserves FormData's length lookup.
+// to the next part. Preserve FormData's fs.ReadStream metadata contract
+// without opening a descriptor: its length retriever checks for an own fd
+// property, then uses stat(path). Null means the file is not open.
 const lazyFilePart = (filePath: string): Readable => {
   let file: fs.ReadStream | undefined;
   async function* chunks() {
@@ -118,7 +120,7 @@ const lazyFilePart = (filePath: string): Readable => {
     return destroy.call(this, error);
   };
 
-  return Object.assign(part, { path: filePath });
+  return Object.assign(part, { path: filePath, fd: null });
 };
 
 /** Release owned file parts once the entire request chain is finished. */
