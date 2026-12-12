@@ -51,6 +51,7 @@ vi.mock('worker_threads', async (importOriginal) => {
       const url = String(options?.workerData?.requestUrl);
       const gate = url === evaluationGate.url ? evaluationGate.buffer : undefined;
       const wasmFailure = url === 'http://wasm-failure.test/';
+      const dnsFailure = /^http:\/\/pac-dns-(ENOMEM|EAI_MEMORY|ENOTFOUND)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
       const prelude = gate ? 'Atomics.wait(new Int32Array(workerData.gate), 0, 0);' : wasmFailure ? [
         'const fs = require("node:fs");',
         'const read = fs.readFileSync;',
@@ -60,6 +61,9 @@ vi.mock('worker_threads', async (importOriginal) => {
         '  }',
         '  return read(file, ...args);',
         '};'
+      ].join('\n') : dnsFailure ? [
+        'const dns = require("node:dns");',
+        'dns.lookup = (...args) => { const callback = args.at(-1); process.nextTick(() => callback(Object.assign(new Error("mock DNS failure"), { code: ' + JSON.stringify(dnsFailure) + ' }))); };'
       ].join('\n') : '';
       super(prelude ? 'const { workerData } = require("worker_threads");' + prelude + 'require(workerData.filename);' : filename,
         prelude ? { ...options, eval: true, workerData: { ...options?.workerData, gate, filename: String(filename) } } : options);
@@ -1082,6 +1086,23 @@ describe('proxy routing using the shared requests package', () => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
+
+  it.each(['ENOMEM', 'EAI_MEMORY', 'ENOTFOUND'])('distinguishes PAC DNS resource exhaustion from ordinary missing DNS (%s)', async (code) => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-dns-'));
+    try {
+      const file = join(directory, 'proxy.pac');
+      await writeFile(file, 'function FindProxyForURL(url, host) { return dnsResolve(host) ? "PROXY proxy.test:8080" : "DIRECT"; }');
+      const pending = resolveProxyRoute(new URL('http://pac-dns-' + code.toLowerCase() + '.test'), 'system', undefined,
+        { pac_url: pathToFileURL(file).href });
+      if (code === 'ENOTFOUND') {
+        await expect(pending).resolves.toEqual({ kind: 'direct' });
+      } else {
+        await expect(pending).rejects.toMatchObject({ code: 'EBUSY' });
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 10000);
 
   it('does not select DIRECT when worker creation fails from resource exhaustion', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-worker-startup-'));

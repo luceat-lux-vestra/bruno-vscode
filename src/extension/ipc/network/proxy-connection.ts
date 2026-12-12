@@ -8,11 +8,22 @@ import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { SocksClient } from 'socks';
-import { pendingProxyConnections, monotonicNow, remainingRequestTime, type RequestDeadline, waitForProxyResolution } from './request-lifecycle';
+import { pendingProxyConnections, monotonicNow, remainingRequestTime, requestTimeoutError, type RequestDeadline, waitForProxyResolution } from './request-lifecycle';
 
 // Preserve the SOCKS library's default connect/handshake timeout when the
 // request has no shorter deadline. TCP setup is included in this budget.
 const DEFAULT_SOCKS_TIMEOUT = 30_000;
+
+export const classifyProxyConnectionFailure = (error: unknown, signal?: AbortSignal, deadline?: RequestDeadline): unknown => {
+  if (signal?.aborted) {
+    return signal.reason;
+  }
+  if (deadline && monotonicNow() >= deadline.expiresAt) {
+    return requestTimeoutError(deadline.timeout, deadline.policy);
+  }
+
+  return error;
+};
 
 /** Own the SOCKS socket until handoff so abort can close it before ClientRequest owns it.
  * The library still implements SOCKS4/4a/5/5h negotiation and authentication. */
@@ -121,9 +132,10 @@ const connectSocks = async (
 
     return tunnel || socket;
   } catch (error) {
+    const failure = classifyProxyConnectionFailure(error, signal, deadline);
     abort();
     release();
-    throw signal.aborted ? signal.reason : error;
+    throw failure;
   } finally {
     clearTimeout(handshakeTimer);
   }
@@ -376,10 +388,11 @@ const connectHttpTunnel = async (
 
     return handoff;
   } catch (error) {
+    const failure = classifyProxyConnectionFailure(error, signal, deadline);
     abort();
     release();
-    if (signal.aborted) {
-      throw signal.reason;
+    if (failure !== error || signal.aborted) {
+      throw failure;
     }
     // Native parser errors include rawPacket; do not expose proxy response
     // bytes through an error object's properties.
@@ -460,8 +473,9 @@ export const enablePendingProxyCancellation = (
 
         return socket;
       } catch (error) {
+        const failure = classifyProxyConnectionFailure(error, signal, pending?.deadline);
         socket.destroy();
-        throw signal?.aborted ? signal.reason : error;
+        throw failure;
       }
     };
   }

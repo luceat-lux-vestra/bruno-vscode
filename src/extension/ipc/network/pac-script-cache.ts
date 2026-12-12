@@ -79,9 +79,9 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
 };
 
 // Saturation at any stage of PAC loading or evaluation is retryable.
-export const isPacResourceError = (error: unknown): boolean =>
-  ['EMFILE', 'ENFILE', 'ENOMEM', 'EAI_MEMORY', 'EAGAIN', 'ENOBUFS', 'EBUSY', 'ERR_WORKER_INIT_FAILED', 'ERR_WORKER_OUT_OF_MEMORY']
-    .includes((error as NodeJS.ErrnoException)?.code || '');
+export const { isPacResourceError } = require('./pac-resource-error.js') as {
+  isPacResourceError: (error: unknown) => boolean;
+};
 
 const getLocalPac = (source: string): Promise<string | undefined> => {
   const key = fileURLToPath(source);
