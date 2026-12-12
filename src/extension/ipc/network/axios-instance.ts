@@ -339,6 +339,24 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       }
     }
 
+    const transportOptions = managedTransports.get(requestConfig.transport?.request);
+    if (transportOptions?.deadline) {
+      // A pending socket can outlive the Node request, and long deadlines
+      // disable Axios's own timer. Reject this dispatch from our deadline
+      // callback without manufacturing extra error events on ClientRequest.
+      const adapter = requestConfig.adapter;
+      requestConfig.adapter = (config) => {
+        config.adapter = adapter;
+
+        return new Promise<AxiosResponse>((resolve, reject) => {
+          transportOptions.onPendingTimeout = reject;
+          void axios.getAdapter(adapter)(config).then(resolve, reject);
+        }).finally(() => {
+          delete transportOptions.onPendingTimeout;
+        });
+      };
+    }
+
     // For long budgets the managed transport owns the full monotonic timer.
     // Disable the adapter's shorter inactivity timer; custom transports still
     // receive a Node-safe timeout because they do not own our deadline.

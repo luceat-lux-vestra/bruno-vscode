@@ -436,6 +436,9 @@ export const enablePendingProxyCancellation = (
       const secureProxy = proxy.protocol === 'https:';
       // TLS cancellation is handled by the abortable event wait below; it
       // destroys the socket in the catch path without relying on TLS signal options.
+      if (pending?.deadline) {
+        remainingRequestTime(pending.deadline);
+      }
       const socket = secureProxy
         ? tls.connect(agent.connectOpts)
         : net.connect({ ...agent.connectOpts, signal });

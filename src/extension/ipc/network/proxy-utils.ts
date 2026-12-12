@@ -414,6 +414,11 @@ export const resolveProxyRoute = async (
   if (mode === 'off') {
     return { kind: 'direct' };
   }
+  if (mode === 'system' && system?.winInetVerified === false) {
+    // A failed registry read can hide an AutoConfigURL even on first use.
+    // Neither a WinHTTP result nor a bypass can establish its absence.
+    throw Object.assign(new Error('WinINet proxy discovery failed, retry the request'), { code: 'EAGAIN' });
+  }
   if (mode === 'system' && system?.pac_url) {
     const proxy = await resolvePacProxy(target, system.pac_url, tlsOptions, signal, deadline);
 

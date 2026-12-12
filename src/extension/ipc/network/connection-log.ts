@@ -16,6 +16,7 @@ export interface ConnectionLogOptions {
   timeout?: number;
   deadline?: RequestDeadline;
   timeoutPolicy?: TimeoutPolicy;
+  onPendingTimeout?: (error: Error) => void;
   signal?: AxiosRequestConfig['signal'];
   caCertificatesCount?: Partial<CACertificatesCount>;
   proxyModeMessage: string;
@@ -185,7 +186,7 @@ export const logConnection = (
  * response arrives before the request finishes sending.
  */
 const armRequestTimeout = (
-  request: ClientRequest, deadline: RequestDeadline, pendingConnection?: AbortController
+  request: ClientRequest, deadline: RequestDeadline, options: ConnectionLogOptions, pendingConnection?: AbortController
 ): (() => void) => {
   const expire = () => {
     const error = requestTimeoutError(deadline.timeout, deadline.policy);
@@ -195,18 +196,12 @@ const armRequestTimeout = (
     if (pendingConnection && pendingProxyConnections.has(request)) {
       pendingConnection.abort(error);
     } else {
-      // Node defers the destroy error until the agent supplies a socket.
-      // Notify the adapter's timeout listener even if the agent never does.
-      // Avoid emitting a second error if the connection later settles.
-      const awaitingSocket = !request.socket && !request.destroyed;
-      request.destroy(error);
-      if (awaitingSocket) {
-        process.nextTick(() => {
-          if (!request.closed && !request.socket) {
-            request.emit('timeout');
-          }
-        });
+      // Node defers a destroy error until the agent supplies a socket.
+      // Settle the adapter directly if a caller-owned agent never does.
+      if (!request.socket && !request.destroyed) {
+        options.onPendingTimeout?.(error);
       }
+      request.destroy(error);
     }
   };
   // Construction may have consumed the budget. Deliver the error through
@@ -324,7 +319,7 @@ export const createConnectionLoggingTransport = (options: ConnectionLogOptions) 
       request.once('close', onClose);
     }
     if (deadline) {
-      clearRequestTimeout = armRequestTimeout(request, deadline, pendingConnection);
+      clearRequestTimeout = armRequestTimeout(request, deadline, options, pendingConnection);
     }
 
     logRequestHeaders(request, options.log);

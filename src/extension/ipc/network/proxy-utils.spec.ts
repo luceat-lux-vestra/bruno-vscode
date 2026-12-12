@@ -4,6 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { SocksProxyAgent } from 'socks-proxy-agent';
+import type { HttpProxyAgent } from 'http-proxy-agent';
 import { createRequestAgent, getSystemProxyConfig, refreshSystemProxySnapshot, resolveProxyRoute, setSystemProxySnapshotListener } from './proxy-utils';
 import { Readable } from 'stream';
 import axios, { AxiosError } from 'axios';
@@ -280,6 +281,23 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
+  it('rejects an unverified WinINet discovery before considering bypass or the host fallback', async () => {
+    const target = new URL('http://internal.test');
+    for (const no_proxy of [null, '*']) {
+      await expect(resolveProxyRoute(target, 'system', undefined, { winInetVerified: false, discoveryError: true, no_proxy }))
+        .rejects.toMatchObject({ code: 'EAGAIN' });
+    }
+    await expect(resolveProxyRoute(target, 'system', undefined, { winInetVerified: true })).resolves.toEqual({ kind: 'vscode-managed' });
+  });
+
+  it('keeps literal WinINet exclusions exact after implicit loopback bypass is disabled', async () => {
+    const system = { http_proxy: 'http://proxy.test:8080', windowsBypass: 'wininet' as const, no_proxy: '<-loopback>;127.0.0.2' };
+    const route = (host: string) => resolveProxyRoute(new URL('http://' + host), 'system', undefined, system);
+    expect((await route('localhost')).kind).toBe('proxy');
+    expect((await route('127.0.0.1')).kind).toBe('proxy');
+    expect((await route('127.0.0.2')).kind).toBe('direct');
+  });
+
   it.each(['localhost', 'loopback', '127.0.0.1', '[::1]'])('honors WinINet implicit bypass and its override for %s', async (host) => {
     const target = new URL('http://' + host);
     const system = { http_proxy: 'http://proxy.test:8080', windowsBypass: 'wininet' as const };
@@ -496,6 +514,28 @@ describe('proxy routing using the shared requests package', () => {
       expect((await resolveProxyUrl(new URL(target), 'system', undefined, system))?.hostname).toBe('proxy.example.com');
     }
     expect(await resolveProxyUrl(new URL('http://10.20.1.2'), 'system', undefined, { ...system, no_proxy: '0x0a.024.0.0/16' })).toBeUndefined();
+  });
+
+  it.each(['http:', 'https:'])('checks expiry before opening the forward %s proxy socket', async (protocol) => {
+    const agent = createRequestAgent(new URL('http://target.test'), new URL(protocol + '//proxy.test:3128'), {}) as HttpProxyAgent<string>;
+    const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+    const connect = vi.spyOn(protocol === 'http:' ? net : tls, 'connect').mockImplementation(() => {
+      throw new Error('unexpected socket');
+    });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      pendingProxyConnections.set(request, {
+        signal: new AbortController().signal, deadline: createRequestDeadline(100),
+        onStart: () => { clock.mockReturnValue(101); }
+      });
+      await expect(agent.connect(request, { host: 'target.test', port: 80, secureEndpoint: false }))
+        .rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+      connect.mockRestore();
+      agent.destroy();
+    }
   });
 
   it('does not start CONNECT when TLS preparation consumes the deadline', async () => {

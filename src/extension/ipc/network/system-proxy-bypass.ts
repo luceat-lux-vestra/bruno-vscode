@@ -206,7 +206,7 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
       // without broadening dotted suffix rules or shorthand numeric patterns.
       const literal = trimTrailingDots(pattern.toLowerCase());
       const loopbackPattern = literal.includes(':') ? normalizeAddress(literal)?.address : literal;
-      if (!dotted && isLoopback(host) && loopbackPattern && isLoopback(loopbackPattern)) {
+      if (!windowsBypass && !dotted && isLoopback(host) && loopbackPattern && isLoopback(loopbackPattern)) {
         return true;
       }
       // A suffix is a text pattern, not an IP address: e.g. *.0.0.1
@@ -224,6 +224,6 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
     }
     const normalized = normalizeHost(pattern);
 
-    return Boolean(normalized && (host === normalized || (isLoopback(host) && isLoopback(normalized))));
+    return Boolean(normalized && (host === normalized || (!windowsBypass && isLoopback(host) && isLoopback(normalized))));
   });
 };

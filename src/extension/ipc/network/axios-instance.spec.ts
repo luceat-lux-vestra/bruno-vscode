@@ -1153,6 +1153,33 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it('enforces a long managed deadline without a socket or an Axios timer', async () => {
+    const instance = createAxiosInstance({ proxyMode: 'off' });
+    const agent = new http.Agent();
+    const create = vi.spyOn(agent, 'createSocket').mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const pending = instance.get('http://target.test', {
+        httpAgent: agent, timeout: MAX_TIMER_DELAY_MS + 100, timeoutErrorMessage: 'long deadline',
+        transitional: { clarifyTimeoutError: true }
+      });
+      const failure = expect(pending).rejects.toMatchObject({ code: AxiosError.ETIMEDOUT, message: 'long deadline' });
+      await vi.advanceTimersByTimeAsync(MAX_TIMER_DELAY_MS);
+      expect(create).toHaveBeenCalledOnce();
+      const [request, , settle] = create.mock.calls[0];
+      expect(request.destroyed).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      await failure;
+      expect(request.destroyed).toBe(true);
+      settle(new Error('late agent failure'));
+    } finally {
+      vi.useRealTimers();
+      create.mockRestore();
+      agent.destroy();
+      instance.dispose();
+    }
+  });
+
   it('enforces the request deadline while a caller-owned proxy agent waits for CONNECT', async () => {
     const received = vi.fn();
     const sockets = new Set<net.Socket>();
@@ -1677,15 +1704,21 @@ describe('axios-instance connection log', () => {
     });
     // The fixture must not close the connection while waiting for the upload.
     server.keepAliveTimeout = 0;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
     const instance = createAxiosInstance({ proxyMode: 'off', ntlmConfig: { username: 'user', password: 'pass' } });
     try {
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
       body.write('incomplete');
       const pending = instance.post('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, body, { timeout: 0 });
-      await expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      // Leave cleanup time before the test runner's 10s deadline.
+      const guard = new Promise<never>((_, reject) => {
+        watchdog = setTimeout(() => reject(new Error('NTLM upload cleanup stalled')), 8000);
+      });
+      await expect(Promise.race([pending, guard])).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
       expect(received).toHaveBeenCalledOnce();
     } finally {
+      clearTimeout(watchdog);
       body.destroy();
       instance.dispose();
       server.closeAllConnections();

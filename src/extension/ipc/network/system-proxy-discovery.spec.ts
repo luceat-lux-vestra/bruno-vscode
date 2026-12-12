@@ -97,7 +97,7 @@ describe('Windows bypass provenance', () => {
       await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: 'winhttp'
       });
-      await expect(discoverWindowsProxy(async () => undefined)).resolves.toMatchObject({ source: 'environment', discoveryError: true });
+      await expect(discoverWindowsProxy(async () => undefined)).resolves.toMatchObject({ source: 'environment', discoveryError: true, winInetVerified: false });
       const fallback = vi.fn(async (command: string, args: string[]) =>
         command === 'netsh' ? 'Direct access (no proxy server)' :
         args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    printer*' : direct);
@@ -269,6 +269,51 @@ describe('confirmed PAC removal', () => {
       return candidate;
     };
     await expect(confirmSystemProxyReplacement('linux', candidate, rediscover, read)).resolves.toBeNull();
+  });
+
+  it('accepts the verified empty GNOME manual route even if KDE still has a PAC', async () => {
+    const read = async (command: string, args: string[]) => {
+      if (command !== 'gsettings') {
+        return args.at(-1) === 'ProxyType' ? '2' : 'http://kde.test/pac';
+      }
+      const settings: Record<string, string> = { mode: "'manual'", host: "''", port: '8080', 'ignore-hosts': '@as []' };
+
+      return settings[args[2]];
+    };
+    const empty = { source: 'linux-system', http_proxy: null, https_proxy: null, no_proxy: null };
+    await expect(confirmSystemProxyReplacement('linux', empty, async () => empty, read)).resolves.toEqual(empty);
+  });
+
+  it.each(['http://proxy.test 8080', 'proxy.test 8080', 'http://proxy.test:8080'])('normalizes KDE endpoint %s on discovery and PAC replacement', async (endpoint) => {
+    const snapshot = { source: 'linux-system', http_proxy: endpoint };
+    const current = await discoverSystemProxy(async () => snapshot, 'linux');
+    expect(current.http_proxy).toBe('http://proxy.test:8080');
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+
+      return args.at(-1) === 'ProxyType' ? '1' : args.at(-1) === 'httpProxy' ? endpoint : '';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => snapshot, read))
+      .resolves.toMatchObject({ http_proxy: current.http_proxy });
+  });
+
+  it('refuses a KDE route when a PAC appears during the final GNOME check', async () => {
+    let gnomeChecks = 0;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        gnomeChecks++;
+
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return gnomeChecks > 1 ? '2' : '1';
+      }
+
+      return args.at(-1) === 'Proxy Config Script' ? 'http://kde.test/pac' : 'proxy.test 3128';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
   });
 
   it('checks KDE when GNOME is absent or supplies no route', async () => {

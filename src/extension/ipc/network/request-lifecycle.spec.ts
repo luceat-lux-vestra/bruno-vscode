@@ -210,7 +210,7 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
-  it('preserves an in-budget decoded end even if the continuation runs late', async () => {
+  it.each([true, false])('records an in-budget decoded end before unrelated work (listener already attached=%s)', async (earlier) => {
     const { request } = pendingRequest();
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
     try {
@@ -218,8 +218,14 @@ describe('waitForOutgoingRequest', () => {
       observeOutgoingRequest(request, deadline);
       request.emit('finish');
       const stream = new PassThrough();
+      const slowListener = () => { clock.mockReturnValue(101); };
+      if (earlier) {
+        stream.once('end', slowListener);
+      }
       const result = readResponseBody(stream, request);
-      stream.once('end', () => { clock.mockReturnValue(101); });
+      if (!earlier) {
+        stream.once('end', slowListener);
+      }
       clock.mockReturnValue(99);
       stream.end('decoded');
       await expect(result).resolves.toEqual(Buffer.from('decoded'));

@@ -38,6 +38,8 @@ const registryValue = (output: string, name: string): string | undefined => {
 
 const normalizeProxyUrl = (proxy?: string | null): string | null =>
   proxy ? (/^[a-z][a-z0-9+.-]*:\/\//i.test(proxy) ? proxy : 'http://' + proxy) : null;
+// KIO stores a manual endpoint as a URL followed by a space and port.
+const linuxEndpoint = (value?: string | null) => value ? normalizeProxyUrl(value.trim().replace(/ (\d+)$/, ':$1')) : null;
 const normalizeBypass = (value?: string | null): string | null =>
   value?.split(/[,;\s]+/).filter(Boolean).join(',') || null;
 
@@ -130,7 +132,7 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
   const { provider, config, winHttpFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   // WinHTTP failures affect display and cache freshness, but a valid
   // WinINet read still proves removal of its AutoConfigURL.
-  const status = !validRegistry ? { discoveryError: true }
+  const status = !validRegistry ? { discoveryError: true, winInetVerified: false }
     : winHttpFailed ? { discoveryError: true, winInetVerified: true } : {};
   if (!config) {
     return { ...environment, ...status, source: 'environment' };
@@ -163,7 +165,7 @@ const confirmManualSettings = async (read: () => Promise<Array<string | null | u
 
 // null means a PAC is still configured or its removal could not be verified.
 // An empty config allows the next provider to participate.
-const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfig | null> => {
+const readGnomeReplacement = async (read: ReadSetting, linuxDetected: boolean): Promise<SystemProxyConfig | null> => {
   const schema = 'org.gnome.system.proxy';
   const get = (key: string, group = schema) => read('gsettings', ['get', group, key]);
   const rawMode = await get('mode');
@@ -208,7 +210,9 @@ const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfi
   // distinguish a port suffix from the last part of the address.
   const entries = bypass.trim().replace(/^@as\s+/, '').replace(/^\[|\]$/g, '').replace(/'/g, '');
 
-  return http_proxy || https_proxy
+  // The shared Linux resolver accepts an empty manual GNOME snapshot.
+  // An environment-only fallback did not confirm the desktop provider.
+  return http_proxy || https_proxy || linuxDetected
     ? { http_proxy, https_proxy, no_proxy: normalizeBypass(entries), source: 'linux-system' }
     : {};
 };
@@ -249,7 +253,7 @@ export const confirmSystemProxyReplacement = async (
   if (provider !== 'linux') {
     return provider === 'macos' && candidate.source?.startsWith('macos-system') ? candidate : null;
   }
-  const before = await readGnomeReplacement(read);
+  const before = await readGnomeReplacement(read, candidate.source?.startsWith('linux-system') === true);
   if (!before || before.source) {
     return before;
   }
@@ -268,8 +272,8 @@ export const confirmSystemProxyReplacement = async (
     const [http, https, bypass] = values;
     replacement = {
       source: 'linux-system',
-      http_proxy: normalizeProxyUrl(http.trim()),
-      https_proxy: normalizeProxyUrl(https.trim()),
+      http_proxy: linuxEndpoint(http),
+      https_proxy: linuxEndpoint(https),
       no_proxy: normalizeBypass(bypass)
     };
   } else {
@@ -278,14 +282,14 @@ export const confirmSystemProxyReplacement = async (
       return replacement;
     }
   }
-  if (!kdeMode || kdeMode !== await readKdeReplacementMode(read)) {
-    return null;
+  // GNOME takes precedence. Confirm that KDE still selects this route
+  // after the last GNOME read, which may itself take several commands.
+  const after = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
+  if (!after || after.source) {
+    return after;
   }
-  // GNOME has precedence. Bracket the KDE observation so a PAC moving
-  // from KDE to GNOME cannot turn two partial reads into proof of removal.
-  const after = await readGnomeReplacement(read);
 
-  return after && (after.source ? after : replacement);
+  return kdeMode && kdeMode === await readKdeReplacementMode(read) ? replacement : null;
 };
 
 export const discoverSystemProxy = (resolve = getSystemProxy, platform = process.platform): Promise<SystemProxyConfig> => {
@@ -320,6 +324,9 @@ export const discoverSystemProxy = (resolve = getSystemProxy, platform = process
         return { ...system, pacProvider };
       }
 
+      if (platform === 'linux' && system.source?.startsWith('linux-system')) {
+        return { ...system, http_proxy: linuxEndpoint(system.http_proxy), https_proxy: linuxEndpoint(system.https_proxy) };
+      }
       // The pinned macOS resolver reports macos-system even for an empty
       // successful scutil result. Only its failure path returns environment.
       return platform === 'darwin' && system.source === 'environment' ? { ...system, discoveryError: true } : system;

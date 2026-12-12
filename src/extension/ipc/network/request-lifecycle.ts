@@ -138,14 +138,14 @@ export const waitForProxyResolution = <T>(
   });
 };
 
-// Keep at least half the default four libuv workers available to unrelated
-// I/O. A cancelled PAC or certificate read still owns its slot until native
+// Limit PAC, certificate and file-body reads to half the default four libuv
+// workers. Even a cancelled read still owns its slot until native
 // I/O settles. Do not queue more work behind a stalled filesystem.
 const MAX_PENDING_LOCAL_READS = 2;
 let pendingLocalReads = 0;
 export const withLocalReadSlot = async <T>(read: () => Promise<T>): Promise<T> => {
   if (pendingLocalReads >= MAX_PENDING_LOCAL_READS) {
-    throw Object.assign(new Error('Local proxy or certificate read is busy, retry the request'), { code: 'EBUSY' });
+    throw Object.assign(new Error('Local file reads are busy, retry the request'), { code: 'EBUSY' });
   }
   pendingLocalReads++;
   try {
@@ -250,7 +250,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     decodedAt ??= monotonicNow();
     clearDecodedDeadline?.();
   };
-  stream.once('end', onDecodedSettlement);
+  stream.prependOnceListener('end', onDecodedSettlement);
   stream.prependOnceListener('error', onDecodedSettlement);
   // Attach the iterator before destruction so its error handler owns abort.
   const reading = (async () => {
