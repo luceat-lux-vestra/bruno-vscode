@@ -1,0 +1,428 @@
+import { describe, expect, it, vi } from 'vitest';
+import { matchesSystemBypass } from './system-proxy-bypass';
+import { confirmSystemProxyReplacement, discoverWindowsProxy, discoverSystemProxy } from './system-proxy-discovery';
+
+describe('system proxy discovery environment boundary', () => {
+  it('keeps macOS fallback endpoints while distinguishing a failed scutil lookup from no PAC', async () => {
+    const environment = { source: 'environment', http_proxy: 'http://env.test:8080' };
+    await expect(discoverSystemProxy(async () => environment, 'darwin')).resolves.toEqual({ ...environment, discoveryError: true });
+    const direct = { source: 'macos-system', pac_url: null };
+    await expect(discoverSystemProxy(async () => direct, 'darwin')).resolves.toEqual(direct);
+  });
+
+  it('normalizes blank overrides only during the synchronous shared capture', async () => {
+    vi.stubEnv('http_proxy', '  ');
+    vi.stubEnv('no_proxy', ', ; ');
+    try {
+      const result = discoverSystemProxy(async () => {
+        expect(process.env.http_proxy).toBe('');
+        expect(process.env.no_proxy).toBe('');
+
+        return { http_proxy: 'http://os-proxy.test:8080' };
+      }, 'linux');
+      expect(process.env.http_proxy).toBe('  ');
+      expect(process.env.no_proxy).toBe(', ; ');
+      await expect(result).resolves.toEqual({ http_proxy: 'http://os-proxy.test:8080' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+const header = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n';
+
+const clearProxyEnvironment = () => {
+  for (const name of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) {
+    vi.stubEnv(name, '');
+    if (process.platform !== 'win32') {
+      vi.stubEnv(name.toUpperCase(), '');
+    }
+  }
+};
+
+describe('Windows bypass provenance', () => {
+  it('selects active WinINet overrides from the same read as the endpoint', async () => {
+    clearProxyEnvironment();
+    try {
+      const native = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    proxy:8080\n    ProxyOverride    REG_SZ    printer*;10.*';
+      const read = vi.fn(async () => native);
+      await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
+        http_proxy: 'http://proxy:8080', no_proxy: 'printer*,10.*', windowsBypass: 'wininet'
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+
+      vi.stubEnv('no_proxy', 'other*');
+      await expect(discoverWindowsProxy(read)).resolves.toMatchObject({ no_proxy: 'other*', windowsBypass: undefined });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('distinguishes a failed WinHTTP lookup from confirmed direct access after inactive WinINet', async () => {
+    clearProxyEnvironment();
+    try {
+      const discover = (winHttp?: string) => discoverWindowsProxy(async (command) => command === 'reg' ? header : winHttp);
+      const failed = await discover();
+      expect(failed).toMatchObject({ source: 'environment', discoveryError: true });
+      await expect(confirmSystemProxyReplacement('wininet', failed, vi.fn())).resolves.toBe(failed);
+      expect(await discover('Direct access (no proxy server)')).not.toHaveProperty('discoveryError');
+      const fallback = await discoverWindowsProxy(async (command, args) =>
+        command === 'netsh' ? undefined : args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080' : header);
+      expect(fallback).toMatchObject({ http_proxy: 'http://proxy:8080', discoveryError: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['', 'Aktuelle WinHTTP-Proxyeinstellungen:\r\n    Proxyserver : proxy.test:3128\r\n', '현재 WinHTTP 프록시 설정:\r\n    직접 액세스'])
+    ('reports an unrecognized WinHTTP result without guessing a route (%s)', async (output) => {
+      clearProxyEnvironment();
+      try {
+        vi.stubEnv('https_proxy', 'env.test:8443');
+        const result = await discoverWindowsProxy(async (command) => command === 'reg' ? header : output);
+        expect(result).toMatchObject({
+          source: 'environment', discoveryError: true, http_proxy: null, https_proxy: 'http://env.test:8443'
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+  it('recognizes active WinHTTP bypass and does not reinterpret registry NO_PROXY', async () => {
+    clearProxyEnvironment();
+    try {
+      const direct = header + '    ProxyEnable    REG_DWORD    0x0';
+      const read = vi.fn(async (command: string) => command === 'reg' ? direct :
+        '    Proxy Server(s) : proxy:8080\n    Bypass List : printer*');
+      await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
+        http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: 'winhttp'
+      });
+      await expect(discoverWindowsProxy(async () => undefined)).resolves.toMatchObject({ source: 'environment', discoveryError: true, winInetVerified: false });
+      const fallback = vi.fn(async (command: string, args: string[]) =>
+        command === 'netsh' ? 'Direct access (no proxy server)' :
+        args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    printer*' : direct);
+      await expect(discoverWindowsProxy(fallback)).resolves.toMatchObject({
+        http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: undefined
+      });
+      expect(fallback).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not re-read native settings after selecting a registry environment provider', async () => {
+    clearProxyEnvironment();
+    try {
+      const read = vi.fn<(command: string, args: string[]) => Promise<string | undefined>>()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce('Direct access (no proxy server)')
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce('    HTTPS_PROXY    REG_SZ    secure:8443\n    NO_PROXY    REG_SZ    printer*')
+        .mockResolvedValue('    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    secure:8443\n    ProxyOverride    REG_SZ    printer*');
+      await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
+        https_proxy: 'http://secure:8443', no_proxy: 'printer*', windowsBypass: undefined
+      });
+      expect(read).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('preserves PAC precedence and protocol-specific manual endpoints', async () => {
+    clearProxyEnvironment();
+    try {
+      const native = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=plain:8080;https=secure:8443\n    ProxyOverride    REG_SZ    printer*\n    AutoConfigURL    REG_SZ    http://pac.test/script';
+      const read = vi.fn(async () => native);
+      await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
+        http_proxy: 'http://plain:8080', https_proxy: 'http://secure:8443',
+        pac_url: 'http://pac.test/script', pacProvider: 'wininet', windowsBypass: undefined
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe('confirmed PAC removal', () => {
+  const candidate = { source: 'environment' };
+
+  it('does not confirm PAC removal from a WinHTTP fallback while auto-detection is enabled', async () => {
+    const registry = header + '    AutoDetect    REG_DWORD    0x1';
+    const read = vi.fn(async (command: string) => command === 'reg' ? registry : 'Direct access (no proxy server).');
+    const discover = () => discoverWindowsProxy(read);
+    const automatic = await discover();
+    expect(automatic).toMatchObject({ discoveryError: true, winInetVerified: false });
+    await expect(confirmSystemProxyReplacement('wininet', automatic, discover)).resolves.toBeNull();
+    const explicit = await discoverWindowsProxy(async () => registry + '\n    AutoConfigURL    REG_SZ    https://pac.test/proxy.pac');
+    expect(explicit.pac_url).toBe('https://pac.test/proxy.pac');
+    expect(explicit.winInetVerified).not.toBe(false);
+  });
+
+  it('uses the recovered WinINet route instead of caching the provisional WinHTTP fallback', async () => {
+    const registry = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    recovered.test:8080';
+    const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('Proxy Server(s) : fallback.test:8080')
+      .mockResolvedValueOnce(registry);
+    clearProxyEnvironment();
+    try {
+      const provisional = await discoverWindowsProxy(read);
+      expect(provisional).toMatchObject({ http_proxy: 'http://fallback.test:8080', discoveryError: true });
+      const current = await confirmSystemProxyReplacement('wininet', provisional, () => discoverWindowsProxy(read));
+      expect(current).toMatchObject({ http_proxy: 'http://recovered.test:8080', windowsBypass: 'wininet' });
+      expect(current).not.toHaveProperty('discoveryError');
+      const direct = await discoverWindowsProxy(async (command) => command === 'reg' ? header : 'Direct access (no proxy server).');
+      expect(direct).not.toHaveProperty('discoveryError');
+      await expect(confirmSystemProxyReplacement('wininet', provisional, () => discoverWindowsProxy(async () => 'invalid')))
+        .resolves.toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('uses the verified GNOME manual route even when KDE still has a PAC', async () => {
+    const read = vi.fn(async (command: string, args: string[]) => {
+      if (command !== 'gsettings') {
+        return '2';
+      }
+      if (args[2] === 'mode') {
+        return "'manual'";
+      }
+      if (args[2] === 'host') {
+        return args[1].endsWith('.http') ? "'gnome.test'" : "''";
+      }
+
+      return args[2] === 'port' ? '3128' : "['printer', 'test']";
+    });
+    const discover = vi.fn();
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual({
+      http_proxy: 'http://gnome.test:3128', https_proxy: null, no_proxy: 'printer,test', source: 'linux-system'
+    });
+    expect(discover).not.toHaveBeenCalled();
+  });
+
+  it.each(['::1', '[::1]'])('confirms the complete GNOME endpoint and brackets %s once', async (host) => {
+    let first = true;
+    const read = async (_command: string, args: string[]) => {
+      if (args[2] === 'mode') {
+        return "'manual'";
+      }
+      if (args[2] === 'host' && args[1].endsWith('.http')) {
+        const observed = first ? 'old.test' : host;
+        first = false;
+
+        return "'" + observed + "'";
+      }
+
+      return args[2] === 'port' ? '3128' : "''";
+    };
+    const confirm = () => confirmSystemProxyReplacement('linux', candidate, async () => candidate, read);
+    await expect(confirm()).resolves.toBeNull();
+    await expect(confirm()).resolves.toMatchObject({ http_proxy: 'http://[::1]:3128' });
+  });
+
+  it('preserves a port-qualified IPv6 bypass from the GNOME settings array', async () => {
+    const read = async (_command: string, args: string[]) => {
+      if (args[2] === 'mode') {
+        return "'manual'";
+      }
+      if (args[2] === 'ignore-hosts') {
+        return "@as ['[2001:db8::1]:8080', 'printer']";
+      }
+
+      return args[2] === 'port' ? '3128' : "'proxy.test'";
+    };
+    const config = await confirmSystemProxyReplacement('linux', candidate, async () => candidate, read);
+    expect(config?.no_proxy).toBe('[2001:db8::1]:8080,printer');
+    expect(matchesSystemBypass(new URL('http://[2001:db8::1]:8080'), config?.no_proxy)).toBe(true);
+    expect(matchesSystemBypass(new URL('http://[2001:db8::1]:8081'), config?.no_proxy)).toBe(false);
+  });
+
+  it.each(['httpProxy', 'httpsProxy', 'NoProxyFor'])('requires a successful KDE manual read of %s', async (key) => {
+    const read = (result?: string) => async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return '1';
+      }
+
+      return args.at(-1) === key ? result : '';
+    };
+    const incomplete = async () => ({ source: 'linux-system', http_proxy: null, https_proxy: null, no_proxy: null });
+    await expect(confirmSystemProxyReplacement('linux', candidate, incomplete, read())).resolves.toBeNull();
+    await expect(confirmSystemProxyReplacement('linux', candidate, incomplete, read(''))).resolves.toEqual(await incomplete());
+  });
+
+  it('does not combine an old KDE proxy with a changed bypass list', async () => {
+    let reads = 0;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return '1';
+      }
+      if (args.at(-1) === 'NoProxyFor') {
+        return ++reads === 1 ? 'old.test' : 'new.test';
+      }
+
+      return 'proxy.test:8080';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+  });
+
+  it('keeps the PAC when KDE enables it during rediscovery', async () => {
+    let mode = '0';
+    const read = async (command: string, args: string[]) =>
+      command === 'gsettings' ? "'none'" : args.at(-1) === 'ProxyType' ? mode : 'http://new.test/pac';
+    const rediscover = async () => {
+      mode = '2';
+
+      return candidate;
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, rediscover, read)).resolves.toBeNull();
+  });
+
+  it('accepts the verified empty GNOME manual route even if KDE still has a PAC', async () => {
+    const read = async (command: string, args: string[]) => {
+      if (command !== 'gsettings') {
+        return args.at(-1) === 'ProxyType' ? '2' : 'http://kde.test/pac';
+      }
+      const settings: Record<string, string> = { mode: "'manual'", host: "''", port: '8080', 'ignore-hosts': '@as []' };
+
+      return settings[args[2]];
+    };
+    const empty = { source: 'linux-system', http_proxy: null, https_proxy: null, no_proxy: null };
+    await expect(confirmSystemProxyReplacement('linux', empty, async () => empty, read)).resolves.toEqual(empty);
+  });
+
+  it.each(['http://proxy.test 8080', 'proxy.test 8080', 'http://proxy.test:8080'])('normalizes KDE endpoint %s on discovery and PAC replacement', async (endpoint) => {
+    const snapshot = { source: 'linux-system', http_proxy: endpoint };
+    const current = await discoverSystemProxy(async () => snapshot, 'linux');
+    expect(current.http_proxy).toBe('http://proxy.test:8080');
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+
+      return args.at(-1) === 'ProxyType' ? '1' : args.at(-1) === 'httpProxy' ? endpoint : '';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => snapshot, read))
+      .resolves.toMatchObject({ http_proxy: current.http_proxy });
+  });
+
+  it.each(['httpProxy', 'httpsProxy', 'NoProxyFor'])('rejects a change to KDE %s during the final GNOME check', async (key) => {
+    let checks = 0;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        checks++;
+
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return '1';
+      }
+
+      return args.at(-1) === key && checks > 1 ? 'new.test:3128' : 'old.test:3128';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+  });
+
+  it('refuses a KDE route when a PAC appears during the final GNOME check', async () => {
+    let gnomeChecks = 0;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        gnomeChecks++;
+
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return gnomeChecks > 1 ? '2' : '1';
+      }
+
+      return args.at(-1) === 'Proxy Config Script' ? 'http://kde.test/pac' : 'proxy.test 3128';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+  });
+
+  it('checks KDE when GNOME is absent or supplies no route', async () => {
+    const discover = async () => candidate;
+    for (const gnome of [null, "'none'", "'manual'", "'auto'"]) {
+      const read = (kde: string) => async (command: string, args: string[]) => {
+        if (command === 'gsettings') {
+          return gnome === null || args[2] === 'mode' ? gnome : "''";
+        }
+
+        return args.at(-1) === 'ProxyType' ? kde : 'http://kde.test/pac';
+      };
+      await expect(confirmSystemProxyReplacement('linux', candidate, discover, read('2'))).resolves.toBeNull();
+      await expect(confirmSystemProxyReplacement('linux', candidate, discover, read('0'))).resolves.toBe(candidate);
+    }
+    const emptyKdePac = async (command: string, args: string[]) =>
+      command === 'gsettings' ? "'none'" : args.at(-1) === 'ProxyType' ? '2' : '';
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, emptyKdePac)).resolves.toBe(candidate);
+    const missingSchema = async (command: string, args: string[]) =>
+      command !== 'gsettings' ? '0' : args[0] === 'list-schemas' ? 'org.gnome.desktop.interface' : undefined;
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, missingSchema)).resolves.toBe(candidate);
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, async () => undefined)).resolves.toBeNull();
+  });
+
+  const kdeValue = (key: string, mode: string, config: { source: string; http_proxy?: string | null; https_proxy?: string | null; no_proxy?: string | null }) => {
+    if (key === 'ProxyType') {
+      return mode;
+    }
+    const settings: Record<string, string | null | undefined> = {
+      httpProxy: config.http_proxy, httpsProxy: config.https_proxy, NoProxyFor: config.no_proxy
+    };
+
+    return settings[key] ?? '';
+  };
+
+  it.each([
+    { mode: '0', current: candidate },
+    { mode: '1', current: { source: 'linux-system', http_proxy: 'http://kde.test:8080', https_proxy: null, no_proxy: null } },
+    { mode: '1', current: { source: 'linux-system', http_proxy: null, https_proxy: 'http://new.test:8080', no_proxy: 'local' } }
+  ])('refreshes the KDE endpoint after checking proxy mode $mode ($current)', async ({ mode, current }) => {
+    const manual = { source: 'linux-system', http_proxy: 'http://kde.test:8080' };
+    let checked = false;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      checked = true;
+
+      return kdeValue(args.at(-1)!, mode, current);
+    };
+    const discover = async () => checked ? current : manual;
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(current);
+  });
+
+  it('discovers a newly enabled KDE manual proxy even when the provisional route is empty', async () => {
+    const manual = { source: 'linux-system', http_proxy: 'http://new.test:3128', https_proxy: null, no_proxy: 'local' };
+    let enabled = false;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      enabled = true;
+
+      return kdeValue(args.at(-1)!, '1', manual);
+    };
+    const discover = async () => enabled ? manual : candidate;
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(manual);
+  });
+
+  it('rejects a mixed observation when the PAC moves from KDE to GNOME', async () => {
+    let moved = false;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'kreadconfig5') {
+        moved = true;
+
+        return '0';
+      }
+
+      return args[2] === 'mode' ? (moved ? "'auto'" : "'none'") : "'http://gnome.test/pac'";
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+  });
+});

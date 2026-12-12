@@ -1,3 +1,5 @@
+import type { Webview } from 'vscode';
+import { stateManager } from '../../webview/state-manager';
 import { registerHandler } from '../handlers';
 import {
   getOAuth2TokenUsingClientCredentials,
@@ -17,7 +19,7 @@ import { getProcessEnvVars } from '../../store/process-env';
 import { isAuthorizationInProgress, cancelAuthorization } from './authorize-user-in-system-browser';
 import { interpolate } from '@usebruno/common';
 import { cloneDeep } from 'lodash';
-import type { OAuth2 } from '@bruno-types/common/auth';
+import type { OAuth2, OAuth2CredentialsUpdate } from '@bruno-types/common/auth';
 
 export interface OAuth2VariableContext {
   envVars?: Record<string, unknown>;
@@ -35,7 +37,8 @@ interface FetchOAuth2Payload {
 const resolveCertsAndProxyConfigFromPayload = (
   { request, collection }: FetchOAuth2Payload,
   collectionUid: string
-): ResolveCertsAndProxyConfig => (url) => getCertsAndProxyConfig({
+): ResolveCertsAndProxyConfig => (url, signal) => getCertsAndProxyConfig({
+  signal,
   collectionUid,
   collection: { promptVariables: request.promptVariables as Record<string, string> | undefined },
   request: { url },
@@ -45,6 +48,31 @@ const resolveCertsAndProxyConfigFromPayload = (
   collectionPath: (collection as { pathname?: string }).pathname || '',
   globalEnvironmentVariables: (request.globalEnvironmentVariables as Record<string, unknown>) || {}
 });
+
+// A request can finish after a manual fetch or clear. Publish the current
+// stored state to this collection, keeping exchange details on the origin.
+export const publishOAuth2Update = (origin: Webview | null, update: OAuth2CredentialsUpdate): void => {
+  const { collectionUid, itemUid, folderUid, url, credentialsId, error, debugInfo } = update;
+  const key = { collectionUid, url, credentialsId };
+  const changed = update.credentialsRetained === false || (update.credentials && !update.credentialsRetained);
+  if (!changed && !debugInfo && !error) {
+    return;
+  }
+  const current = changed ? getStoredOauth2Credentials(key) : null;
+  // A missing record alone cannot prove revocation, e.g. on a failed store read.
+  const credentialsRetained = !current && update.credentialsRetained !== false;
+  for (const view of stateManager.collectionWebviews(collectionUid)) {
+    if (view !== origin && credentialsRetained) {
+      continue;
+    }
+    const payload: OAuth2CredentialsUpdate = {
+      ...key, itemUid, folderUid: folderUid ?? null, credentialsRetained,
+      ...(!credentialsRetained && { credentials: current }),
+      ...(view === origin && { error, debugInfo })
+    };
+    stateManager.sendTo(view, 'main:credentials-update', payload);
+  }
+};
 
 export function registerOAuth2Handlers(): void {
   // Fetch credentials (all grant types)
@@ -258,12 +286,13 @@ export async function applyOAuth2ToRequest(
   const effectiveCredentialsId = credentialsId || 'default';
 
   if (!grantType) return;
-  // For implicit flow, url may be empty (uses authorizationUrl instead)
-  if (!url && grantType !== 'implicit') return;
-
   let result: OAuth2TokenResult | null = null;
 
-  if (grantType === 'client_credentials' || grantType === 'password') {
+  // A missing URL is a configuration diagnostic, not a credential revocation.
+  if (!url && grantType !== 'implicit') {
+    result = { collectionUid, url, credentialsId: effectiveCredentialsId, credentials: null,
+      credentialsRetained: true, error: 'Access Token URL is required for OAuth2' };
+  } else if (grantType === 'client_credentials' || grantType === 'password') {
     const stored = getStoredOauth2Credentials({ collectionUid, url, credentialsId: effectiveCredentialsId });
 
     if (stored && !isTokenExpired(stored)) {
@@ -309,16 +338,16 @@ export async function applyOAuth2ToRequest(
   if (result?.credentials) {
     placeOAuth2Token(request as { headers?: Record<string, string>; url?: string }, result.credentials, oauth2);
     populateOAuth2CredentialVariables(request, effectiveCredentialsId, result.credentials);
+  }
 
-    // Store oauth2Credentials on request for UI to read back
+  // Report failed exchanges independently of whether a token can be placed.
+  if (result) {
     const existingOauth2Creds = request.oauth2Credentials as { folderUid?: string } | undefined;
-    request.oauth2Credentials = {
-      credentials: result.credentials,
-      url: result.url,
-      collectionUid,
+    const update: OAuth2CredentialsUpdate = {
+      ...result,
       credentialsId: effectiveCredentialsId,
-      debugInfo: result.debugInfo,
       folderUid: existingOauth2Creds?.folderUid
     };
+    request.oauth2Credentials = update;
   }
 }

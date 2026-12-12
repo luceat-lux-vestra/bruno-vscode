@@ -1,10 +1,13 @@
-import { AxiosError, AxiosRequestConfig, ResponseType } from 'axios';
+import { AxiosError, AxiosRequestConfig, AxiosResponse, ResponseType } from 'axios';
 import crypto from 'crypto';
 import qs from 'qs';
 import Oauth2Store from '../store/oauth2';
 import { createAxiosInstance, axiosOptionsFromCertsAndProxyConfig } from '../ipc/network/axios-instance';
+import { createRequestDeadline, remainingRequestTime, requestTimeoutError, waitForOutgoingRequest, waitForProxyResolution } from '../ipc/network/request-lifecycle';
+import { preferencesUtil } from '../store/preferences';
 import type { CertsAndProxyConfigResult } from '../ipc/network/cert-utils';
-import type { OAuth2, OAuthAdditionalParameter } from '@bruno-types/common/auth';
+import type { OAuth2, OAuthAdditionalParameter, OAuth2TokenResult } from '@bruno-types/common/auth';
+export type { OAuth2TokenResult } from '@bruno-types/common/auth';
 import {
   getOAuth2AuthorizationCode,
   getOAuth2ImplicitToken,
@@ -12,21 +15,16 @@ import {
 } from '../ipc/network/authorize-user-in-system-browser';
 
 const BRUNO_OAUTH2_CALLBACK_URL = 'https://oauth.usebruno.com/vscode/callback';
+// Token acquisition is a prerequisite for other requests; never wait forever.
+const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 30_000;
+// Node timers above this signed 32-bit limit fire after 1ms instead.
+const MAX_TOKEN_REQUEST_TIMEOUT_MS = 2_147_483_647;
 
 const oauth2Store = new Oauth2Store();
 
 
-export interface OAuth2TokenResult {
-  collectionUid: string;
-  url: string;
-  credentials: Record<string, unknown> | null;
-  credentialsId: string;
-  error?: string;
-  debugInfo?: { data: unknown[] };
-}
-
 /** Resolves the TLS and proxy settings for a token request's URL. */
-export type ResolveCertsAndProxyConfig = (url: string) => Promise<CertsAndProxyConfigResult>;
+export type ResolveCertsAndProxyConfig = (url: string, signal: AbortSignal) => Promise<CertsAndProxyConfigResult>;
 
 interface TokenRequestConfig {
   method: string;
@@ -149,15 +147,50 @@ const fetchTokenFromUrl = async (
 ): Promise<{ credentials: Record<string, unknown> | null; requestDetails: Record<string, unknown> }> => {
   let requestDetails: Record<string, unknown> = { request: {}, response: {} };
   let parsedResponseData: Record<string, unknown> | null = null;
+  let instance: ReturnType<typeof createAxiosInstance> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutController = new AbortController();
+  let httpError: AxiosError | undefined;
 
   try {
-    const certsAndProxyConfig = resolveCertsAndProxyConfig && await resolveCertsAndProxyConfig(requestConfig.url);
-    const instance = createAxiosInstance({
+    const configuredTimeout = preferencesUtil.getRequestTimeout();
+    const timeout = Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? Math.min(Math.ceil(configuredTimeout), MAX_TOKEN_REQUEST_TIMEOUT_MS) : DEFAULT_TOKEN_REQUEST_TIMEOUT_MS;
+    const deadline = createRequestDeadline(timeout)!;
+    const signal = timeoutController.signal;
+    timer = setTimeout(() => timeoutController.abort(requestTimeoutError(timeout)), timeout);
+    const certsAndProxyConfig = resolveCertsAndProxyConfig && await waitForProxyResolution(
+      () => resolveCertsAndProxyConfig(requestConfig.url, signal), signal, deadline
+    );
+    instance = createAxiosInstance({
       ...(certsAndProxyConfig && axiosOptionsFromCertsAndProxyConfig(certsAndProxyConfig)),
+      timeout,
       disableCookies: true
     });
-    const response = await instance(requestConfig as AxiosRequestConfig);
-    parsedResponseData = safeParseJSONBuffer(response.data);
+    const config: AxiosRequestConfig = { ...requestConfig, timeout: Math.ceil(remainingRequestTime(deadline)), signal };
+    let response: AxiosResponse;
+    try {
+      response = await waitForProxyResolution(() => instance!(config), signal, deadline);
+    } catch (error) {
+      httpError = error as AxiosError;
+      if (!httpError?.response) {
+        throw error;
+      }
+      response = httpError.response;
+    }
+    // Buffered responses are already consumed, but the request can still be
+    // sending. Bound that remaining wait even if a custom transport detached
+    // its timer on response headers, and do not persist a token on upload failure.
+    await waitForOutgoingRequest(response.request, signal, deadline);
+    remainingRequestTime(deadline);
+    signal.throwIfAborted();
+    if (httpError) {
+      throw httpError;
+    }
+    const decoded = safeParseJSONBuffer(response.data);
+    remainingRequestTime(deadline);
+    signal.throwIfAborted();
+    parsedResponseData = decoded;
     requestDetails = {
       request: {
         url: requestConfig.url,
@@ -177,8 +210,15 @@ const fetchTokenFromUrl = async (
       completed: true
     };
   } catch (error: unknown) {
-    const axiosError = error as AxiosError;
-    if (axiosError.response) {
+    const failure = (timeoutController.signal.aborted ? timeoutController.signal.reason : error) as AxiosError;
+    // Stop a pending upload on timeout, but retain a complete server rejection
+    // for classification (especially invalid_grant on a refresh request).
+    if (!timeoutController.signal.aborted &&
+        (failure?.code === AxiosError.ECONNABORTED || failure?.code === AxiosError.ETIMEDOUT)) {
+      timeoutController.abort(failure);
+    }
+    const axiosError = httpError?.response ? httpError : failure;
+    if (axiosError?.response) {
       const errorData = safeParseJSONBuffer(axiosError.response.data);
       requestDetails = {
         request: {
@@ -199,7 +239,8 @@ const fetchTokenFromUrl = async (
         fromCache: false,
         completed: true
       };
-      parsedResponseData = errorData;
+      // Error responses must never be accepted as successful credentials.
+      parsedResponseData = errorData?.error ? errorData : null;
     } else {
       requestDetails = {
         request: {
@@ -218,6 +259,9 @@ const fetchTokenFromUrl = async (
         completed: true
       };
     }
+  } finally {
+    clearTimeout(timer);
+    instance?.dispose();
   }
 
   return { credentials: parsedResponseData, requestDetails };
@@ -265,6 +309,17 @@ const applyClientCredentialsToData = (
 };
 
 
+type CredentialKey = Pick<OAuth2TokenResult, 'collectionUid' | 'url' | 'credentialsId'>;
+
+// A refresh or fallback can overlap a manual token acquisition. A failed
+// exchange can only invalidate the version it originally attempted to use.
+const credentialsReplaced = (key: CredentialKey, previous: Record<string, unknown>): boolean => {
+  const current = getStoredOauth2Credentials(key);
+
+  return Boolean(current && (current.created_at !== previous.created_at ||
+    current.access_token !== previous.access_token || current.refresh_token !== previous.refresh_token));
+};
+
 const resolveStoredCredentials = async ({
   collectionUid,
   url,
@@ -283,8 +338,15 @@ const resolveStoredCredentials = async ({
   requestCopy?: Record<string, unknown>;
   forceFetch: boolean;
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
-}): Promise<{ shouldFetch: boolean; result?: OAuth2TokenResult }> => {
-  if (forceFetch) return { shouldFetch: true };
+}): Promise<{
+  shouldFetch: boolean;
+  result?: OAuth2TokenResult;
+  invalidated?: Record<string, unknown>;
+  debugInfo?: OAuth2TokenResult['debugInfo'];
+}> => {
+  if (forceFetch) {
+    return { shouldFetch: true };
+  }
 
   const storedCredentials = getStoredOauth2Credentials({ collectionUid, url, credentialsId });
 
@@ -297,22 +359,36 @@ const resolveStoredCredentials = async ({
     if (autoRefreshToken && storedCredentials.refresh_token && requestCopy) {
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
-        return { shouldFetch: false, result: { collectionUid, url, credentials: refreshed.credentials, credentialsId } };
+        if (!refreshed.credentials && autoFetchToken) {
+          // A separate refresh URL may invalidate only its own storage entry.
+          const invalidated = refreshed.url === url && refreshed.credentialsRetained === false ? storedCredentials : undefined;
+
+          return { shouldFetch: true, invalidated, debugInfo: refreshed.debugInfo };
+        }
+
+        return { shouldFetch: false, result: { ...refreshed, url, credentialsId,
+          ...(!refreshed.credentials && refreshed.url !== url && { credentialsRetained: true }) } };
       } catch {
-        clearOauth2Credentials({ collectionUid, url, credentialsId });
-        if (autoFetchToken) return { shouldFetch: true };
-        return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
+        if (autoFetchToken) {
+          return { shouldFetch: true };
+        }
+
+        return { shouldFetch: false, result: { collectionUid, url, credentials: null, credentialsId, credentialsRetained: true } };
       }
     } else if (autoRefreshToken && !storedCredentials.refresh_token) {
       if (autoFetchToken) {
         clearOauth2Credentials({ collectionUid, url, credentialsId });
-        return { shouldFetch: true };
+
+        return { shouldFetch: true, invalidated: storedCredentials };
       }
+
       return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
     } else if (!autoRefreshToken && autoFetchToken) {
       clearOauth2Credentials({ collectionUid, url, credentialsId });
-      return { shouldFetch: true };
+
+      return { shouldFetch: true, invalidated: storedCredentials };
     }
+
     // No auto-refresh, no auto-fetch: return expired token
     return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
   }
@@ -320,6 +396,31 @@ const resolveStoredCredentials = async ({
   // No stored credentials
   if (autoFetchToken) return { shouldFetch: true };
   return { shouldFetch: false, result: { collectionUid, url, credentials: null, credentialsId } };
+};
+
+// Client credentials, password and authorization code share the same
+// persistence rules. Refresh handles invalid_grant separately.
+const exchangeToken = async (
+  requestConfig: TokenRequestConfig, resolveSettings: ResolveCertsAndProxyConfig | undefined,
+  { collectionUid, url, credentialsId, invalidated, debugInfo = { data: [] } }: CredentialKey & {
+    invalidated?: Record<string, unknown>;
+    debugInfo?: OAuth2TokenResult['debugInfo'];
+  }
+): Promise<OAuth2TokenResult> => {
+  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings);
+  debugInfo.data.push(requestDetails);
+  const result = { collectionUid, url, credentialsId, debugInfo };
+  if (!credentials?.access_token || credentials.error) {
+    const error = typeof credentials?.error_description === 'string' ? credentials.error_description
+      : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed';
+
+    const credentialsRetained = !invalidated || credentialsReplaced(result, invalidated);
+
+    return { ...result, credentials: null, error, credentialsRetained };
+  }
+  persistOauth2Credentials({ collectionUid, url, credentials, credentialsId });
+
+  return { ...result, credentials };
 };
 
 export const getOAuth2TokenUsingClientCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
@@ -342,10 +443,10 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   const url = oAuth.accessTokenUrl;
 
   if (!url) {
-    return { error: 'Access Token URL is required for OAuth2 client credentials flow', credentials: null, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Access Token URL is required for OAuth2 client credentials flow', credentials: null, credentialsRetained: true, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!clientId) {
-    return { error: 'Client ID is required for OAuth2 client credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Client ID is required for OAuth2 client credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
 
   const resolved = await resolveStoredCredentials({
@@ -371,14 +472,9 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   }
   requestConfig.data = qs.stringify(data);
 
-  const debugInfo: { data: unknown[] } = { data: [] };
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
-  debugInfo.data.push(requestDetails);
-
-  if (credentials) {
-    persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
-  }
-  return { collectionUid, url, credentials, credentialsId: credentialsId || 'default', debugInfo };
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+    collectionUid, url, credentialsId: credentialsId || 'default', invalidated: resolved.invalidated, debugInfo: resolved.debugInfo
+  });
 };
 
 export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
@@ -403,16 +499,16 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   const url = oAuth.accessTokenUrl;
 
   if (!url) {
-    return { error: 'Access Token URL is required for OAuth2 password credentials flow', credentials: null, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Access Token URL is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!username) {
-    return { error: 'Username is required for OAuth2 password credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Username is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!password) {
-    return { error: 'Password is required for OAuth2 password credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Password is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!clientId) {
-    return { error: 'Client ID is required for OAuth2 password credentials flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Client ID is required for OAuth2 password credentials flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
 
   const resolved = await resolveStoredCredentials({
@@ -442,14 +538,9 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   }
   requestConfig.data = qs.stringify(data);
 
-  const debugInfo: { data: unknown[] } = { data: [] };
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
-  debugInfo.data.push(requestDetails);
-
-  if (credentials) {
-    persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
-  }
-  return { collectionUid, url, credentials, credentialsId: credentialsId || 'default', debugInfo };
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+    collectionUid, url, credentialsId: credentialsId || 'default', invalidated: resolved.invalidated, debugInfo: resolved.debugInfo
+  });
 };
 
 
@@ -479,13 +570,13 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   const url = oAuth.accessTokenUrl;
 
   if (!authorizationUrl) {
-    return { error: 'Authorization URL is required for OAuth2 authorization code flow', credentials: null, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Authorization URL is required for OAuth2 authorization code flow', credentials: null, credentialsRetained: true, url: url || '', credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!url) {
-    return { error: 'Access Token URL is required for OAuth2 authorization code flow', credentials: null, url: authorizationUrl, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Access Token URL is required for OAuth2 authorization code flow', credentials: null, credentialsRetained: true, url: authorizationUrl, credentialsId: credentialsId || 'default', collectionUid };
   }
   if (!clientId) {
-    return { error: 'Client ID is required for OAuth2 authorization code flow', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Client ID is required for OAuth2 authorization code flow', credentials: null, credentialsRetained: true, url, credentialsId: credentialsId || 'default', collectionUid };
   }
 
   const resolved = await resolveStoredCredentials({
@@ -516,7 +607,7 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
     additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined
   });
 
-  const debugInfo: { data: unknown[] } = { data: [] };
+  const debugInfo = resolved.debugInfo ?? { data: [] as unknown[] };
   if (authResult.authorizeUrl) {
     debugInfo.data.push(buildBrowserStepDetails(authResult.authorizeUrl, ''));
   }
@@ -526,7 +617,10 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   }
 
   if (!authResult.authorizationCode) {
-    return { error: 'No authorization code received', credentials: null, url, credentialsId: credentialsId || 'default', collectionUid, debugInfo };
+    const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
+    const credentialsRetained = !resolved.invalidated || credentialsReplaced(key, resolved.invalidated);
+
+    return { ...key, error: 'No authorization code received', credentials: null, credentialsRetained, debugInfo };
   }
 
   // Exchange authorization code for token
@@ -550,13 +644,9 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   }
   requestConfig.data = qs.stringify(data);
 
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
-  debugInfo.data.push(requestDetails);
-
-  if (credentials) {
-    persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
-  }
-  return { collectionUid, url, credentials, credentialsId: credentialsId || 'default', debugInfo };
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+    collectionUid, url, credentialsId: credentialsId || 'default', invalidated: resolved.invalidated, debugInfo
+  });
 };
 
 
@@ -580,10 +670,11 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
   const effectiveCallbackUrl = BRUNO_OAUTH2_CALLBACK_URL;
 
   if (!authorizationUrl) {
-    return { error: 'Authorization URL is required for OAuth2 implicit flow', credentials: null, url: authorizationUrl || '', credentialsId: credentialsId || 'default', collectionUid };
+    return { error: 'Authorization URL is required for OAuth2 implicit flow', credentials: null, credentialsRetained: true, url: authorizationUrl || '', credentialsId: credentialsId || 'default', collectionUid };
   }
 
   // Check stored credentials
+  let invalidated: Record<string, unknown> | undefined;
   if (!forceFetch) {
     const stored = getStoredOauth2Credentials({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' });
     if (stored) {
@@ -593,6 +684,7 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
       // Expired — implicit flow has no refresh tokens
       if (autoFetchToken) {
         clearOauth2Credentials({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' });
+        invalidated = stored;
       } else {
         return { collectionUid, url: authorizationUrl, credentials: stored, credentialsId: credentialsId || 'default' };
       }
@@ -612,7 +704,10 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
   });
 
   if (!authResult.implicitTokens?.access_token) {
-    return { error: 'No access token received from authorization server', credentials: null, url: authorizationUrl, credentialsId: credentialsId || 'default', collectionUid };
+    const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
+    const credentialsRetained = !invalidated || credentialsReplaced(key, invalidated);
+
+    return { ...key, error: 'No access token received from authorization server', credentials: null, credentialsRetained };
   }
 
   const credentials: Record<string, unknown> = {
@@ -639,13 +734,14 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   const url = oAuth.refreshTokenUrl || oAuth.accessTokenUrl;
 
   if (!url) {
-    return { collectionUid, url: '', credentials: null, credentialsId: credentialsId || 'default' };
+    return { collectionUid, url: '', credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: true, error: 'Token URL is required for OAuth2 refresh' };
   }
 
   const credentials = getStoredOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
   if (!credentials?.refresh_token) {
     clearOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
-    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default' };
+
+    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: false };
   }
 
   const requestConfig = buildBaseRequestConfig(url);
@@ -670,9 +766,17 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
   debugInfo.data.push(requestDetails);
 
-  if (!newCredentials || newCredentials.error) {
-    clearOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
-    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', debugInfo };
+  if (!newCredentials?.access_token || newCredentials.error) {
+    // A failed exchange (including timeout) does not establish that the
+    // stored refresh token is invalid. Only invalid_grant confirms that.
+    const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
+    const credentialsRetained = newCredentials?.error !== 'invalid_grant' || credentialsReplaced(key, credentials);
+    if (!credentialsRetained) {
+      clearOauth2Credentials(key);
+    }
+
+    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained,
+      error: typeof newCredentials?.error_description === 'string' ? newCredentials.error_description : typeof newCredentials?.error === 'string' ? newCredentials.error : 'OAuth2 token refresh failed', debugInfo };
   }
 
   persistOauth2Credentials({ collectionUid, url, credentials: newCredentials, credentialsId: credentialsId || 'default' });
