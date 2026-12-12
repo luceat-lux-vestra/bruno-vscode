@@ -17,6 +17,7 @@ function hasExplicitZeroTimeout(source, format) {
   }
   const probeSource = source.replace(/\b(meta|settings)(?=[ \t]*\{)/g,
     (_match, tag) => tag === 'settings' ? 'meta' : 'app');
+
   // Filestore already parsed numeric zero. The raw dictionary preserves
   // quotes around values, so only check whether the source supplied the key.
   return Object.prototype.hasOwnProperty.call(bruToJsonV2(probeSource).meta ?? {}, 'timeout');

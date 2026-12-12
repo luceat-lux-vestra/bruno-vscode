@@ -283,6 +283,7 @@ export const sendWsRequest = async (item: any, collection: any, environment: any
       if (start.error) {
         throw new Error(start.error);
       }
+
       // Closing the tab during preparation is a normal cancellation. Preserve
       // the result without queuing messages for a later session.
       return start;
