@@ -193,7 +193,7 @@ const ProxySettings = ({
               </div>
               <div className="mb-1 flex items-center">
                 <label className="settings-label" htmlFor="no_proxy">
-                  no_proxy
+                  {systemProxyEnvVariables?.reversedBypass ? 'Use proxy only for' : 'no_proxy'}
                 </label>
                 <div className="opacity-80">{no_proxy || '-'}</div>
               </div>

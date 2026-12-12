@@ -26,7 +26,7 @@ export interface SystemProxyConfig {
   pac_url?: string | null;
   source?: string;
   windowsBypass?: 'wininet' | 'winhttp';
-  reversedBypass?: boolean;
+  kdeBypass?: 'only' | 'exclude';
   pacProvider?: PacProvider;
   discoveryError?: boolean;
   winInetVerified?: boolean;
@@ -135,7 +135,7 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
             ? environment.no_proxy.split(',').filter((entry) => entry.toLowerCase() !== '<local>').join(',')
             : system.no_proxy?.trim(),
           windowsBypass: environment.no_proxy ? undefined : system.windowsBypass,
-          ...(environment.no_proxy && system.reversedBypass && { reversedBypass: false })
+          kdeBypass: environment.no_proxy ? undefined : system.kdeBypass
         };
         // An environment-only fallback is retryable, even without a known PAC.
         entry.expiresAt = system.discoveryError || (system.source === 'environment' && !system.confirmedNoProxy) ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
@@ -341,6 +341,11 @@ const resolvePacProxy = async (
       activePacWorkers += 1;
       worker.once('exit', () => { activePacWorkers -= 1; });
       worker.once('message', (message: PacWorkerResult) => {
+        if (message.kind === 'resolution-failed' && message.code === 'EAI_AGAIN') {
+          reject(Object.assign(new Error('Temporary PAC DNS failure, retry the request'), { code: message.code }));
+
+          return;
+        }
         // A reported initialization failure is independent of caller cancellation
         // during cleanup; only the exact failed cache entry may be evicted.
         if (message.kind !== 'directive' && isPacResourceError(message)) {
@@ -447,8 +452,8 @@ export const resolveProxyRoute = async (
     return proxy ? { kind: 'proxy', url: proxy } : { kind: 'direct' };
   }
   if (mode === 'system') {
-    const matched = matchesSystemBypass(target, system?.no_proxy, system?.windowsBypass);
-    if (system?.reversedBypass ? !matched : matched) {
+    const matched = matchesSystemBypass(target, system?.no_proxy, system?.kdeBypass ? 'kde' : system?.windowsBypass);
+    if (system?.kdeBypass === 'only' ? !matched : matched) {
       return { kind: 'direct' };
     }
   }

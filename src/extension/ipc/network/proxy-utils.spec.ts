@@ -51,7 +51,7 @@ vi.mock('worker_threads', async (importOriginal) => {
       const url = String(options?.workerData?.requestUrl);
       const gate = url === evaluationGate.url ? evaluationGate.buffer : undefined;
       const wasmFailure = url === 'http://wasm-failure.test/';
-      const dnsFailure = /^http:\/\/pac-dns-(ENOMEM|EAI_MEMORY|ENOTFOUND)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
+      const dnsFailure = /^http:\/\/pac-dns-(ENOMEM|EAI_MEMORY|EAI_AGAIN|ENOTFOUND)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
       const prelude = gate ? 'Atomics.wait(new Int32Array(workerData.gate), 0, 0);' : wasmFailure ? [
         'const fs = require("node:fs");',
         'const read = fs.readFileSync;',
@@ -116,6 +116,18 @@ describe('system proxy discovery', () => {
     vi.mocked(discoverSystemProxy).mockReset();
     vi.mocked(confirmSystemProxyReplacement).mockReset();
     ({ getSystemProxyConfig, refreshSystemProxySnapshot, setSystemProxySnapshotListener } = await import('./proxy-utils'));
+  });
+
+  it('applies environment bypass syntax even when replacing a reversed KDE list', async () => {
+    vi.stubEnv('no_proxy', 'internal.test');
+    try {
+      vi.mocked(discoverSystemProxy).mockResolvedValue({ source: 'linux-system', no_proxy: 'old.test', kdeBypass: 'only' });
+      const current = await getSystemProxyConfig();
+      expect(current.kdeBypass).toBeUndefined();
+      expect(current.no_proxy).toBe('internal.test');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('preserves scheme-less environment routing without rewriting explicit schemes', async () => {
@@ -622,11 +634,17 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
-  it('proxies only listed destinations for a reversed KDE exception list', async () => {
-    const system = { http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', reversedBypass: true };
+  it.each(['only', 'exclude'] as const)('matches KDE exception domains at label boundaries in %s mode', async (kdeBypass) => {
+    const system = { http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test,port.test:8080,<local>,192.0.2.1', kdeBypass };
     const route = (host: string) => resolveProxyRoute(new URL('http://' + host), 'system', undefined, system, {});
-    await expect(route('internal.test')).resolves.toMatchObject({ kind: 'proxy' });
-    await expect(route('external.test')).resolves.toEqual({ kind: 'direct' });
+    for (const host of ['internal.test', 'api.internal.test', 'sub.port.test:8080', 'printer', '192.0.2.1']) {
+      await expect(route(host)).resolves.toMatchObject({ kind: kdeBypass === 'only' ? 'proxy' : 'direct' });
+    }
+    for (const host of ['notinternal.test', 'external.test', 'sub.port.test', '192.0.2.11']) {
+      await expect(route(host)).resolves.toMatchObject({ kind: kdeBypass === 'only' ? 'direct' : 'proxy' });
+    }
+    await expect(resolveProxyRoute(new URL('http://api.internal.test'), 'system', undefined,
+      { ...system, kdeBypass: undefined }, {})).resolves.toMatchObject({ kind: 'proxy' });
   });
 
   it('does not start CONNECT when TLS preparation consumes the deadline', async () => {
@@ -741,6 +759,39 @@ describe('proxy routing using the shared requests package', () => {
       negotiate.mockRestore();
       connect.mockRestore();
       tunnel.destroy();
+      socket.destroy();
+      agent.destroy();
+    }
+  });
+
+  it('does not start SOCKS destination TLS when creating the context exhausts the deadline', async () => {
+    const agent = createRequestAgent(new URL('https://target.test'), new URL('socks5h://proxy.test:1080'), {}) as SocksProxyAgent;
+    const socket = new net.Socket();
+    const context = tls.createSecureContext();
+    const connect = vi.spyOn(net, 'connect').mockReturnValue(socket);
+    const negotiate = vi.spyOn(SocksClient, 'createConnection').mockResolvedValue({ socket });
+    const secure = vi.spyOn(tls, 'connect').mockImplementation(() => { throw new Error('Unexpected ClientHello'); });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const prepare = vi.spyOn(tls, 'createSecureContext').mockImplementation(() => {
+      clock.mockReturnValue(101);
+
+      return context;
+    });
+    const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+    try {
+      pendingProxyConnections.set(request, { signal: new AbortController().signal, deadline: createRequestDeadline(100), onStart: vi.fn() });
+      const pending = agent.connect(request, { host: 'target.test', port: 443, secureEndpoint: true });
+      socket.emit('connect');
+      await expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(secure).not.toHaveBeenCalled();
+      expect(socket.destroyed).toBe(true);
+    } finally {
+      prepare.mockRestore();
+      clock.mockRestore();
+      secure.mockRestore();
+      negotiate.mockRestore();
+      connect.mockRestore();
       socket.destroy();
       agent.destroy();
     }
@@ -1141,7 +1192,7 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
-  it.each(['ENOMEM', 'EAI_MEMORY', 'ENOTFOUND'])('distinguishes PAC DNS resource exhaustion from ordinary missing DNS (%s)', async (code) => {
+  it.each(['ENOMEM', 'EAI_MEMORY', 'EAI_AGAIN', 'ENOTFOUND'])('distinguishes retryable PAC DNS failures from ordinary missing DNS (%s)', async (code) => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-dns-'));
     try {
       const file = join(directory, 'proxy.pac');
@@ -1150,6 +1201,8 @@ describe('proxy routing using the shared requests package', () => {
         { pac_url: pathToFileURL(file).href });
       if (code === 'ENOTFOUND') {
         await expect(pending).resolves.toEqual({ kind: 'direct' });
+      } else if (code === 'EAI_AGAIN') {
+        await expect(pending).rejects.toMatchObject({ code });
       } else {
         await expect(pending).rejects.toMatchObject({ code: 'EBUSY' });
       }

@@ -9,23 +9,24 @@ const { isPacResourceError } = require('./pac-resource-error.js');
 // the native callback before the helper consumes it. This worker owns one
 // evaluation only; never modify DNS behavior on the extension host.
 let dnsResourceCode;
+const recordDnsFailure = (error) => {
+  if (isPacResourceError(error) || error?.code === 'EAI_AGAIN') {
+    dnsResourceCode ??= error.code;
+  }
+};
 const lookup = dns.lookup;
 dns.lookup = function (...args) {
   const callback = args[args.length - 1];
   if (typeof callback === 'function') {
     args[args.length - 1] = function (error, ...results) {
-      if (isPacResourceError(error)) {
-        dnsResourceCode ??= error.code;
-      }
+      recordDnsFailure(error);
       return Reflect.apply(callback, this, [error, ...results]);
     };
   }
   try {
     return Reflect.apply(lookup, this, args);
   } catch (error) {
-    if (isPacResourceError(error)) {
-      dnsResourceCode ??= error.code;
-    }
+    recordDnsFailure(error);
     throw error;
   }
 };

@@ -21,10 +21,14 @@ import { createRequestDeadline, getRequestDeadlineFailure, monotonicNow, MAX_TIM
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
+type DigestClient = ((config: InternalAxiosRequestConfig) => Promise<AxiosResponse>) & {
+  interceptors: { response: Pick<AxiosInstance['interceptors']['response'], 'use'> };
+};
+
 // Import digest auth helper using require due to type declaration issues in @usebruno/requests
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { addDigestInterceptor, handleNtlmRedirect } = require('@usebruno/requests') as {
-  addDigestInterceptor: (axiosInstance: AxiosInstance, request: { digestConfig: { username?: string; password?: string } }) => void;
+  addDigestInterceptor: (axiosInstance: DigestClient, request: { digestConfig: { username?: string; password?: string } }) => void;
   handleNtlmRedirect: (requestConfig: AxiosRequestConfig, fromUrl: string, redirectUrl: string, forwardAuthorizationHeader: boolean) => void;
 };
 
@@ -153,12 +157,12 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     // Keep timeout cancellation private so it cannot mask the timeout error.
     const adapterConfig = controller ? { ...config, signal: controller.signal } : config;
     let retainCallerSignal = false;
+    let onCallerAbort: (() => void) | undefined;
     const removeCallerListener = () => {
-      if (controller) {
+      if (onCallerAbort) {
         callerSignal?.removeEventListener?.('abort', onCallerAbort);
       }
     };
-    const onCallerAbort = () => controller?.abort();
     const restoreCallerSignal = (resultConfig?: InternalAxiosRequestConfig) => {
       if (controller && resultConfig?.signal === controller.signal) {
         resultConfig.signal = callerSignal;
@@ -196,9 +200,17 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         controller?.abort(error);
       };
       if (controller) {
+        onCallerAbort = () => {
+          // An adapter may ignore its signal. Settle the caller independently
+          // and dispose any stream the adapter delivers after cancellation.
+          reject(new axios.CanceledError(undefined, config));
+          controller.abort();
+        };
         callerSignal?.addEventListener?.('abort', onCallerAbort, { once: true });
         if (callerSignal?.aborted) {
           onCallerAbort();
+
+          return;
         }
       }
       cancel = scheduleRequestDeadline(budget, expire);
@@ -209,16 +221,11 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
 
         return;
       }
-      if (controller?.signal.aborted) {
-        reject(new axios.CanceledError());
-
-        return;
-      }
       if (!customAdapter) {
         transportOptions.onDispatch = cancel;
       }
       const rejectLateCustomResponse = (response?: AxiosResponse): boolean => {
-        if (!customAdapter || monotonicNow() < budget.expiresAt) {
+        if (!customAdapter || (!controller?.signal.aborted && monotonicNow() < budget.expiresAt)) {
           return false;
         }
         if (response?.data instanceof Readable) {
@@ -228,7 +235,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         if (request instanceof http.ClientRequest && !request.destroyed && !request.writableFinished) {
           request.destroy();
         }
-        expire();
+        if (!controller?.signal.aborted) {
+          expire();
+        }
 
         return true;
       };
@@ -697,7 +706,13 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
 
   // Registered last so the challenge is logged as its own hop before this retries.
   if (digestConfig && digestConfig.username && digestConfig.password) {
-    addDigestInterceptor(instance, { digestConfig });
+    // The pinned helper accesses error.config._retry even for failures
+    // before dispatch. Only offer it an actual challenge with a request.
+    const use: DigestClient['interceptors']['response']['use'] = (fulfilled, rejected) =>
+      instance.interceptors.response.use(fulfilled, (error) =>
+        rejected && error?.config && error.response?.status === 401 ? rejected(error) : Promise.reject(error));
+    const retry = (config: InternalAxiosRequestConfig) => instance(config);
+    addDigestInterceptor(Object.assign(retry, { interceptors: { response: { use } } }), { digestConfig });
   }
 
   if (ntlmConfig) {

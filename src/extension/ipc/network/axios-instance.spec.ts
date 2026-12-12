@@ -1018,29 +1018,44 @@ describe('axios-instance connection log', () => {
     }
   });
 
-  it('propagates caller cancellation to the private adapter signal', async () => {
+  it.each([true, false])('settles on caller cancellation and aborts the private adapter signal (cooperative=%s)', async (cooperative) => {
     const caller = new AbortController();
     const instance = createAxiosInstance({ timeout: 10000 });
     let started!: () => void;
     const ready = new Promise<void>((resolve) => { started = resolve; });
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let finish: (() => void) | undefined;
+    const body = new PassThrough();
     let adapterSignal: InternalAxiosRequestConfig['signal'];
     const adapter = (config: InternalAxiosRequestConfig) => {
       adapterSignal = config.signal;
 
-      return new Promise<AxiosResponse>((_resolve, reject) => {
-        config.signal?.addEventListener?.('abort', () => reject(new Error('adapter aborted')));
+      return new Promise<AxiosResponse>((resolve, reject) => {
+        if (cooperative) {
+          config.signal?.addEventListener?.('abort', () => reject(new Error('adapter aborted')));
+        }
+        finish = () => resolve({ status: 200, statusText: 'OK', headers: {}, config, data: body });
         started();
       });
     };
     try {
-      const assertion = expect(instance.get(baseUrl, { adapter, signal: caller.signal }))
-        .rejects.toMatchObject({ code: AxiosError.ERR_CANCELED });
-      await ready;
+      const result = instance.get(baseUrl, { adapter, signal: caller.signal });
+      const stalled = new Promise<never>((_, reject) => {
+        watchdog = setTimeout(() => reject(new Error('Custom adapter startup or cancellation stalled')), 3000);
+      });
+      await Promise.race([ready, stalled, result.then(() => { throw new Error('Unexpected early response'); })]);
       caller.abort();
-      await assertion;
+      await expect(Promise.race([result, stalled])).rejects.toMatchObject({ code: AxiosError.ERR_CANCELED });
       expect(adapterSignal?.aborted).toBe(true);
+      if (!cooperative) {
+        finish!();
+        await vi.waitFor(() => expect(body.destroyed).toBe(true));
+      }
     } finally {
+      clearTimeout(watchdog);
       caller.abort();
+      finish?.();
+      body.destroy();
       instance.dispose();
     }
   });
@@ -2185,13 +2200,13 @@ describe('axios-instance connection log', () => {
     }
   }, 5000);
 
-  it('counts pending PAC resolution against the request deadline', async () => {
+  it.each([false, true])('counts pending PAC resolution against the request deadline (digest=%s)', async (digest) => {
     let finishResolution!: (route: proxyUtils.ProxyRoute) => void;
     const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({ pac_url: 'http://pac.example.com/proxy.pac' });
     const resolution = vi.spyOn(proxyUtils, 'resolveProxyRoute').mockImplementation(() =>
       new Promise((resolve) => { finishResolution = resolve; }));
     const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
-    const instance = createAxiosInstance({ proxyMode: 'system' });
+    const instance = createAxiosInstance({ proxyMode: 'system', digestConfig: digest ? { username: 'user', password: 'pass' } : undefined });
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {
       const failure = expect(instance.request({ url: 'http://example.com', timeout: 100, adapter }))

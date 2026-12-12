@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import childProcess from 'child_process';
-import { win32 } from 'path';
+import { join, win32 } from 'path';
+import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
 import { matchesSystemBypass } from './system-proxy-bypass';
-import { confirmSystemProxyReplacement, discoverWindowsProxy as discoverNativeWindowsProxy, discoverSystemProxy, parseLinuxFallback } from './system-proxy-discovery';
+import { confirmSystemProxyReplacement, discoverWindowsProxy as discoverNativeWindowsProxy, discoverSystemProxy, parseLinuxFallback, readLinuxFallback } from './system-proxy-discovery';
 
 // Existing provider tests assume the default per-user policy. Keep their
 // registry/netsh mocks focused on discovery, and exercise policy separately.
@@ -26,7 +28,7 @@ describe('system proxy discovery environment boundary', () => {
         expect(process.env.no_proxy).toBe('');
 
         return { http_proxy: 'http://os-proxy.test:8080' };
-      }, 'linux');
+      }, 'darwin');
       expect(process.env.http_proxy).toBe('  ');
       expect(process.env.no_proxy).toBe(', ; ');
       await expect(result).resolves.toEqual({ http_proxy: 'http://os-proxy.test:8080' });
@@ -365,7 +367,8 @@ describe('confirmed PAC removal', () => {
     };
     const incomplete = async () => ({ source: 'linux-system', http_proxy: null, https_proxy: null, no_proxy: null });
     await expect(confirmSystemProxyReplacement('linux', candidate, incomplete, read())).resolves.toBeNull();
-    await expect(confirmSystemProxyReplacement('linux', candidate, incomplete, read(''))).resolves.toEqual(await incomplete());
+    await expect(confirmSystemProxyReplacement('linux', candidate, incomplete, read('')))
+      .resolves.toEqual({ ...await incomplete(), kdeBypass: 'exclude' });
   });
 
   it('does not combine an old KDE proxy with a changed bypass list', async () => {
@@ -461,8 +464,6 @@ describe('confirmed PAC removal', () => {
 
   it.each(['http://proxy.test 8080', 'proxy.test 8080', 'http://proxy.test:8080'])('normalizes KDE endpoint %s on discovery and PAC replacement', async (endpoint) => {
     const snapshot = { source: 'linux-system', http_proxy: endpoint };
-    const current = await discoverSystemProxy(async () => snapshot, 'linux');
-    expect(current.http_proxy).toBe('http://proxy.test:8080');
     const read = async (command: string, args: string[]) => {
       if (command === 'gsettings') {
         return "'none'";
@@ -470,8 +471,15 @@ describe('confirmed PAC removal', () => {
 
       return args.at(-1) === 'ProxyType' ? '1' : args.at(-1) === 'httpProxy' ? endpoint : '';
     };
-    await expect(confirmSystemProxyReplacement('linux', candidate, async () => snapshot, read))
-      .resolves.toMatchObject({ http_proxy: current.http_proxy });
+    clearProxyEnvironment();
+    try {
+      const current = await discoverSystemProxy(undefined, 'linux', read);
+      expect(current.http_proxy).toBe('http://proxy.test:8080');
+      await expect(confirmSystemProxyReplacement('linux', candidate, async () => snapshot, read))
+        .resolves.toMatchObject({ http_proxy: current.http_proxy });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each([2, 3].flatMap((during) => ['httpProxy', 'httpsProxy', 'NoProxyFor', 'ReversedException'].map((key) => ({ during, key }))))(
@@ -538,8 +546,156 @@ describe('confirmed PAC removal', () => {
     };
     const read = async (command: string, args: string[]) => command === 'gsettings' ? "'none'" : values[args.at(-1)!];
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toMatchObject({
-      http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', reversedBypass: true
+      http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', kdeBypass: 'only'
     });
+  });
+
+  it('retains KDE exception polarity on ordinary refresh, respecting GNOME and process overrides', async () => {
+    clearProxyEnvironment();
+    const kde: Record<string, string> = {
+      ProxyType: '1', httpProxy: 'proxy.test 3128', httpsProxy: '', NoProxyFor: 'internal.test', ReversedException: 'true'
+    };
+    const gnome: Record<string, string> = { mode: "'none'", host: "'desktop.test'", port: '8080', 'ignore-hosts': "['local']" };
+    const read = async (command: string, args: string[]) => command === 'gsettings' ? gnome[args[2]] : kde[args.at(-1)!];
+    const discover = () => discoverSystemProxy(undefined, 'linux', read);
+    try {
+      await expect(discover()).resolves.toMatchObject({
+        http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', kdeBypass: 'only'
+      });
+      delete kde.ReversedException;
+      await expect(discover()).rejects.toThrow('discovery failed');
+      kde.ReversedException = 'true';
+      gnome.mode = "'manual'";
+      const desktop = await discover();
+      expect(desktop).toMatchObject({ http_proxy: 'http://desktop.test:8080', no_proxy: 'local' });
+      expect(desktop.kdeBypass).toBeUndefined();
+      gnome.mode = "'none'";
+      vi.stubEnv('no_proxy', 'process.test');
+      const processOverride = await discoverSystemProxy(undefined, 'linux', read);
+      expect(processOverride.no_proxy).toBe('process.test');
+      expect(processOverride.kdeBypass).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('uses the available KDE 6 reader and ignores blank process overrides', async () => {
+    clearProxyEnvironment();
+    vi.stubEnv('http_proxy', '  ');
+    vi.stubEnv('no_proxy', ', ; ');
+    const settings: Record<string, string> = {
+      ProxyType: '1', httpProxy: 'proxy.test 3128', httpsProxy: '', NoProxyFor: 'internal.test', ReversedException: 'true'
+    };
+    const read = async (command: string, args: string[]) => command === 'kreadconfig6' ? settings[args.at(-1)!] : null;
+    try {
+      await expect(discoverSystemProxy(undefined, 'linux', read)).resolves.toMatchObject({
+        source: 'linux-system', http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', kdeBypass: 'only'
+      });
+      expect(process.env.no_proxy).toBe(', ; ');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([true, false])('reads the KDE mode and exception list from the same config (kioslaverc present: %s)', async (native) => {
+    clearProxyEnvironment();
+    const values: Record<string, string> = {
+      ProxyType: '1', httpProxy: 'proxy.test 3128', httpsProxy: '', NoProxyFor: 'internal.test', ReversedException: 'false'
+    };
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return null;
+      }
+      if (args.includes('kioslaverc') !== native) {
+        expect(args.at(-1)).toBe('ProxyType');
+
+        return '';
+      }
+
+      return values[args.at(-1)!];
+    };
+    try {
+      await expect(discoverSystemProxy(undefined, 'linux', read)).resolves.toMatchObject({
+        source: 'linux-system', http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', kdeBypass: 'exclude'
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('verifies a kioslaverc PAC missed by global discovery before returning it', async () => {
+    const discover = (change: boolean) => {
+      let reads = 0;
+
+      return discoverSystemProxy(undefined, 'linux', async (command, args) => {
+        if (command === 'gsettings') {
+          return "'none'";
+        }
+        expect(args).toContain('kioslaverc');
+        if (args.at(-1) === 'ProxyType') {
+          return '2';
+        }
+
+        return change && reads++ ? 'https://other.test/pac' : 'https://proxy.test/pac';
+      });
+    };
+    await expect(discover(false)).resolves.toMatchObject({ pacProvider: 'linux', pac_url: 'https://proxy.test/pac' });
+    await expect(discover(true)).rejects.toThrow('discovery failed');
+  });
+
+  it.each([true, false])('observes GNOME changes during final KDE validation (changed=%s)', async (change) => {
+    let checks = 0;
+    let changed = false;
+    const close = vi.fn();
+    const monitorGnome = vi.fn(() => ({ changed: () => changed, close }));
+    const settings: Record<string, string> = {
+      ProxyType: '1', httpProxy: 'proxy.test 3128', httpsProxy: '', NoProxyFor: 'internal.test', ReversedException: ''
+    };
+    const read = Object.assign(async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        checks++;
+
+        return "'none'";
+      }
+      if (checks === 3 && args.at(-1) === 'ReversedException') {
+        changed = change;
+      }
+
+      return settings[args.at(-1)!];
+    }, { monitorGnome });
+    const result = await confirmSystemProxyReplacement('linux', candidate, async () => candidate, read);
+    if (change) {
+      expect(result).toBeNull();
+    } else {
+      expect(result?.http_proxy).toBe('http://proxy.test:3128');
+    }
+    expect(monitorGnome).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('retains a stable GNOME PAC on cold lookup and rejects a change during discovery', async () => {
+    let reads = 0;
+    const read = async (_command: string, args: string[]) =>
+      args[2] === 'mode' ? "'auto'" : ++reads < 4 ? "'https://gnome.test/pac'" : "'https://other.test/pac'";
+    await expect(discoverSystemProxy(undefined, 'linux', read)).resolves.toMatchObject({
+      pac_url: 'https://gnome.test/pac', pacProvider: 'linux'
+    });
+    await expect(discoverSystemProxy(undefined, 'linux', read)).rejects.toThrow('discovery failed');
+  });
+
+  it.skipIf(process.platform === 'win32')('ignores a FIFO without blocking regular systemd proxy drop-ins', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'bruno-systemd-'));
+    try {
+      const directory = join(root, 'systemd/system.conf.d');
+      await mkdir(directory, { recursive: true });
+      childProcess.execFileSync('mkfifo', [join(directory, '10-pipe.conf')], { timeout: 2000 });
+      await writeFile(join(directory, '20-route.conf'), 'DefaultEnvironment=HTTP_PROXY=proxy.test:8080');
+      await expect(readLinuxFallback(root)).resolves.toMatchObject({ http_proxy: 'http://proxy.test:8080' });
+      await writeFile(join(root, 'environment'), 'http_proxy=env.test:8081');
+      await expect(readLinuxFallback(root)).resolves.toMatchObject({ http_proxy: 'http://env.test:8081' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('checks KDE when GNOME is absent or supplies no route', async () => {
@@ -591,7 +747,9 @@ describe('confirmed PAC removal', () => {
       return kdeValue(args.at(-1)!, mode, current);
     };
     const discover = async () => checked ? current : manual;
-    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(current);
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(
+      mode === '1' ? { ...current, kdeBypass: 'exclude' } : current
+    );
   });
 
   it('discovers a newly enabled KDE manual proxy even when the provisional route is empty', async () => {
@@ -606,7 +764,7 @@ describe('confirmed PAC removal', () => {
       return kdeValue(args.at(-1)!, '1', manual);
     };
     const discover = async () => enabled ? manual : candidate;
-    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(manual);
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual({ ...manual, kdeBypass: 'exclude' });
   });
 
   it('rejects a mixed observation when the PAC moves from KDE to GNOME', async () => {

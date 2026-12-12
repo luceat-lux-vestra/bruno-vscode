@@ -151,8 +151,14 @@ const connectSocks = async (
 
     if (options.secureEndpoint) {
       const { host: tlsHost, port: _port, path: _path, ...tlsOptions } = options;
+      const secureContext = tlsOptions.secureContext ?? tls.createSecureContext(tlsOptions);
+      signal.throwIfAborted();
+      if (deadline) {
+        remainingRequestTime(deadline);
+      }
       tunnel = tls.connect({
         ...tlsOptions,
+        secureContext,
         // Node uses host for certificate identity even without SNI.
         host: tlsHost,
         servername: net.isIP(tlsHost) ? '' : tlsOptions.servername ?? tlsHost,

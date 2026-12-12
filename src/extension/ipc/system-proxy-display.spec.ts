@@ -2,6 +2,21 @@ import { describe, expect, it } from 'vitest';
 import { toSystemProxyDisplay } from './system-proxy-display';
 
 describe('system proxy display payload', () => {
+  it.each(['wininet', 'winhttp'] as const)('shows only safe scheme-qualified patterns from %s', (windowsBypass) => {
+    const no_proxy = 'https://printer*,localhost,http://[::1]:8080';
+    expect(toSystemProxyDisplay({ windowsBypass, no_proxy }).no_proxy).toBe(no_proxy);
+    expect(toSystemProxyDisplay({ no_proxy }).no_proxy).toBeUndefined();
+    for (const unsafe of ['user:secret@host', 'host/123', 'host?key', 'host#part', 'user%40host']) {
+      expect(toSystemProxyDisplay({ windowsBypass, no_proxy: no_proxy + ',https://' + unsafe }).no_proxy).toBeUndefined();
+    }
+  });
+
+  it('keeps proxy-only lists distinct from bypass lists without disclosing unsafe entries', () => {
+    expect(toSystemProxyDisplay({ no_proxy: 'internal.test', kdeBypass: 'only' }))
+      .toMatchObject({ no_proxy: 'internal.test', reversedBypass: true });
+    expect(toSystemProxyDisplay({ no_proxy: 'user:secret@host', kdeBypass: 'only' }).no_proxy).toBeUndefined();
+  });
+
   it('reports invalid path, query and fragment without disclosing credentials or changing routing config', () => {
     const raw = 'http://user%40mail:secret@proxy.example:8080/path?token=abc#private';
     const config = { http_proxy: raw, https_proxy: raw, no_proxy: 'localhost,.internal' };

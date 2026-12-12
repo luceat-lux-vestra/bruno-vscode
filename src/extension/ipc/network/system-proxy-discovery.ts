@@ -1,8 +1,9 @@
 import { isIPv6 } from 'net';
 import childProcess from 'child_process';
-import { readFile, readdir } from 'fs/promises';
+import { constants } from 'fs';
+import { open, readdir } from 'fs/promises';
 import { join, win32 } from 'path';
-import { withLocalReadSlot } from './request-lifecycle';
+import { createRequestDeadline, waitForRequestRead, withLocalReadSlot } from './request-lifecycle';
 import type { SystemProxyConfig } from './proxy-utils';
 
 // Isolate the OS discovery boundary so route/cache tests can use a controlled
@@ -12,14 +13,37 @@ const { getSystemProxy } = require('@usebruno/requests') as {
 };
 
 // null = executable proven absent; undefined = unsuccessful lookup (including timeout).
-type ReadSetting = (command: string, args: string[]) => Promise<string | null | undefined>;
+type ReadSetting = {
+  (command: string, args: string[]): Promise<string | null | undefined>;
+  monitorGnome?: () => { changed: () => boolean; close: () => void };
+};
 const readSetting = (timeout: number): ReadSetting => (command, args) =>
   new Promise((resolve) => {
     childProcess.execFile(command, args, { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
       resolve(error ? (error.code === 'ENOENT' ? null : undefined) : stdout);
     });
   });
-const readNativeSetting = readSetting(1500);
+// A final poll of either desktop still leaves the other one unobserved.
+// Invalidate the candidate if GNOME changes during the last KDE reads.
+// A monitor that exits early also cannot vouch for the snapshot.
+const monitorGnome = () => {
+  const child = childProcess.spawn('gsettings', ['monitor', 'org.gnome.system.proxy'], {
+    stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, killSignal: 'SIGKILL'
+  });
+  let changed = false;
+  const invalidate = () => { changed = true; };
+  child.once('error', invalidate);
+  child.once('exit', invalidate);
+  child.stdout.on('data', invalidate);
+  child.stdout.on('error', invalidate);
+  child.stdout.once('end', invalidate);
+
+  return {
+    changed: () => changed || child.exitCode !== null || child.signalCode !== null,
+    close: () => { child.kill('SIGKILL'); }
+  };
+};
+const readNativeSetting = Object.assign(readSetting(1500), { monitorGnome });
 // Match the shared Windows discovery's per-command budget.
 const readWindowsCommand = readSetting(10_000);
 const readWindowsProxySetting: ReadSetting = async (command, args) => {
@@ -230,9 +254,11 @@ const confirmManualSettings = async (read: () => Promise<Array<string | null | u
   return initial.every((value, index) => value === confirmed[index]) ? initial : null;
 };
 
-// null means a PAC is still configured or its removal could not be verified.
-// An empty config allows the next provider to participate.
-const readGnomeReplacement = async (read: ReadSetting, linuxDetected: boolean): Promise<SystemProxyConfig | null> => {
+// A missing schema allows KDE to participate. A failed read cannot
+// establish the absence of a higher-priority proxy.
+const readGnomeSettings = async (
+  read: ReadSetting, linuxDetected: boolean, allowPac: boolean
+): Promise<(SystemProxyConfig & { inactive?: boolean }) | null> => {
   const schema = 'org.gnome.system.proxy';
   const get = (key: string, group = schema) => read('gsettings', ['get', group, key]);
   const rawMode = await get('mode');
@@ -246,12 +272,20 @@ const readGnomeReplacement = async (read: ReadSetting, linuxDetected: boolean): 
     return schemas === null || (typeof schemas === 'string' && !schemas.split(/\r?\n/).includes(schema)) ? {} : null;
   }
   if (mode === "'none'") {
-    return {};
+    return { inactive: true };
   }
   if (mode === "'auto'") {
-    const url = await get('autoconfig-url');
+    const url = (await get('autoconfig-url'))?.trim();
+    if (!url || !url.startsWith("'") || !url.endsWith("'") || (await get('mode'))?.trim() !== mode ||
+        (await get('autoconfig-url'))?.trim() !== url) {
+      return null;
+    }
+    const pac_url = url.slice(1, -1).trim();
+    if (!pac_url) {
+      return { inactive: true };
+    }
 
-    return typeof url === 'string' && /^'\s*'$/.test(url.trim()) && (await get('mode'))?.trim() === mode ? {} : null;
+    return allowPac ? { source: 'linux-system', pac_url, pacProvider: 'linux' } : null;
   }
   if (mode !== "'manual'") {
     return null;
@@ -281,33 +315,33 @@ const readGnomeReplacement = async (read: ReadSetting, linuxDetected: boolean): 
   // An environment-only fallback did not confirm the desktop provider.
   return http_proxy || https_proxy || linuxDetected
     ? { http_proxy, https_proxy, no_proxy: normalizeBypass(entries), source: 'linux-system' }
-    : {};
+    : { inactive: true };
 };
 
-const readKdeReplacementMode = async (read: ReadSetting): Promise<string | undefined> => {
-  const args = ['--group', 'Proxy Settings', '--key'];
-  const getMode = () => read('kreadconfig5', ['--default', '0', ...args, 'ProxyType']);
-  const mode = await getMode();
-  if (mode === null) {
-    return 'absent';
+// KIO stores the proxy group in kioslaverc. The shared resolver checks
+// global settings, which are still a fallback when KIO has no ProxyType.
+// Keep every key in a snapshot tied to the same configuration file.
+const readKdeSettings = async (read: ReadSetting) => {
+  let command = 'kreadconfig5';
+  const get = (file: string[], key: string, fallback = '') =>
+    read(command, [...file, '--default', fallback, '--group', 'Proxy Settings', '--key', key]);
+  const file = ['--file', 'kioslaverc'];
+  let native = await get(file, 'ProxyType');
+  if (native === null) {
+    command = 'kreadconfig6';
+    native = await get(file, 'ProxyType');
   }
-  if (mode && ['0', '1', '4'].includes(mode.trim())) {
-    return mode.trim();
-  }
-  if (mode?.trim() === '2') {
-    const url = await read('kreadconfig5', [...args, 'Proxy Config Script']);
+  const global = native?.trim() === '';
+  const mode = global ? await get([], 'ProxyType', '0') : native;
 
-    if (typeof url === 'string' && url.trim() === '' && (await getMode())?.trim() === '2') {
-      return '2';
-    }
-  }
-
-  return undefined;
+  return {
+    command, global,
+    mode: mode === null ? 'absent' : mode?.trim(),
+    get: (key: string) => get(global ? [] : file, key)
+  };
 };
 
-// The shared Linux resolver uses the same source label for desktop settings,
-// /etc/environment and systemd drop-ins. Independently read only the
-// non-desktop providers when confirming a replacement after PAC removal.
+// Match the pinned resolver's environment-file and systemd precedence.
 export const parseLinuxFallback = (content: string): SystemProxyConfig | null => {
   const variables: Record<string, string> = {};
   const assign = (key: string, value: string) => {
@@ -336,65 +370,120 @@ export const parseLinuxFallback = (content: string): SystemProxyConfig | null =>
     no_proxy: normalizeBypass(variables.no_proxy) } : null;
 };
 
-const readLinuxFallback = async (): Promise<SystemProxyConfig | null> => withLocalReadSlot(async () => {
-  const readOptional = async (path: string) => {
+// Opening a FIFO can block before an AbortSignal reaches readFile. Verify
+// and read the same non-blocking descriptor, keeping the reservation until
+// the underlying work settles even if the shared lookup has timed out.
+export const readLinuxFallback = (root = '/etc'): Promise<SystemProxyConfig | null> =>
+  waitForRequestRead((signal) => withLocalReadSlot(async () => {
+    let remaining = 1024 * 1024;
+    const readOptional = async (path: string) => {
+      signal.throwIfAborted();
+      try {
+        const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+        try {
+          const stat = await file.stat();
+          if (!stat.isFile()) {
+            return '';
+          }
+          if (stat.size > remaining) {
+            throw new Error('Linux proxy configuration exceeds the read limit');
+          }
+          // Limit growth between stat and read, including zero-size virtual files.
+          const buffer = Buffer.allocUnsafe(stat.size + 1);
+          let size = 0;
+          while (size < buffer.length) {
+            signal.throwIfAborted();
+            const { bytesRead } = await file.read(buffer, size, buffer.length - size, null);
+            if (!bytesRead) {
+              break;
+            }
+            size += bytesRead;
+          }
+          if (size !== stat.size) {
+            throw new Error('Linux proxy configuration changed during discovery');
+          }
+          remaining -= size;
+
+          return buffer.toString('utf8', 0, size);
+        } finally {
+          await file.close();
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw error;
+        }
+        return '';
+      }
+    };
+    const environment = parseLinuxFallback(await readOptional(join(root, 'environment')));
+    if (environment) {
+      return environment;
+    }
+    signal.throwIfAborted();
+    const directory = join(root, 'systemd/system.conf.d');
+    let files: string[];
     try {
-      return await readFile(path, 'utf8');
+      files = await readdir(directory);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw error;
       }
-      return '';
+      return null;
     }
+    const content: string[] = [];
+    for (const file of files.filter((name) => name.endsWith('.conf')).sort()) {
+      content.push(await readOptional(join(directory, file)));
+    }
+
+    return parseLinuxFallback(content.join('\n'));
+  }), undefined, createRequestDeadline(5000));
+
+const linuxEnvironment = () => {
+  const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
+  const endpoint = (...values: Array<string | undefined>) => normalizeProxyUrl(values.map((value) => value?.trim()).find(Boolean));
+
+  return {
+    http: endpoint(http_proxy, HTTP_PROXY, all_proxy, ALL_PROXY),
+    https: endpoint(https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY),
+    bypass: normalizeBypass(no_proxy) || normalizeBypass(NO_PROXY)
   };
-  const environment = parseLinuxFallback(await readOptional('/etc/environment'));
-  if (environment) {
-    return environment;
-  }
-  const directory = '/etc/systemd/system.conf.d';
-  let files: string[];
-  try {
-    files = await readdir(directory);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error;
-    }
-    return null;
-  }
-  let content = '';
-  for (const file of files.filter((name) => name.endsWith('.conf'))) {
-    content += await readOptional(join(directory, file)) + '\n';
-  }
+};
 
-  return parseLinuxFallback(content);
-});
+type LinuxConfirmation = {
+  candidate: SystemProxyConfig;
+  rediscover: () => Promise<SystemProxyConfig>;
+};
 
-export const confirmSystemProxyReplacement = async (
-  provider: PacProvider, candidate: SystemProxyConfig, rediscover: () => Promise<SystemProxyConfig>,
-  read: ReadSetting = readNativeSetting,
-  readFallback: () => Promise<SystemProxyConfig | null> = readLinuxFallback
+const readLinuxSettings = async (
+  read: ReadSetting, readFallback: () => Promise<SystemProxyConfig | null>, confirmation?: LinuxConfirmation
 ): Promise<SystemProxyConfig | null> => {
-  if (provider === 'wininet') {
-    // A successful discovery already checked AutoConfigURL in the same
-    // registry read as the route. Retry a failed read once, using its route.
-    const unverified = (config: SystemProxyConfig) => config.discoveryError && !config.winInetVerified;
-    const current = unverified(candidate) ? await rediscover() : candidate;
-
-    return unverified(current) ? null : current;
-  }
-  if (provider !== 'linux') {
-    return provider === 'macos' && candidate.source?.startsWith('macos-system') ? candidate : null;
-  }
-  const before = await readGnomeReplacement(read, candidate.source?.startsWith('linux-system') === true);
+  const before = await readGnomeSettings(read, !confirmation || !!confirmation.candidate.source?.startsWith('linux-system'), !confirmation);
   if (!before || before.source) {
     return before;
   }
-  // Read the replacement after the mode check, including when a formerly
-  // empty KDE configuration has just switched to manual.
-  const kdeMode = await readKdeReplacementMode(read);
-  const get = (key: string) => read('kreadconfig5', ['--default', '', '--group', 'Proxy Settings', '--key', key]);
-  const readManual = () => Promise.all([get('httpProxy'), get('httpsProxy'), get('NoProxyFor'), get('ReversedException')]);
-  const manual = kdeMode === '1' ? await readManual() : undefined;
+  const monitor = before.inactive ? read.monitorGnome?.() : undefined;
+  try {
+    const current = await readLowerPrioritySettings(read, readFallback, confirmation);
+
+    return monitor?.changed() ? null : current;
+  } finally {
+    monitor?.close();
+  }
+};
+
+const readLowerPrioritySettings = async (
+  read: ReadSetting, readFallback: () => Promise<SystemProxyConfig | null>, confirmation?: LinuxConfirmation
+): Promise<SystemProxyConfig | null> => {
+  const kde = await readKdeSettings(read);
+  if (!kde.mode || !['absent', '0', '1', '2', '3', '4'].includes(kde.mode) || (confirmation && kde.mode === '3')) {
+    return null;
+  }
+  const pac = kde.mode === '2' ? (await kde.get('Proxy Config Script'))?.trim() : '';
+  if (pac === undefined || (pac && confirmation)) {
+    return null;
+  }
+  const readManual = () => Promise.all(['httpProxy', 'httpsProxy', 'NoProxyFor', 'ReversedException'].map(kde.get));
+  const manual = kde.mode === '1' ? await readManual() : undefined;
   const kdeUnchanged = async (): Promise<boolean> => {
     if (manual) {
       const confirmed = await readManual();
@@ -403,27 +492,24 @@ export const confirmSystemProxyReplacement = async (
       }
     }
 
-    return !!kdeMode && kdeMode === await readKdeReplacementMode(read);
+    const confirmed = await readKdeSettings(read);
+
+    return confirmed.command === kde.command && confirmed.mode === kde.mode && confirmed.global === kde.global &&
+      (kde.mode !== '2' || (await confirmed.get('Proxy Config Script'))?.trim() === pac);
   };
-  // The shared resolver captures and overlays process variables before
-  // discovery. Compare the independently verified fallback on that basis.
-  const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
-  const override = {
-    http: normalizeProxyUrl([http_proxy, HTTP_PROXY, all_proxy, ALL_PROXY].map((value) => value?.trim()).find(Boolean)),
-    https: normalizeProxyUrl([https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY].map((value) => value?.trim()).find(Boolean)),
-    bypass: [no_proxy, NO_PROXY].map(normalizeBypass).find(Boolean)
-  };
-  const replacement: SystemProxyConfig = manual ? { source: 'linux-system' } : await rediscover();
-  if (replacement.pac_url) {
+  const override = linuxEnvironment();
+  const replacement: SystemProxyConfig = pac ? { source: 'linux-system', pac_url: pac, pacProvider: 'linux' }
+    : manual ? { source: 'linux-system' }
+    : confirmation ? await confirmation.rediscover() : await readFallback() || { source: 'environment' };
+  if (replacement.pac_url && !pac) {
     return replacement;
   }
-  // Neither desktop offers an atomic cross-provider snapshot. Check two
-  // overlapping intervals, rejecting changes in either direction.
-  const after = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
+  const checkGnome = () => readGnomeSettings(read, !confirmation || !!replacement.source?.startsWith('linux-system'), !confirmation);
+  const after = await checkGnome();
   if (!after || after.source) {
     return after;
   }
-  if (!manual && replacement.source?.startsWith('linux-system')) {
+  if (confirmation && !manual && replacement.source?.startsWith('linux-system')) {
     // A nonmanual desktop cannot authenticate a desktop endpoint. Accept
     // only a matching independently read environment-file/systemd route.
     const fallback = await readFallback();
@@ -437,7 +523,7 @@ export const confirmSystemProxyReplacement = async (
   if (!await kdeUnchanged()) {
     return null;
   }
-  const finalGnome = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
+  const finalGnome = await checkGnome();
   if (!finalGnome || finalGnome.source) {
     return finalGnome;
   }
@@ -458,11 +544,54 @@ export const confirmSystemProxyReplacement = async (
     http_proxy: linuxEndpoint(http),
     https_proxy: linuxEndpoint(https),
     no_proxy: normalizeBypass(bypass),
-    ...(['1', 'true', 'yes', 'on'].includes(flag) && { reversedBypass: true })
+    kdeBypass: ['1', 'true', 'yes', 'on'].includes(flag) ? 'only' : 'exclude'
   };
 };
 
-export const discoverSystemProxy = (resolve = getSystemProxy, platform = process.platform): Promise<SystemProxyConfig> => {
+export const confirmSystemProxyReplacement = async (
+  provider: PacProvider, candidate: SystemProxyConfig, rediscover: () => Promise<SystemProxyConfig>,
+  read: ReadSetting = readNativeSetting,
+  readFallback: () => Promise<SystemProxyConfig | null> = readLinuxFallback
+): Promise<SystemProxyConfig | null> => {
+  if (provider === 'wininet') {
+    // A successful discovery already checked AutoConfigURL in the same
+    // registry read as the route. Retry a failed read once, using its route.
+    const unverified = (config: SystemProxyConfig) => config.discoveryError && !config.winInetVerified;
+    const current = unverified(candidate) ? await rediscover() : candidate;
+
+    return unverified(current) ? null : current;
+  }
+  if (provider !== 'linux') {
+    return provider === 'macos' && candidate.source?.startsWith('macos-system') ? candidate : null;
+  }
+  return readLinuxSettings(read, readFallback, { candidate, rediscover });
+};
+
+export const discoverSystemProxy = (
+  resolve = getSystemProxy, platform = process.platform, read: ReadSetting = readNativeSetting
+): Promise<SystemProxyConfig> => {
+  if (platform === 'linux') {
+    // The shared Linux lookup drops ReversedException and opens systemd
+    // entries without O_NONBLOCK. Use the same native readers on cold
+    // start, cache refresh and verification of a removed PAC.
+    const { http, https, bypass } = linuxEnvironment();
+
+    return readLinuxSettings(read, readLinuxFallback).then((current) => {
+      if (!current) {
+        throw new Error('System proxy discovery failed; retry to refresh desktop settings');
+      }
+
+      return {
+        ...current,
+        source: current.source === 'environment' || !(http || https) ? current.source : 'linux-system + environment',
+        http_proxy: http || current.http_proxy,
+        https_proxy: https || current.https_proxy,
+        no_proxy: bypass || current.no_proxy,
+        kdeBypass: bypass ? undefined : current.kdeBypass
+      };
+    });
+  }
+
   const saved = new Map<string, string>();
   try {
     for (const key of Object.keys(process.env)) {
@@ -488,14 +617,9 @@ export const discoverSystemProxy = (resolve = getSystemProxy, platform = process
 
     return resolve().then((system) => {
       if (system.pac_url) {
-        const pacProvider: PacProvider = platform === 'linux' && system.source?.startsWith('linux-system') ? 'linux'
-          : platform === 'darwin' && system.source?.startsWith('macos-system') ? 'macos' : 'unknown';
+        const pacProvider: PacProvider = platform === 'darwin' && system.source?.startsWith('macos-system') ? 'macos' : 'unknown';
 
         return { ...system, pacProvider };
-      }
-
-      if (platform === 'linux' && system.source?.startsWith('linux-system')) {
-        return { ...system, http_proxy: linuxEndpoint(system.http_proxy), https_proxy: linuxEndpoint(system.https_proxy) };
       }
 
       // The pinned macOS resolver reports macos-system even for an empty

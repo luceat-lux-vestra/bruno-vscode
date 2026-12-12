@@ -16,13 +16,26 @@ const displayEndpoint = (value?: string | null): string | undefined => {
   return url.protocol + '//' + url.host;
 };
 
+const displayBypass = ({ no_proxy, windowsBypass }: SystemProxyConfig): string | undefined => {
+  // Windows can qualify a host pattern with a scheme. Accept that syntax
+  // only on native lists and never disclose userinfo, paths or queries.
+  const unsafe = no_proxy?.split(/[,;\s]+/).some((entry) => {
+    if (windowsBypass && /^https?:\/\/(?:[a-z0-9_.*-]+|\[[0-9a-f:.]+\])(?::\d+)?$/i.test(entry)) {
+      return false;
+    }
+
+    return /[@?#%\\=]|\/(?!\d{1,3}$)/.test(entry);
+  });
+
+  return unsafe ? undefined : no_proxy ?? undefined;
+};
+
 export const toSystemProxyDisplay = (config: SystemProxyConfig): SystemProxyEnvVariables => ({
   http_proxy: displayEndpoint(config.http_proxy),
   https_proxy: displayEndpoint(config.https_proxy),
-  // Bypass settings are free-form. Hide the whole list if a malformed
-  // entry may include userinfo, a URL, a query, or encoded credentials.
-  no_proxy: config.no_proxy && /[@?#%\\=]|\/(?!\d{1,3}(?:[,;\s]|$))/.test(config.no_proxy) ? undefined : config.no_proxy ?? undefined,
+  no_proxy: displayBypass(config),
   pacConfigured: Boolean(config.pac_url?.trim()),
+  ...(config.kdeBypass === 'only' && { reversedBypass: true }),
   // Environment-only results are ambiguous, not confirmed lookup failures.
   ...(config.discoveryError && { discoveryError: true })
 });

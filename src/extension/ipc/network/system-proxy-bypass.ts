@@ -133,7 +133,8 @@ const splitHostPort = (entry: string): { host: string; port?: number } | undefin
  * passed to this request, never mutate process.env or perform DNS lookups.
  * Manual proxy matching and PAC evaluation remain in the shared package.
  */
-export const matchesSystemBypass = (target: URL, bypass?: string | null, windowsBypass?: 'wininet' | 'winhttp'): boolean => {
+export const matchesSystemBypass = (target: URL, bypass?: string | null, provider?: 'wininet' | 'winhttp' | 'kde'): boolean => {
+  const windowsBypass = provider === 'wininet' || provider === 'winhttp';
   const host = normalizeHost(target.hostname);
   if (!host) {
     return false;
@@ -141,7 +142,7 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
   const port = target.port ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80);
 
   const entries = (bypass || '').split(/[,;\s]+/);
-  if (windowsBypass === 'wininet' && ['localhost', 'loopback', '127.0.0.1', '::1'].includes(host) &&
+  if (provider === 'wininet' && ['localhost', 'loopback', '127.0.0.1', '::1'].includes(host) &&
       !entries.some((entry) => entry.toLowerCase() === '<-loopback>')) {
     return true;
   }
@@ -162,8 +163,8 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
     if (entry === '*') {
       return true;
     }
-    // Native Windows simple-hostname exclusion; NO_PROXY has no such token.
-    if (windowsBypass && entry.toLowerCase() === '<local>') {
+    // Native Windows and KDE lists recognize simple hostnames.
+    if (provider && entry.toLowerCase() === '<local>') {
       return !net.isIP(host) && !target.hostname.includes('.');
     }
     // Invalid CIDR entries must not fall through to hostname matching.
@@ -206,7 +207,7 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
       // without broadening dotted suffix rules or shorthand numeric patterns.
       const literal = trimTrailingDots(pattern.toLowerCase());
       const loopbackPattern = literal.includes(':') ? normalizeAddress(literal)?.address : literal;
-      if (!windowsBypass && !dotted && isLoopback(host) && loopbackPattern && isLoopback(loopbackPattern)) {
+      if (!provider && !dotted && isLoopback(host) && loopbackPattern && isLoopback(loopbackPattern)) {
         return true;
       }
       // A suffix is a text pattern, not an IP address: e.g. *.0.0.1
@@ -224,6 +225,12 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
     }
     const normalized = normalizeHost(pattern);
 
-    return Boolean(normalized && (host === normalized || (!windowsBypass && isLoopback(host) && isLoopback(normalized))));
+    // KIO matches a bare domain at a label boundary, including subdomains.
+    if (provider === 'kde') {
+      return Boolean(normalized && (host === normalized ||
+        (!net.isIP(host) && !net.isIP(normalized) && host.endsWith('.' + normalized))));
+    }
+
+    return Boolean(normalized && (host === normalized || (!provider && isLoopback(host) && isLoopback(normalized))));
   });
 };
