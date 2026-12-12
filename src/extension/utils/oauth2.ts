@@ -35,6 +35,45 @@ interface TokenRequestConfig {
 }
 
 
+type CredentialKey = Pick<OAuth2TokenResult, 'collectionUid' | 'url' | 'credentialsId'>;
+type PendingGrant = CredentialKey & { superseded: boolean };
+type GrantOptions = {
+  request: Record<string, unknown>;
+  collectionUid: string;
+  forceFetch?: boolean;
+  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
+};
+
+// Keep mutation state only for active exchanges. Explicit clears supersede
+// pending grants even if invalid_grant already removed the entry. Internal
+// expiry/invalidation clears use the store directly to allow their fallback.
+const pendingGrants = new Set<PendingGrant>();
+const trackGrant = (
+  run: (options: GrantOptions, pending: PendingGrant) => Promise<OAuth2TokenResult>,
+  urlField: 'accessTokenUrl' | 'authorizationUrl' = 'accessTokenUrl'
+) => async (options: GrantOptions): Promise<OAuth2TokenResult> => {
+  const oauth = options.request.oauth2 as OAuth2 | undefined;
+  const pending = {
+    collectionUid: options.collectionUid, url: oauth?.[urlField] || '',
+    credentialsId: oauth?.credentialsId || 'default', superseded: false
+  };
+  pendingGrants.add(pending);
+  try {
+    return await run(options, pending);
+  } finally {
+    pendingGrants.delete(pending);
+  }
+};
+
+const supersedeGrants = (collectionUid: string, url: string | undefined, credentialsId: string) => {
+  for (const grant of pendingGrants) {
+    if (grant.collectionUid === collectionUid && grant.credentialsId === credentialsId &&
+        (url === undefined || grant.url === url)) {
+      grant.superseded = true;
+    }
+  }
+};
+
 export const persistOauth2Credentials = ({ collectionUid, url, credentials, credentialsId }: {
   collectionUid: string;
   url: string;
@@ -46,6 +85,7 @@ export const persistOauth2Credentials = ({ collectionUid, url, credentials, cred
     ...credentials,
     created_at: Date.now()
   };
+  supersedeGrants(collectionUid, url, credentialsId);
   oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId });
 };
 
@@ -54,6 +94,7 @@ export const clearOauth2Credentials = ({ collectionUid, url, credentialsId }: {
   url?: string;
   credentialsId: string;
 }): void => {
+  supersedeGrants(collectionUid, url, credentialsId);
   oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId });
 };
 
@@ -309,7 +350,16 @@ const applyClientCredentialsToData = (
 };
 
 
-type CredentialKey = Pick<OAuth2TokenResult, 'collectionUid' | 'url' | 'credentialsId'>;
+// Reuse a valid winner for concurrent requests. Keep the completed HTTP
+// exchange in the initiating timeline without publishing its stale token.
+const supersededGrant = (
+  key: CredentialKey, debugInfo: OAuth2TokenResult['debugInfo'], current = getStoredOauth2Credentials(key)
+): OAuth2TokenResult => {
+  const credentials = current && !isTokenExpired(current) ? current : null;
+
+  return { ...key, credentials, credentialsRetained: true, debugInfo,
+    ...(!credentials && { error: 'OAuth2 credentials changed during token exchange' }) };
+};
 
 // A refresh or fallback can overlap a manual token acquisition. A failed
 // exchange can only invalidate the version it originally attempted to use.
@@ -378,14 +428,14 @@ const resolveStoredCredentials = async ({
       }
     } else if (autoRefreshToken && !storedCredentials.refresh_token) {
       if (autoFetchToken) {
-        clearOauth2Credentials({ collectionUid, url, credentialsId });
+        oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId });
 
         return { shouldFetch: true, invalidated: storedCredentials };
       }
 
       return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
     } else if (!autoRefreshToken && autoFetchToken) {
-      clearOauth2Credentials({ collectionUid, url, credentialsId });
+      oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId });
 
       return { shouldFetch: true, invalidated: storedCredentials };
     }
@@ -413,14 +463,22 @@ const tokenError = (code: unknown, fallback: string): string =>
 // persistence rules. Refresh handles invalid_grant separately.
 const exchangeToken = async (
   requestConfig: TokenRequestConfig, resolveSettings: ResolveCertsAndProxyConfig | undefined,
+  pending: PendingGrant,
   { collectionUid, url, credentialsId, invalidated, debugInfo = { data: [] } }: CredentialKey & {
     invalidated?: Record<string, unknown>;
     debugInfo?: OAuth2TokenResult['debugInfo'];
   }
 ): Promise<OAuth2TokenResult> => {
+  const key = { collectionUid, url, credentialsId };
+  if (pending.superseded) {
+    return supersededGrant(key, debugInfo);
+  }
   const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings);
   debugInfo.data.push(requestDetails);
-  const result = { collectionUid, url, credentialsId, debugInfo };
+  if (pending.superseded) {
+    return supersededGrant(key, debugInfo);
+  }
+  const result = { ...key, debugInfo };
   if (!credentials?.access_token || credentials.error) {
     const error = tokenError(credentials?.error, 'OAuth2 token exchange failed');
     const credentialsRetained = !invalidated || credentialsReplaced(result, invalidated);
@@ -432,12 +490,7 @@ const exchangeToken = async (
   return { ...result, credentials };
 };
 
-export const getOAuth2TokenUsingClientCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
-  request: Record<string, unknown>;
-  collectionUid: string;
-  forceFetch?: boolean;
-  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
-}): Promise<OAuth2TokenResult> => {
+export const getOAuth2TokenUsingClientCredentials = trackGrant(async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }, pending) => {
   const oAuth = (request.oauth2 || {}) as OAuth2;
   const {
     clientId,
@@ -481,17 +534,12 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   }
   requestConfig.data = qs.stringify(data);
 
-  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, pending, {
     collectionUid, url, credentialsId: credentialsId || 'default', invalidated: resolved.invalidated, debugInfo: resolved.debugInfo
   });
-};
+});
 
-export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
-  request: Record<string, unknown>;
-  collectionUid: string;
-  forceFetch?: boolean;
-  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
-}): Promise<OAuth2TokenResult> => {
+export const getOAuth2TokenUsingPasswordCredentials = trackGrant(async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }, pending) => {
   const oAuth = (request.oauth2 || {}) as OAuth2;
   const {
     username,
@@ -547,18 +595,13 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   }
   requestConfig.data = qs.stringify(data);
 
-  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, pending, {
     collectionUid, url, credentialsId: credentialsId || 'default', invalidated: resolved.invalidated, debugInfo: resolved.debugInfo
   });
-};
+});
 
 
-export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
-  request: Record<string, unknown>;
-  collectionUid: string;
-  forceFetch?: boolean;
-  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
-}): Promise<OAuth2TokenResult> => {
+export const getOAuth2TokenUsingAuthorizationCode = trackGrant(async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }, pending) => {
   const oAuth = (request.oauth2 || {}) as OAuth2;
   const {
     clientId,
@@ -596,6 +639,9 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   });
   if (!resolved.shouldFetch && resolved.result) return resolved.result;
 
+  if (pending.superseded) {
+    return supersededGrant({ collectionUid, url, credentialsId: credentialsId || 'default' }, resolved.debugInfo);
+  }
   // Generate PKCE values
   let codeVerifier: string | undefined;
   let codeChallenge: string | undefined;
@@ -653,17 +699,13 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   }
   requestConfig.data = qs.stringify(data);
 
-  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, pending, {
     collectionUid, url, credentialsId: credentialsId || 'default', invalidated: resolved.invalidated, debugInfo
   });
-};
+});
 
 
-export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid, forceFetch = false }: {
-  request: Record<string, unknown>;
-  collectionUid: string;
-  forceFetch?: boolean;
-}): Promise<OAuth2TokenResult> => {
+export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, collectionUid, forceFetch = false }, pending) => {
   const oAuth = (request.oauth2 || {}) as OAuth2;
   const {
     authorizationUrl,
@@ -692,7 +734,7 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
       }
       // Expired — implicit flow has no refresh tokens
       if (autoFetchToken) {
-        clearOauth2Credentials({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' });
+        oauth2Store.clearCredentialsForCollection({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' });
         invalidated = stored;
       } else {
         return { collectionUid, url: authorizationUrl, credentials: stored, credentialsId: credentialsId || 'default' };
@@ -712,6 +754,9 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
     additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined
   });
 
+  if (pending.superseded) {
+    return supersededGrant({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' }, undefined);
+  }
   if (!authResult.implicitTokens?.access_token) {
     const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
     const credentialsRetained = !invalidated || credentialsReplaced(key, invalidated);
@@ -730,7 +775,7 @@ export const getOAuth2TokenUsingImplicitGrant = async ({ request, collectionUid,
 
   persistOauth2Credentials({ collectionUid, url: authorizationUrl, credentials, credentialsId: credentialsId || 'default' });
   return { collectionUid, url: authorizationUrl, credentials, credentialsId: credentialsId || 'default' };
-};
+}, 'authorizationUrl');
 
 
 export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCertsAndProxyConfig }: {
@@ -751,7 +796,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
   const credentials = getStoredOauth2Credentials(key);
   if (!credentials?.refresh_token) {
-    clearOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
+    oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId: credentialsId || 'default' });
 
     return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: false };
   }
@@ -782,15 +827,14 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   // Block auto-fetch too, or it could immediately recreate the cleared key.
   const current = getStoredOauth2Credentials(key);
   if (!current || !sameCredentials(current, credentials)) {
-    return { ...key, credentials: null, superseded: true, credentialsRetained: true,
-      error: 'OAuth2 credentials changed during refresh' };
+    return { ...supersededGrant(key, debugInfo, current), superseded: true };
   }
   if (!newCredentials?.access_token || newCredentials.error) {
     // A failed exchange (including timeout) does not establish that the
     // stored refresh token is invalid. Only invalid_grant confirms that.
     const credentialsRetained = newCredentials?.error !== 'invalid_grant';
     if (!credentialsRetained) {
-      clearOauth2Credentials(key);
+      oauth2Store.clearCredentialsForCollection(key);
     }
 
     return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained,

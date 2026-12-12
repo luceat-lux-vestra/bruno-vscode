@@ -12,6 +12,8 @@ import {
   getOAuth2TokenUsingClientCredentials,
   getOAuth2TokenUsingPasswordCredentials,
   refreshOauth2Token,
+  clearOauth2Credentials,
+  persistOauth2Credentials,
   oauth2Store
 } from './oauth2';
 
@@ -937,7 +939,9 @@ describe('OAuth2 refresh credential lifecycle', () => {
       });
       expect(clear).toHaveBeenCalledTimes(phase === 'refresh' ? 0 : 1);
       if (phase === 'refresh') {
-        expect(result).toMatchObject({ credentials: null, credentialsRetained: true, error: 'OAuth2 credentials changed during refresh' });
+        expect(result).toMatchObject({ credentials: newer, credentialsRetained: true });
+        expect(result.error).toBeUndefined();
+        expect(result.debugInfo?.data).toMatchObject([{ response: { status: 400, data: { error: 'invalid_grant' } } }]);
 
         return;
       }
@@ -972,13 +976,99 @@ describe('OAuth2 refresh credential lifecycle', () => {
           request: { oauth2: { accessTokenUrl: 'https://token.test', refreshTokenUrl: 'https://refresh.test',
             clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
         });
-        expect(result).toMatchObject({ url: 'https://token.test', credentials: null, credentialsRetained: true });
+        expect(result).toMatchObject({ url: 'https://token.test', credentials: current, credentialsRetained: true });
+        expect(result.debugInfo?.data).toMatchObject([{ request: { url: 'https://refresh.test' }, response: { status: 200 } }]);
         expect(exchange).toHaveBeenCalledOnce();
         expect(update).not.toHaveBeenCalled();
       } finally {
         axios.defaults.adapter = originalAdapter;
         read.mockRestore();
         update.mockRestore();
+      }
+    });
+
+  test('both parallel requests use the first successfully refreshed token', async () => {
+    let stored: Record<string, unknown> = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+    const originalAdapter = axios.defaults.adapter;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
+    let finishSecond!: () => void;
+    const saved = new Promise<void>((resolve) => { finishSecond = resolve; });
+    const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
+      stored = credentials!;
+      finishSecond();
+      return undefined;
+    });
+    let calls = 0;
+    try {
+      axios.defaults.adapter = async (config) => {
+        const first = ++calls === 1;
+        if (!first) await saved;
+        return createMockAdapter({ access_token: first ? 'winner' : 'late' }).adapter(config);
+      };
+      const send = () => getOAuth2TokenUsingClientCredentials({
+        collectionUid: 'parallel',
+        request: { oauth2: { accessTokenUrl: 'https://token.test', clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
+      });
+      const results = await Promise.all([send(), send()]);
+      expect(calls).toBe(2);
+      expect(write).toHaveBeenCalledOnce();
+      for (const result of results) {
+        expect(result.credentials?.access_token).toBe('winner');
+        expect(result.debugInfo?.data).toMatchObject([{ response: { status: 200 } }]);
+      }
+    } finally {
+      finishSecond();
+      axios.defaults.adapter = originalAdapter;
+      read.mockRestore();
+      write.mockRestore();
+    }
+  });
+
+  test.each(['clear', 'clear-all-urls', 'replace', 'unrelated'] as const)(
+    'respects %s during fallback even after invalid_grant removed the original key', async (mutation) => {
+      const key = { collectionUid: 'fallback', url: 'https://token.test', credentialsId: 'account' };
+      let stored: Record<string, unknown> | null = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+      const originalAdapter = axios.defaults.adapter;
+      const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
+      const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
+        stored = null;
+        return undefined;
+      });
+      const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
+        stored = credentials ?? null;
+        return undefined;
+      });
+      try {
+        axios.defaults.adapter = async (config) => {
+          if (String(config.data).includes('grant_type=refresh_token')) {
+            const response = { status: 400, statusText: 'Bad Request', headers: {}, config,
+              data: Buffer.from(JSON.stringify({ error: 'invalid_grant' })) };
+            throw new AxiosError('expired', AxiosError.ERR_BAD_REQUEST, config, undefined, response);
+          }
+          expect(stored).toBeNull();
+          if (mutation === 'replace') {
+            persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
+          } else {
+            clearOauth2Credentials({ ...key, url: mutation === 'clear-all-urls' ? undefined :
+              mutation === 'unrelated' ? 'https://other.test' : key.url });
+          }
+          return createMockAdapter({ access_token: 'fallback' }).adapter(config);
+        };
+        const result = await getOAuth2TokenUsingClientCredentials({
+          collectionUid: key.collectionUid,
+          request: { oauth2: { accessTokenUrl: key.url, credentialsId: key.credentialsId, clientId: 'id',
+            autoRefreshToken: true, autoFetchToken: true } }
+        });
+        expect(result.debugInfo?.data).toMatchObject([{ response: { status: 400 } }, { response: { status: 200 } }]);
+        const expected = mutation === 'replace' ? 'newer' : mutation === 'unrelated' ? 'fallback' : undefined;
+        expect(result.credentials?.access_token).toBe(expected);
+        expect(stored?.access_token).toBe(expected);
+        expect(write).toHaveBeenCalledTimes(expected ? 1 : 0);
+      } finally {
+        axios.defaults.adapter = originalAdapter;
+        read.mockRestore();
+        clear.mockRestore();
+        write.mockRestore();
       }
     });
 
