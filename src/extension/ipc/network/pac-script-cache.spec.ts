@@ -5,7 +5,7 @@ import dns from 'dns';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { proxyTestTls } from './proxy-test-tls.fixture';
-import { getPacScript, MAX_PAC_SCRIPT_BYTES, PacLoaderBusyError } from './pac-script-cache';
+import { getPacScript, invalidatePacScript, MAX_PAC_SCRIPT_BYTES, PacLoaderBusyError } from './pac-script-cache';
 import { resolveProxyRoute } from './proxy-utils';
 import { mkdtemp, rm, writeFile } from 'fs/promises';
 import * as fsPromises from 'fs/promises';
@@ -25,6 +25,29 @@ vi.mock('fs/promises', async (importOriginal) => {
 });
 
 describe('PAC download cache', () => {
+  it('shares local PAC entries across TLS policies and invalidates them together', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-trust-'));
+    const file = join(directory, 'proxy.pac');
+    const source = pathToFileURL(file).href;
+    try {
+      await writeFile(file, 'invalid PAC');
+      const first = getPacScript(source, { rejectUnauthorized: true });
+      const second = getPacScript(source, { rejectUnauthorized: false });
+      expect(second).toBe(first);
+      expect(await first).toBe('invalid PAC');
+
+      invalidatePacScript(first);
+      const repaired = 'function FindProxyForURL() { return "DIRECT"; }';
+      await writeFile(file, repaired);
+      const retry = getPacScript(source, { rejectUnauthorized: false });
+      expect(retry).not.toBe(first);
+      expect(getPacScript(source, { rejectUnauthorized: true })).toBe(retry);
+      expect(await retry).toBe(repaired);
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  });
+
   it('deduplicates concurrent downloads, expires using monotonic time and retries failures', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
     const get = vi.spyOn(axios, 'get').mockResolvedValueOnce({ status: 200, data: Readable.from(['first']) })

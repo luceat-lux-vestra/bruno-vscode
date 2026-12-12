@@ -146,7 +146,17 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   };
   // Include trust settings even for HTTP sources (redirects may reach HTTPS).
   // Hash the key so credentials in a PAC URL are not retained in cache keys.
-  const key = createHash('sha256').update(JSON.stringify([source, trust])).digest('hex');
+  let identity: unknown = ['remote', source, trust];
+  try {
+    const url = new URL(source);
+    if (url.protocol === 'file:') {
+      // Local bytes do not depend on TLS policy. Use the same identity as the native read reservation.
+      identity = ['file', fileURLToPath(url)];
+    }
+  } catch {
+    // Invalid URLs retain the ordinary download-failure handling.
+  }
+  const key = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   const now = monotonicNow();
   // A cached promise may still be pending when its native read's budget has
   // elapsed (before the deadline timer or eviction continuation runs).
