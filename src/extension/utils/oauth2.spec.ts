@@ -895,6 +895,41 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   );
 
+  test.each(['refresh', 'fallback'])('a newer credential survives invalid_grant and a failed fallback during %s', async (phase) => {
+    const previous = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+    const newer = { access_token: 'new', refresh_token: 'replacement', created_at: 2 };
+    const originalAdapter = axios.defaults.adapter;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    try {
+      axios.defaults.adapter = async (config) => {
+        const refresh = String(config.data).includes('grant_type=refresh_token');
+        if (refresh === (phase === 'refresh')) {
+          read.mockReturnValue(newer);
+        }
+        const response = {
+          status: 400, statusText: 'Bad Request', headers: {}, config,
+          data: Buffer.from(JSON.stringify({ error: refresh ? 'invalid_grant' : 'invalid_request' }))
+        };
+        throw new AxiosError('token exchange failed', AxiosError.ERR_BAD_REQUEST, config, undefined, response);
+      };
+      const result = await getOAuth2TokenUsingClientCredentials({
+        collectionUid: 'overlap',
+        request: { oauth2: { accessTokenUrl: 'https://auth.example.com/token', clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
+      });
+      expect(clear).toHaveBeenCalledTimes(phase === 'refresh' ? 0 : 1);
+      expect(result).toMatchObject({ credentials: null, credentialsRetained: true, error: 'invalid_request' });
+      expect(result.debugInfo?.data).toMatchObject([
+        { response: { data: { error: 'invalid_grant' } } },
+        { response: { data: { error: 'invalid_request' } } }
+      ]);
+    } finally {
+      axios.defaults.adapter = originalAdapter;
+      read.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
   test.each([false, true])('tracks refresh invalidation by the actual storage URL (separate=%s)', async (separate) => {
     const accessTokenUrl = 'https://auth.example.com/token';
     const refreshTokenUrl = separate ? 'https://auth.example.com/refresh' : accessTokenUrl;
@@ -962,6 +997,11 @@ describe('OAuth2 refresh credential lifecycle', () => {
           clientId: 'id', autoRefreshToken: true, autoFetchToken } }
       });
       expect(adapter).toHaveBeenCalledTimes(autoFetchToken ? 2 : 1);
+      expect(result.debugInfo?.data).toHaveLength(autoFetchToken ? 2 : 1);
+      expect(result.debugInfo?.data[0]).toMatchObject({ response: { status: 400 } });
+      if (autoFetchToken) {
+        expect(result.debugInfo?.data[1]).toMatchObject({ response: { status: freshSuccess ? 200 : 400 } });
+      }
       expect(result.credentials).toEqual(autoFetchToken && freshSuccess ? replacement : null);
       expect(clear).not.toHaveBeenCalled();
       expect(update).toHaveBeenCalledTimes(autoFetchToken && freshSuccess ? 1 : 0);

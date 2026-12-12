@@ -21,6 +21,7 @@ import { cookiesStore } from '../../store/cookies';
 import { getCookieStringForUrl, saveCookies } from '../../utils/cookies';
 import { createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { readFileBody, getSelectedFileBodyEntry, DEFAULT_FILE_BODY_CONTENT_TYPE } from '../../utils/file-body';
+import { getStoredOauth2Credentials } from '../../utils/oauth2';
 import { safeStringifyJSON } from '../../utils/common';
 import { getPreferences, preferencesUtil } from '../../store/preferences';
 import { getProcessEnvVars } from '../../store/process-env';
@@ -1274,6 +1275,11 @@ const registerNetworkIpc = (): void => {
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
       const oauth2Credentials = scriptRequest.oauth2Credentials;
       if (oauth2Credentials?.debugInfo || oauth2Credentials?.error) {
+        // The API request can finish long after a failed fallback. Do not
+        // publish a stale clear if the user has since acquired a new token.
+        const replaced = oauth2Credentials.credentialsRetained === false &&
+          Boolean(getStoredOauth2Credentials(oauth2Credentials));
+        const credentialsRetained = replaced || (oauth2Credentials.credentialsRetained ?? !oauth2Credentials.credentials);
         const payload: OAuth2CredentialsUpdate = {
           collectionUid,
           itemUid,
@@ -1281,9 +1287,8 @@ const registerNetworkIpc = (): void => {
           url: oauth2Credentials.url,
           credentialsId: oauth2Credentials.credentialsId,
           // Only an explicit invalidation or a new credential changes the entry.
-          ...(oauth2Credentials.credentials || oauth2Credentials.credentialsRetained === false
-            ? { credentials: oauth2Credentials.credentials } : {}),
-          credentialsRetained: oauth2Credentials.credentialsRetained ?? !oauth2Credentials.credentials,
+          ...(!credentialsRetained && { credentials: oauth2Credentials.credentials }),
+          credentialsRetained,
           error: oauth2Credentials.error,
           debugInfo: oauth2Credentials.debugInfo
         };
