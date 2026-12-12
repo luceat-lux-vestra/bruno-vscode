@@ -98,7 +98,9 @@ describe('AWS credential_process', () => {
         env: { ...process.env, AWS_CONFIG_FILE: config, AWS_SHARED_CREDENTIALS_FILE: join(directory, 'credentials') },
         stdio: ['ignore', 'ignore', 'ignore', 'ipc']
       });
-      const closed = new Promise<void>((resolve) => worker!.once('close', () => resolve()));
+      // Explicit parent-side IPC disconnect may suppress ChildProcess's close
+      // event. The worker has no piped stdio, so exit confirms termination.
+      const exited = new Promise<void>((resolve) => worker!.once('exit', () => resolve()));
       worker.send({ profile: 'disconnect', ignoreCache: true });
       const pid = await vi.waitFor(async () => {
         const value = Number(await readFile(marker, 'utf8'));
@@ -108,7 +110,7 @@ describe('AWS credential_process', () => {
       }, { timeout: 3000 });
       worker.disconnect();
       await vi.waitFor(async () => expect(await helperStopped(pid)).toBe(true), { timeout: 3000 });
-      await closed;
+      await exited;
     } finally {
       if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
         try { process.kill(-worker.pid, 'SIGKILL'); } catch { /* already stopped */ }

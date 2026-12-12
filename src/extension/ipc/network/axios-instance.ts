@@ -147,9 +147,39 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     }
     let cancel: (() => void) | undefined;
     const customAdapter = adapter !== axios.getAdapter('http');
+    const callerSignal = config.signal;
+    const controller = customAdapter ? new AbortController() : undefined;
+    // Axios checks the original config's signal after adapter settlement.
+    // Keep timeout cancellation private so it cannot mask the timeout error.
+    const adapterConfig = controller ? { ...config, signal: controller.signal } : config;
+    let retainCallerSignal = false;
+    const removeCallerListener = () => {
+      if (controller) {
+        callerSignal?.removeEventListener?.('abort', onCallerAbort);
+      }
+    };
+    const onCallerAbort = () => controller?.abort();
+    const restoreCallerSignal = (resultConfig?: InternalAxiosRequestConfig) => {
+      if (controller && resultConfig?.signal === controller.signal) {
+        resultConfig.signal = callerSignal;
+      }
+    };
     const trackBody = (response?: AxiosResponse) => {
       if (customAdapter && response?.data instanceof Readable) {
         trackAdapterResponseBody(response.data, response.request, budget);
+        const body = response.data;
+        if (controller && !body.destroyed && !body.readableEnded) {
+          retainCallerSignal = true;
+          const cleanup = () => {
+            removeCallerListener();
+            body.off('end', cleanup);
+            body.off('close', cleanup);
+            body.off('error', cleanup);
+          };
+          body.once('end', cleanup);
+          body.once('close', cleanup);
+          body.once('error', cleanup);
+        }
       }
     };
 
@@ -158,7 +188,32 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       // Native Axios can await metadata before constructing a ClientRequest.
       // Hand the deadline to the transport only once its timer is armed.
       remainingRequestTime(budget);
-      cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
+      let expired = false;
+      const expire = () => {
+        expired = true;
+        const error = requestTimeoutError(budget.timeout, budget.policy);
+        reject(error);
+        controller?.abort(error);
+      };
+      if (controller) {
+        callerSignal?.addEventListener?.('abort', onCallerAbort, { once: true });
+        if (callerSignal?.aborted) {
+          onCallerAbort();
+        }
+      }
+      cancel = scheduleRequestDeadline(budget, expire);
+      if (expired || monotonicNow() >= budget.expiresAt) {
+        if (!expired) {
+          expire();
+        }
+
+        return;
+      }
+      if (controller?.signal.aborted) {
+        reject(new axios.CanceledError());
+
+        return;
+      }
       if (!customAdapter) {
         transportOptions.onDispatch = cancel;
       }
@@ -173,17 +228,20 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         if (request instanceof http.ClientRequest && !request.destroyed && !request.writableFinished) {
           request.destroy();
         }
-        reject(requestTimeoutError(budget.timeout, budget.policy));
+        expire();
 
         return true;
       };
-      void adapter(config).then((response) => {
+      void adapter(adapterConfig).then((response) => {
+        restoreCallerSignal(response.config);
         if (!rejectLateCustomResponse(response)) {
           trackBody(response);
           resolve(response);
         }
       }, (error) => {
         const response = (error as AxiosError)?.response;
+        restoreCallerSignal((error as AxiosError)?.config);
+        restoreCallerSignal(response?.config);
         if (!rejectLateCustomResponse(response)) {
           trackBody(response);
           reject(error);
@@ -191,6 +249,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       }).catch(reject);
     }).finally(() => {
       cancel?.();
+      if (!retainCallerSignal) {
+        removeCallerListener();
+      }
       delete transportOptions.onDispatch;
       delete transportOptions.onPendingTimeout;
     });

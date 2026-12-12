@@ -18,6 +18,7 @@ import type { NetworkLogEntry } from '@bruno-types';
 import { createAxiosInstance } from './axios-instance';
 import { MAX_TIMER_DELAY_MS, readResponseBody, reserveLocalReadSlot, waitForOutgoingRequest, waitForResponseUpload } from './request-lifecycle';
 import * as proxyUtils from './proxy-utils';
+import * as lifecycle from './request-lifecycle';
 import { discoverSystemProxy } from './system-proxy-discovery';
 
 vi.mock('./system-proxy-discovery', () => ({
@@ -943,6 +944,83 @@ describe('axios-instance connection log', () => {
     } finally {
       instance.dispose();
       vi.useRealTimers();
+    }
+  });
+
+  it('aborts a signal-aware custom adapter on timeout without masking the timeout error', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const caller = new AbortController();
+    const instance = createAxiosInstance({ timeout: 100 });
+    let adapterSignal: InternalAxiosRequestConfig['signal'];
+    const adapter = vi.fn((config: InternalAxiosRequestConfig) => {
+      adapterSignal = config.signal;
+
+      return new Promise<AxiosResponse>((_resolve, reject) => {
+        config.signal?.addEventListener?.('abort', () => reject(new Error('adapter aborted')));
+      });
+    });
+    try {
+      const result = instance.get(baseUrl, { adapter, signal: caller.signal });
+      const assertion = expect(result).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(adapter).toHaveBeenCalledOnce();
+      expect(adapterSignal).not.toBe(caller.signal);
+      await vi.advanceTimersByTimeAsync(100);
+      await assertion;
+      expect(adapterSignal?.aborted).toBe(true);
+      expect(caller.signal.aborted).toBe(false);
+    } finally {
+      caller.abort();
+      instance.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not invoke an adapter if scheduling consumes the remaining deadline', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const originalSchedule = lifecycle.scheduleRequestDeadline;
+    const schedule = vi.spyOn(lifecycle, 'scheduleRequestDeadline').mockImplementation((deadline, expire) => {
+      clock.mockReturnValue(deadline.expiresAt);
+
+      return originalSchedule(deadline, expire);
+    });
+    const instance = createAxiosInstance({ timeout: 100 });
+    const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
+    try {
+      await expect(instance.get(baseUrl, { adapter })).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(schedule).toHaveBeenCalledOnce();
+      expect(adapter).not.toHaveBeenCalled();
+    } finally {
+      schedule.mockRestore();
+      clock.mockRestore();
+      instance.dispose();
+    }
+  });
+
+  it('propagates caller cancellation to the private adapter signal', async () => {
+    const caller = new AbortController();
+    const instance = createAxiosInstance({ timeout: 10000 });
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    let adapterSignal: InternalAxiosRequestConfig['signal'];
+    const adapter = (config: InternalAxiosRequestConfig) => {
+      adapterSignal = config.signal;
+
+      return new Promise<AxiosResponse>((_resolve, reject) => {
+        config.signal?.addEventListener?.('abort', () => reject(new Error('adapter aborted')));
+        started();
+      });
+    };
+    try {
+      const assertion = expect(instance.get(baseUrl, { adapter, signal: caller.signal }))
+        .rejects.toMatchObject({ code: AxiosError.ERR_CANCELED });
+      await ready;
+      caller.abort();
+      await assertion;
+      expect(adapterSignal?.aborted).toBe(true);
+    } finally {
+      caller.abort();
+      instance.dispose();
     }
   });
 
