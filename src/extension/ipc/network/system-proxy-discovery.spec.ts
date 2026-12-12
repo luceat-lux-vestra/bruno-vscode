@@ -56,15 +56,15 @@ describe('Windows effective policy scope', () => {
           return 'machine';
         }
         if (args[1].startsWith('HKLM')) {
-          return machineHeader + '    ProxyEnable    REG_DWORD    0x1\\n    ProxyServer    REG_SZ    machine.test:3128';
+          return machineHeader + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    machine.test:3128';
         }
-        return header + '    ProxyEnable    REG_DWORD    0x1\\n    ProxyServer    REG_SZ    obsolete.test:8080';
+        return header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    obsolete.test:8080';
       });
       await expect(discoverNativeWindowsProxy(read)).resolves.toMatchObject({
         http_proxy: 'http://machine.test:3128', windowsBypass: 'wininet'
       });
       expect(read.mock.calls.filter(([command]) => command === 'reg')).toEqual([
-        ['reg', ['query', 'HKLM\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings']]
+        ['reg', ['query', 'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings']]
       ]);
     } finally {
       vi.unstubAllEnvs();
