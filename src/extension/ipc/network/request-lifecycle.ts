@@ -208,13 +208,16 @@ export const normalizeResponseBodyError = (request: unknown, error: unknown): un
   return error;
 };
 /** An authentication retry must not replace the failure of its preceding challenge. */
-export const getRequestDeadlineFailure = (request: ClientRequest): AxiosError | undefined => {
+export const getRequestDeadlineFailure = (request: ClientRequest, observedAt?: number): AxiosError | undefined => {
   const recorded = responseTeardownTimeouts.get(request) ?? responseCompletionTimeouts.get(request);
   if (recorded) {
     return recorded;
   }
   const deadline = outgoingDeadlines.get(request);
   if (deadline) {
+    if (observedAt !== undefined) {
+      return observedAt >= deadline.expiresAt ? requestTimeoutError(deadline.timeout, deadline.policy) : undefined;
+    }
     const uploadAt = settledUploads.get(request);
     const response = (request as ClientRequest & { res?: IncomingMessage }).res;
     if ((uploadAt !== undefined && uploadAt >= deadline.expiresAt) ||

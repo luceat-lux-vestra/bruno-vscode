@@ -1864,6 +1864,62 @@ describe('axios-instance connection log', () => {
     }
   }, 6000);
 
+  it('does not expire a long NTLM retry at the preceding attempt deadline', async () => {
+    const sockets = new Set<net.Socket>();
+    const timeout = MAX_TIMER_DELAY_MS + 100;
+    let attempts = 0;
+    let retryStarted!: () => void;
+    const retry = new Promise<void>((resolve) => { retryStarted = resolve; });
+    let completeRetry: (() => void) | undefined;
+    const server = http.createServer((req, res) => {
+      attempts++;
+      if (!req.headers.authorization) {
+        vi.advanceTimersByTime(650);
+        res.writeHead(401, { 'WWW-Authenticate': 'NTLM', 'Content-Length': 0 });
+        res.end();
+      } else {
+        completeRetry = () => res.end('ok');
+        retryStarted();
+      }
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
+    const instance = createAxiosInstance({ proxyMode: 'off', ntlmConfig: { username: 'user', password: 'pass' } });
+    const realSetTimeout = setTimeout;
+    const realClearTimeout = clearTimeout;
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const pending = instance.get('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, { timeout });
+      // Observe early rejection while waiting for the retry to arrive.
+      const result = pending.then((response) => ({ response }), (error: unknown) => ({ error }));
+      const watchdog = new Promise<never>((_, reject) => {
+        guard = realSetTimeout(() => reject(new Error('NTLM retry fixture did not settle')), 4000);
+      });
+      await Promise.race([retry, result.then((value) => { throw new Error('Request settled before retry: ' + String('error' in value ? value.error : value.response.status)); }), watchdog]);
+      await vi.advanceTimersByTimeAsync(timeout - 650 + 100);
+      completeRetry!();
+      const response = await Promise.race([result, watchdog]);
+      expect(response).toHaveProperty('response.status', 200);
+      if ('response' in response) {
+        expect((await readResponseBody(response.response.data, response.response.request)).toString()).toBe('ok');
+      }
+      expect(attempts).toBe(2);
+    } finally {
+      realClearTimeout(guard);
+      instance.dispose();
+      sockets.forEach((socket) => socket.destroy());
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      vi.useRealTimers();
+    }
+  }, 6000);
+
   it.each([false, true])('does not retry an incomplete NTLM challenge (malformed=%s)', async (malformed) => {
     const sockets = new Set<net.Socket>();
     let attempts = 0;

@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -139,6 +139,27 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
   const managedTransports = new WeakMap<object, ConnectionLogOptions>();
   const ntlmAdapters = new WeakSet<object>();
   const ntlmRequests = new WeakMap<object, http.ClientRequest>();
+  const dispatchWithDeadline = (config: InternalAxiosRequestConfig, adapter: (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>): Promise<AxiosResponse> => {
+    const transportOptions = managedTransports.get(config.transport?.request);
+    const budget = transportOptions?.deadline;
+    if (!transportOptions || !budget) {
+      return adapter(config);
+    }
+    let cancel: (() => void) | undefined;
+    return new Promise<AxiosResponse>((resolve, reject) => {
+      transportOptions.onPendingTimeout = reject;
+      // A custom adapter can ignore transport.request. Long budgets disable
+      // Axios's timer, so retain a watchdog for this individual dispatch.
+      if (budget.timeout > MAX_TIMER_DELAY_MS) {
+        remainingRequestTime(budget);
+        cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
+      }
+      void adapter(config).then(resolve, reject);
+    }).finally(() => {
+      cancel?.();
+      delete transportOptions.onPendingTimeout;
+    });
+  };
   const makeTransport = (transportOptions: ConnectionLogOptions) => {
     const transport = createConnectionLoggingTransport(transportOptions);
     if (ntlmConfig) {
@@ -340,29 +361,14 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     }
 
     const transportOptions = managedTransports.get(requestConfig.transport?.request);
-    if (transportOptions?.deadline) {
-      // A pending socket can outlive the Node request, and long deadlines
-      // disable Axios's own timer. Reject this dispatch from our deadline
-      // callback without manufacturing extra error events on ClientRequest.
+    if (transportOptions?.deadline && !(ntlmConfig && requestConfig.adapter === instance.defaults.adapter)) {
+      // The NTLM adapter dispatches multiple HTTP attempts internally. Its
+      // individual attempts own their watchdogs instead of the outer call.
       const adapter = requestConfig.adapter;
-      const budget = transportOptions.deadline;
       requestConfig.adapter = (config) => {
         config.adapter = adapter;
-        let cancel: (() => void) | undefined;
 
-        return new Promise<AxiosResponse>((resolve, reject) => {
-          transportOptions.onPendingTimeout = reject;
-          // A custom adapter can ignore transport.request. Keep the full
-          // deadline while the adapter's own timer is disabled.
-          if (budget.timeout > MAX_TIMER_DELAY_MS) {
-            remainingRequestTime(budget);
-            cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
-          }
-          void axios.getAdapter(adapter)(config).then(resolve, reject);
-        }).finally(() => {
-          cancel?.();
-          delete transportOptions.onPendingTimeout;
-        });
+        return dispatchWithDeadline(config, axios.getAdapter(adapter));
       };
     }
 
@@ -612,8 +618,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         pendingChallenges.delete(adapter as object);
         try {
           if (challenge.error) {
-            const failure = getRequestDeadlineFailure(challenge.response.request);
-            throw failure || challenge.error;
+            throw challenge.error;
           }
           await readResponseBody(challenge.stream, challenge.response.request, config.signal, false);
           await finishResponseUpload(challenge.response.request, config.signal);
@@ -652,7 +657,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     instance.defaults.adapter = async (requestConfig) => {
       const adapter = async (config: InternalAxiosRequestConfig) => {
         try {
-          return await httpAdapter(config);
+          return await dispatchWithDeadline(config, httpAdapter);
         } catch (error) {
           const response = (error as AxiosError)?.response;
           const header = response?.headers['www-authenticate'];
@@ -662,7 +667,10 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
             const stream = response.data;
             const challenge: Challenge = {
               response, stream,
-              observeError: (failure) => { challenge.error = failure; }
+              observeError: (failure) => {
+                // Classify at the first stream error, not at the later retry.
+                challenge.error ??= getRequestDeadlineFailure(response.request, monotonicNow()) || failure;
+              }
             };
             stream.on('error', challenge.observeError);
             pendingChallenges.set(adapter, challenge);

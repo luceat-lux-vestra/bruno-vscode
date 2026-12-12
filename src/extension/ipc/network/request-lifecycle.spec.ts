@@ -3,7 +3,7 @@ import { AxiosError } from 'axios';
 import { PassThrough } from 'stream';
 import { ClientRequest, type IncomingMessage } from 'http';
 import { EventEmitter } from 'events';
-import { preserveOutgoingBackpressure, createRequestDeadline, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
+import { preserveOutgoingBackpressure, createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
 import type { NetworkLogEntry } from '@bruno-types';
 
 it('does not repeat a forwarded socket drain on response end while the request still reports backpressure', () => {
@@ -188,6 +188,21 @@ describe('waitForOutgoingRequest', () => {
 
     return { request, destroy };
   };
+
+  it('classifies an NTLM stream error at its observed time rather than the later retry', () => {
+    const { request } = pendingRequest();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      observeOutgoingRequest(request, createRequestDeadline(100));
+      clock.mockReturnValue(101);
+      expect(getRequestDeadlineFailure(request, 99)).toBeUndefined();
+      expect(getRequestDeadlineFailure(request, 100)).toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(getRequestDeadlineFailure(request)).toMatchObject({ code: AxiosError.ECONNABORTED });
+    } finally {
+      clock.mockRestore();
+      request.emit('close');
+    }
+  });
 
   it('classifies upload finish using a single clock sample', async () => {
     const { request } = pendingRequest();
