@@ -221,6 +221,23 @@ describe('streaming timelines', () => {
 });
 
 describe('collectionAddOauth2CredentialsByUrl', () => {
+  test('records a failed manual refresh before reporting the server error to the token viewer', async () => {
+    const { refreshOauth2Credentials } = await import('./actions');
+    const failure = { collectionUid: 'col-1', url: 'https://token.test', credentialsId: 'client',
+      credentials: null, error: 'Refresh denied', credentialsRetained: true };
+    const invoke = vi.fn().mockResolvedValue(failure);
+    vi.stubGlobal('window', { ipcRenderer: { invoke } });
+    try {
+      const dispatch = vi.fn();
+      const refresh = refreshOauth2Credentials({ collection: makeState([]).collections[0], request: {}, itemUid: 'req-1' });
+      await expect(refresh(dispatch, () => ({ globalEnvironments: { globalEnvironments: [] } }) as never))
+        .rejects.toThrow('Refresh denied');
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining(failure) }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test('adds an oauth2 entry when debug info is present', () => {
     const state = makeState([makeItem('req-1')]);
     const debugInfo = { data: [{ request: { url: 'http://token' }, response: { status: 200 } }] };

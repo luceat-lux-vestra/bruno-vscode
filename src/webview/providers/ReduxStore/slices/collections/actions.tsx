@@ -2950,6 +2950,11 @@ export const refreshOauth2Credentials = (payload: FetchOauth2CredentialsPayload)
             itemUid: !folderUid ? itemUid : null
           })
         );
+        if (error) {
+          reject(new Error(error));
+
+          return;
+        }
         resolve(credentials);
       })
       .catch(reject);

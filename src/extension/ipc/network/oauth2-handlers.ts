@@ -55,6 +55,9 @@ export const publishOAuth2Update = (origin: Webview | null, update: OAuth2Creden
   const { collectionUid, itemUid, folderUid, url, credentialsId, error, debugInfo } = update;
   const key = { collectionUid, url, credentialsId };
   const changed = update.credentialsRetained === false || (update.credentials && !update.credentialsRetained);
+  if (!changed && !debugInfo && !error) {
+    return;
+  }
   const current = changed ? getStoredOauth2Credentials(key) : null;
   // A missing record alone cannot prove revocation, e.g. on a failed store read.
   const credentialsRetained = !current && update.credentialsRetained !== false;

@@ -1273,7 +1273,7 @@ const registerNetworkIpc = (): void => {
       // scriptRequest will be mutated by interpolateVars inside executeRequest
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
       const oauth2Credentials = scriptRequest.oauth2Credentials;
-      if (oauth2Credentials?.debugInfo || oauth2Credentials?.error) {
+      if (oauth2Credentials) {
         publishOAuth2Update(origin, { ...oauth2Credentials, collectionUid, itemUid });
       }
 

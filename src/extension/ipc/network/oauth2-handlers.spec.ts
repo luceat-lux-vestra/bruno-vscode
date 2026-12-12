@@ -45,6 +45,14 @@ it.each([true, false])('publishes the latest stored token only to its collection
   expect(removed.postMessage).not.toHaveBeenCalled();
 });
 
+it('publishes implicit-grant credentials even without exchange diagnostics', () => {
+  const origin = open(key.collectionUid);
+  const credentials = { access_token: 'implicit' };
+  vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(credentials);
+  publishOAuth2Update(origin.view, { ...key, credentials });
+  expect(origin.postMessage.mock.calls[0][0].args[0]).toMatchObject({ credentials, credentialsRetained: false });
+});
+
 it('keeps diagnostics private and clears only on explicit invalidation', () => {
   const origin = open(key.collectionUid);
   const peer = open(key.collectionUid);
