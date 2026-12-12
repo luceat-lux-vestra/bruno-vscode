@@ -398,6 +398,16 @@ const resolveStoredCredentials = async ({
   return { shouldFetch: false, result: { collectionUid, url, credentials: null, credentialsId } };
 };
 
+// A server can echo credentials in either OAuth error field. Only forward
+// recognized codes to notifications and logs. Keep the exchange on its timeline.
+const tokenErrorCodes = new Set([
+  'invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client',
+  'unsupported_grant_type', 'invalid_scope', 'access_denied', 'server_error',
+  'temporarily_unavailable', 'authorization_pending', 'slow_down', 'expired_token'
+]);
+const tokenError = (code: unknown, fallback: string): string =>
+  typeof code === 'string' && tokenErrorCodes.has(code) ? code : fallback;
+
 // Client credentials, password and authorization code share the same
 // persistence rules. Refresh handles invalid_grant separately.
 const exchangeToken = async (
@@ -411,9 +421,7 @@ const exchangeToken = async (
   debugInfo.data.push(requestDetails);
   const result = { collectionUid, url, credentialsId, debugInfo };
   if (!credentials?.access_token || credentials.error) {
-    const error = typeof credentials?.error_description === 'string' ? credentials.error_description
-      : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed';
-
+    const error = tokenError(credentials?.error, 'OAuth2 token exchange failed');
     const credentialsRetained = !invalidated || credentialsReplaced(result, invalidated);
 
     return { ...result, credentials: null, error, credentialsRetained };
@@ -776,7 +784,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     }
 
     return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained,
-      error: typeof newCredentials?.error_description === 'string' ? newCredentials.error_description : typeof newCredentials?.error === 'string' ? newCredentials.error : 'OAuth2 token refresh failed', debugInfo };
+      error: tokenError(newCredentials?.error, 'OAuth2 token refresh failed'), debugInfo };
   }
 
   persistOauth2Credentials({ collectionUid, url, credentials: newCredentials, credentialsId: credentialsId || 'default' });

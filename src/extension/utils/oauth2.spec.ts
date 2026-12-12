@@ -838,6 +838,24 @@ describe('OAuth2 validation failures', () => {
 });
 
 describe('OAuth2 refresh credential lifecycle', () => {
+  test.each(['invalid_client', 'echoed-secret'])('restricts exchange and refresh notifications to known codes (%s)', async (code) => {
+    const originalAdapter = axios.defaults.adapter;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue({ refresh_token: 'refresh' });
+    const collectionUid = 'token-error';
+    const request = { oauth2: { accessTokenUrl: 'https://token.test', clientId: 'client' } };
+    try {
+      axios.defaults.adapter = createMockAdapter({ error: code, error_description: 'secret in description' }).adapter;
+      const grant = await getOAuth2TokenUsingClientCredentials({ request, collectionUid, forceFetch: true });
+      const refresh = await refreshOauth2Token({ requestCopy: request, collectionUid });
+      expect(grant.error).toBe(code === 'invalid_client' ? code : 'OAuth2 token exchange failed');
+      expect(refresh.error).toBe(code === 'invalid_client' ? code : 'OAuth2 token refresh failed');
+      expect(refresh.credentialsRetained).toBe(true);
+    } finally {
+      read.mockRestore();
+      axios.defaults.adapter = originalAdapter;
+    }
+  });
+
   test.each(['timeout', 'temporarily_unavailable', 'invalid_grant', 'success'] as const)(
     'handles refresh outcome %s without discarding credentials on transient failure', async (outcome) => {
       const previous = { access_token: 'old-access', refresh_token: 'old-refresh' };

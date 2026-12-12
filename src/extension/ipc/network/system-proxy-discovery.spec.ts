@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import childProcess from 'child_process';
+import { win32 } from 'path';
 import { matchesSystemBypass } from './system-proxy-bypass';
 import { confirmSystemProxyReplacement, discoverWindowsProxy as discoverNativeWindowsProxy, discoverSystemProxy, parseLinuxFallback } from './system-proxy-discovery';
 
@@ -47,6 +49,32 @@ const clearProxyEnvironment = () => {
 
 describe('Windows effective policy scope', () => {
   const machineHeader = header.replace('HKEY_CURRENT_USER', 'HKEY_LOCAL_MACHINE');
+
+  it('uses only absolute Windows system tools and skips discovery without a trusted root', async () => {
+    const root = win32.join('D:\\', 'Operating System');
+    const commands: string[] = [];
+    const run = vi.spyOn(childProcess, 'execFile').mockImplementation(((file: string, _args: string[], _options: unknown,
+      done: (error: null, value: string) => void) => {
+      commands.push(file);
+      const name = win32.basename(file);
+      done(null, name === 'powershell.exe' ? 'user:0' : name === 'netsh.exe' ? 'reset proxy' : header);
+    }) as typeof childProcess.execFile);
+    try {
+      vi.stubEnv('SystemRoot', undefined);
+      await expect(discoverNativeWindowsProxy()).resolves.toMatchObject({ discoveryError: true });
+      expect(run).not.toHaveBeenCalled();
+      vi.stubEnv('SystemRoot', root);
+      await expect(discoverNativeWindowsProxy()).resolves.toMatchObject({ confirmedNoProxy: true });
+      const system = win32.join(root, 'System32');
+      expect(new Set(commands)).toEqual(new Set([
+        win32.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        win32.join(system, 'reg.exe'), win32.join(system, 'netsh.exe')
+      ]));
+    } finally {
+      run.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('uses machine settings and never queries an inactive user registry', async () => {
     clearProxyEnvironment();
@@ -446,24 +474,27 @@ describe('confirmed PAC removal', () => {
       .resolves.toMatchObject({ http_proxy: current.http_proxy });
   });
 
-  it.each(['httpProxy', 'httpsProxy', 'NoProxyFor'])('rejects a change to KDE %s during the final GNOME check', async (key) => {
-    let checks = 0;
-    const read = async (command: string, args: string[]) => {
-      if (command === 'gsettings') {
-        checks++;
+  it.each([2, 3].flatMap((during) => ['httpProxy', 'httpsProxy', 'NoProxyFor', 'ReversedException'].map((key) => ({ during, key }))))(
+    'rejects a change to KDE $key during GNOME check $during', async ({ key, during }) => {
+      let checks = 0;
+      const read = async (command: string, args: string[]) => {
+        if (command === 'gsettings') {
+          checks++;
 
-        return "'none'";
-      }
-      if (args.at(-1) === 'ProxyType') {
-        return '1';
-      }
+          return "'none'";
+        }
+        if (args.at(-1) === 'ProxyType') {
+          return '1';
+        }
 
-      return args.at(-1) === key && checks > 1 ? 'new.test:3128' : 'old.test:3128';
-    };
-    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
-  });
+        const changed = args.at(-1) === key && checks >= during;
 
-  it.each(['0', '1', '4'])('rechecks GNOME after the final KDE mode %s read before accepting the route', async (mode) => {
+        return args.at(-1) === 'ReversedException' ? String(changed) : changed ? 'new.test:3128' : 'old.test:3128';
+      };
+      await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+    });
+
+  it.each(['0', '1', '4'])('rechecks GNOME after confirming KDE mode %s before accepting the route', async (mode) => {
     let kdeReads = 0;
     const read = async (command: string, args: string[]) => {
       if (command === 'gsettings') {
@@ -475,26 +506,40 @@ describe('confirmed PAC removal', () => {
         return mode;
       }
 
-      return 'proxy.test 3128';
+      return args.at(-1) === 'ReversedException' ? 'false' : 'proxy.test 3128';
     };
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
   });
 
-  it('refuses a KDE route when a PAC appears during the final GNOME check', async () => {
-    let gnomeChecks = 0;
-    const read = async (command: string, args: string[]) => {
-      if (command === 'gsettings') {
-        gnomeChecks++;
+  it.each(['0', '1', '4'].flatMap((mode) => [2, 3].map((during) => ({ mode, during }))))(
+    'refuses KDE mode $mode when a PAC appears during GNOME check $during', async ({ mode, during }) => {
+      let gnomeChecks = 0;
+      const read = async (command: string, args: string[]) => {
+        if (command === 'gsettings') {
+          gnomeChecks++;
 
-        return "'none'";
-      }
-      if (args.at(-1) === 'ProxyType') {
-        return gnomeChecks > 1 ? '2' : '1';
-      }
+          return "'none'";
+        }
+        if (args.at(-1) === 'ProxyType') {
+          return gnomeChecks >= during ? '2' : mode;
+        }
+        if (args.at(-1) === 'ReversedException') {
+          return 'false';
+        }
 
-      return args.at(-1) === 'Proxy Config Script' ? 'http://kde.test/pac' : 'proxy.test 3128';
+        return args.at(-1) === 'Proxy Config Script' ? 'http://kde.test/pac' : 'proxy.test 3128';
+      };
+      await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+    });
+
+  it('keeps a stable KDE proxy-only list with the verified endpoint', async () => {
+    const values: Record<string, string> = {
+      ProxyType: '1', httpProxy: 'proxy.test 3128', httpsProxy: '', NoProxyFor: 'internal.test', ReversedException: 'true'
     };
-    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+    const read = async (command: string, args: string[]) => command === 'gsettings' ? "'none'" : values[args.at(-1)!];
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toMatchObject({
+      http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', reversedBypass: true
+    });
   });
 
   it('checks KDE when GNOME is absent or supplies no route', async () => {

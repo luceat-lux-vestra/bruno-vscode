@@ -26,6 +26,7 @@ export interface SystemProxyConfig {
   pac_url?: string | null;
   source?: string;
   windowsBypass?: 'wininet' | 'winhttp';
+  reversedBypass?: boolean;
   pacProvider?: PacProvider;
   discoveryError?: boolean;
   winInetVerified?: boolean;
@@ -133,7 +134,8 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
           no_proxy: environment.no_proxy
             ? environment.no_proxy.split(',').filter((entry) => entry.toLowerCase() !== '<local>').join(',')
             : system.no_proxy?.trim(),
-          windowsBypass: environment.no_proxy ? undefined : system.windowsBypass
+          windowsBypass: environment.no_proxy ? undefined : system.windowsBypass,
+          ...(environment.no_proxy && system.reversedBypass && { reversedBypass: false })
         };
         // An environment-only fallback is retryable, even without a known PAC.
         entry.expiresAt = system.discoveryError || (system.source === 'environment' && !system.confirmedNoProxy) ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
@@ -444,8 +446,11 @@ export const resolveProxyRoute = async (
     // a configured proxy. Request timeout and cancellation also propagate.
     return proxy ? { kind: 'proxy', url: proxy } : { kind: 'direct' };
   }
-  if (mode === 'system' && matchesSystemBypass(target, system?.no_proxy, system?.windowsBypass)) {
-    return { kind: 'direct' };
+  if (mode === 'system') {
+    const matched = matchesSystemBypass(target, system?.no_proxy, system?.windowsBypass);
+    if (system?.reversedBypass ? !matched : matched) {
+      return { kind: 'direct' };
+    }
   }
 
   let agents: SharedAgents | undefined;

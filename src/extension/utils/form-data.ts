@@ -3,7 +3,8 @@ import FormData from 'form-data';
 import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
-import { reserveLocalReadSlot, withLocalReadSlot } from '../ipc/network/request-lifecycle';
+import type { FileHandle } from 'fs/promises';
+import { withLocalReadSlot } from '../ipc/network/request-lifecycle';
 
 export interface MultipartField {
   name: string;
@@ -86,64 +87,118 @@ export const formatMultipartData = (multipartData: MultipartField[], boundary: s
   return parts.join('\n');
 };
 
-// Only track file streams opened by this module, not caller-owned streams.
-type FilePart = Readable & { path: string; start?: number; end?: number };
+// A file descriptor can remain open under network backpressure. Limit those
+// independently of the shared native read slots used for actual I/O.
+const MAX_MULTIPART_HANDLES = 64;
+let openParts = 0;
+type FilePart = Readable & {
+  path: string;
+  start?: number;
+  end?: number;
+  prepare: (signal: AbortSignal) => Promise<void>;
+  closeFile: () => Promise<void>;
+};
 const ownedFileStreams = new WeakMap<FormData, FilePart[]>();
 
-// form-data otherwise issues one concurrent stat per part and Axios
-// silently ignores length errors. Measure owned files sequentially before
-// dispatch and give form-data the inclusive ranges for its boundary math.
-export const measureMultipartFiles = async (form: FormData, signal: AbortSignal): Promise<number | undefined> => {
-  const parts = ownedFileStreams.get(form);
-  if (!parts?.length) {
-    return undefined;
-  }
-  for (const part of parts) {
-    signal.throwIfAborted();
-    const { size } = await withLocalReadSlot(() => fs.promises.stat(part.path));
-    signal.throwIfAborted();
-    part.start = 0;
-    part.end = size - 1;
-  }
+// Keep the descriptor we measured. Replacing the pathname while a previous
+// part uploads cannot change this part's length or switch its contents.
+const filePart = (filePath: string): FilePart => {
+  let file: FileHandle | undefined;
+  let closing: Promise<void> | undefined;
+  let size = 0;
+  const closeFile = async () => {
+    if (file && !closing) {
+      closing = file.close().finally(() => { openParts--; });
+    }
 
-  return new Promise<number>((resolve, reject) => {
-    form.getLength((error, size) => error ? reject(error) : resolve(size));
-  });
-};
+    return closing;
+  };
+  const prepare = async (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (file) {
+      if (closing) {
+        throw new Error('Multipart file is already closed');
+      }
 
-// FormData consumes each part sequentially. Open only when it requests
-// data, reserve across actual file I/O, and wait for close before advancing
-// to the next part. Preserve FormData's fs.ReadStream metadata contract
-// without opening a descriptor: its length retriever checks for an own fd
-// property, then uses stat(path). Null means the file is not open.
-const lazyFilePart = (filePath: string): FilePart => {
-  let file: fs.ReadStream | undefined;
-  async function* chunks() {
-    const release = reserveLocalReadSlot();
-    try {
-      file = fs.createReadStream(filePath);
-      const closed = new Promise<void>((resolve) => file!.once('close', resolve));
+      return;
+    }
+    await withLocalReadSlot(async () => {
+      if (openParts >= MAX_MULTIPART_HANDLES) {
+        throw Object.assign(new Error('Multipart files are busy, retry the request'), { code: 'EBUSY' });
+      }
+      openParts++;
       try {
-        yield* file;
-      } finally {
-        file.destroy();
-        await closed;
+        const flags = fs.constants.O_RDONLY | (process.platform === 'win32' ? 0 : fs.constants.O_NONBLOCK);
+        file = await fs.promises.open(filePath, flags);
+        signal.throwIfAborted();
+        if (part.destroyed) {
+          throw new Error('Multipart file is already closed');
+        }
+        const stat = await file.stat();
+        signal.throwIfAborted();
+        if (part.destroyed || !stat.isFile()) {
+          throw new Error('Multipart upload requires an open regular file');
+        }
+        size = stat.size;
+        // form-data uses an inclusive range when the stream has an fd.
+        part.start = 0;
+        part.end = size - 1;
+      } catch (error) {
+        if (file) {
+          await closeFile();
+        } else {
+          openParts--;
+        }
+        throw error;
+      }
+    });
+  };
+  async function* chunks() {
+    try {
+      if (!file) {
+        await prepare(new AbortController().signal);
+      }
+      const handle = file!;
+      for (let offset = 0; offset < size && !part.destroyed;) {
+        const block = Buffer.allocUnsafe(Math.min(64 * 1024, size - offset));
+        const { bytesRead } = await withLocalReadSlot(() => handle.read(block, 0, block.length, offset));
+        if (!bytesRead) {
+          throw new Error('Multipart file was truncated during upload');
+        }
+        offset += bytesRead;
+        yield block.subarray(0, bytesRead);
       }
     } finally {
-      release();
+      await closeFile();
     }
   }
-  const part = Readable.from(chunks(), { objectMode: false, highWaterMark: 1 });
-  // Destroy the native stream immediately when the outer part is abandoned;
-  // async generator return() may otherwise wait on an in-flight read.
-  const destroy = part.destroy;
-  part.destroy = function (error?: Error): Readable {
-    file?.destroy();
+  const part: FilePart = Object.assign(Readable.from(chunks(), { objectMode: false, highWaterMark: 1 }), {
+    path: filePath, fd: null, prepare, closeFile
+  });
 
-    return destroy.call(this, error);
-  };
+  return part;
+};
 
-  return Object.assign(part, { path: filePath, fd: null });
+// Measure sequentially before Axios dispatch. Very large forms stream with
+// chunked framing so they need only one descriptor at a time.
+export const measureMultipartFiles = async (form: FormData, signal: AbortSignal): Promise<number | undefined> => {
+  const parts = ownedFileStreams.get(form);
+  if (!parts?.length || parts.length > MAX_MULTIPART_HANDLES) {
+    return undefined;
+  }
+  try {
+    for (const part of parts) {
+      await part.prepare(signal);
+    }
+    signal.throwIfAborted();
+
+    return await new Promise<number>((resolve, reject) => {
+      form.getLength((error, size) => error ? reject(error) : resolve(size));
+    });
+  } catch (error) {
+    releaseFormData(form);
+    throw error;
+  }
 };
 
 /** Release owned file parts once the entire request chain is finished. */
@@ -156,7 +211,11 @@ export const releaseFormData = (data: unknown): void => {
     return;
   }
   ownedFileStreams.delete(data);
-  for (const stream of streams) stream.destroy();
+  for (const stream of streams) {
+    stream.destroy();
+    // A part that was never consumed has no active generator to close it.
+    void stream.closeFile().catch((): undefined => undefined);
+  }
 };
 
 export const createFormData = (data: MultipartField[], collectionPath: string): FormData => {
@@ -197,16 +256,21 @@ export const createFormData = (data: MultipartField[], collectionPath: string): 
             throw new Error(`File path "${filePath}" resolves outside the collection directory`);
           }
           options.filename = path.basename(resolvedPath);
-          const stream = lazyFilePart(resolvedPath);
+          const stream = filePart(resolvedPath);
           streams.push(stream);
           form.append(name, stream, options);
         });
       }
     });
   } catch (error) {
-    // Construction can fail after an earlier file part was already opened.
+    // Release earlier parts if a later field fails validation.
     releaseFormData(form);
     throw error;
+  }
+
+  if (streams.length > MAX_MULTIPART_HANDLES) {
+    // Axios tolerates unknown lengths and lets Node choose stream framing.
+    form.getLength = (callback) => callback(new Error('Unknown stream length'), 0);
   }
 
   return form;

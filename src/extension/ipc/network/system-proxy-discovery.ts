@@ -1,7 +1,7 @@
 import { isIPv6 } from 'net';
-import { execFile } from 'child_process';
+import childProcess from 'child_process';
 import { readFile, readdir } from 'fs/promises';
-import { join } from 'path';
+import { join, win32 } from 'path';
 import { withLocalReadSlot } from './request-lifecycle';
 import type { SystemProxyConfig } from './proxy-utils';
 
@@ -15,13 +15,24 @@ const { getSystemProxy } = require('@usebruno/requests') as {
 type ReadSetting = (command: string, args: string[]) => Promise<string | null | undefined>;
 const readSetting = (timeout: number): ReadSetting => (command, args) =>
   new Promise((resolve) => {
-    execFile(command, args, { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
+    childProcess.execFile(command, args, { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) => {
       resolve(error ? (error.code === 'ENOENT' ? null : undefined) : stdout);
     });
   });
 const readNativeSetting = readSetting(1500);
 // Match the shared Windows discovery's per-command budget.
-const readWindowsProxySetting = readSetting(10_000);
+const readWindowsCommand = readSetting(10_000);
+const readWindowsProxySetting: ReadSetting = async (command, args) => {
+  const root = process.env.SystemRoot;
+  if (!root || !/^[a-z]:[\\/]/i.test(root)) {
+    return undefined;
+  }
+  const executable = command === 'powershell.exe'
+    ? win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', command)
+    : win32.join(root, 'System32', command + '.exe');
+
+  return readWindowsCommand(executable, args);
+};
 
 export type PacProvider = 'wininet' | 'linux' | 'macos' | 'unknown';
 
@@ -382,8 +393,18 @@ export const confirmSystemProxyReplacement = async (
   // empty KDE configuration has just switched to manual.
   const kdeMode = await readKdeReplacementMode(read);
   const get = (key: string) => read('kreadconfig5', ['--default', '', '--group', 'Proxy Settings', '--key', key]);
-  const readManual = () => Promise.all([get('httpProxy'), get('httpsProxy'), get('NoProxyFor')]);
+  const readManual = () => Promise.all([get('httpProxy'), get('httpsProxy'), get('NoProxyFor'), get('ReversedException')]);
   const manual = kdeMode === '1' ? await readManual() : undefined;
+  const kdeUnchanged = async (): Promise<boolean> => {
+    if (manual) {
+      const confirmed = await readManual();
+      if (!manual.every((value, index) => typeof value === 'string' && value === confirmed[index])) {
+        return false;
+      }
+    }
+
+    return !!kdeMode && kdeMode === await readKdeReplacementMode(read);
+  };
   // The shared resolver captures and overlays process variables before
   // discovery. Compare the independently verified fallback on that basis.
   const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
@@ -396,33 +417,13 @@ export const confirmSystemProxyReplacement = async (
   if (replacement.pac_url) {
     return replacement;
   }
-  // GNOME takes precedence. Bracket this check with the two KDE reads
-  // so neither a mode change nor a change of endpoint can go unnoticed.
+  // Neither desktop offers an atomic cross-provider snapshot. Check two
+  // overlapping intervals, rejecting changes in either direction.
   const after = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
   if (!after || after.source) {
     return after;
   }
-  if (manual) {
-    const confirmed = await readManual();
-    if (!manual.every((value, index) => typeof value === 'string' && value === confirmed[index]) ||
-        await readKdeReplacementMode(read) !== '1') {
-      return null;
-    }
-    const finalGnome = await readGnomeReplacement(read, true);
-    if (!finalGnome || finalGnome.source) {
-      return finalGnome;
-    }
-    const [http, https, bypass] = manual;
-
-    return {
-      source: 'linux-system',
-      http_proxy: linuxEndpoint(http),
-      https_proxy: linuxEndpoint(https),
-      no_proxy: normalizeBypass(bypass)
-    };
-  }
-
-  if (replacement.source?.startsWith('linux-system')) {
+  if (!manual && replacement.source?.startsWith('linux-system')) {
     // A nonmanual desktop cannot authenticate a desktop endpoint. Accept
     // only a matching independently read environment-file/systemd route.
     const fallback = await readFallback();
@@ -433,14 +434,32 @@ export const confirmSystemProxyReplacement = async (
     }
   }
 
-  if (!kdeMode || kdeMode !== await readKdeReplacementMode(read)) {
+  if (!await kdeUnchanged()) {
     return null;
   }
-  // GNOME has precedence even when KDE is inactive. It may have switched
-  // to a PAC while the final KDE mode or script URL was being read.
   const finalGnome = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
+  if (!finalGnome || finalGnome.source) {
+    return finalGnome;
+  }
+  if (!await kdeUnchanged()) {
+    return null;
+  }
+  if (!manual) {
+    return replacement;
+  }
+  const [http, https, bypass, reversed] = manual;
+  const flag = reversed?.trim().toLowerCase();
+  if (flag === undefined || !['', '0', 'false', 'no', 'off', '1', 'true', 'yes', 'on'].includes(flag)) {
+    return null;
+  }
 
-  return !finalGnome || finalGnome.source ? finalGnome : replacement;
+  return {
+    source: 'linux-system',
+    http_proxy: linuxEndpoint(http),
+    https_proxy: linuxEndpoint(https),
+    no_proxy: normalizeBypass(bypass),
+    ...(['1', 'true', 'yes', 'on'].includes(flag) && { reversedBypass: true })
+  };
 };
 
 export const discoverSystemProxy = (resolve = getSystemProxy, platform = process.platform): Promise<SystemProxyConfig> => {

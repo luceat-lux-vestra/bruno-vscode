@@ -622,6 +622,13 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
+  it('proxies only listed destinations for a reversed KDE exception list', async () => {
+    const system = { http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test', reversedBypass: true };
+    const route = (host: string) => resolveProxyRoute(new URL('http://' + host), 'system', undefined, system, {});
+    await expect(route('internal.test')).resolves.toMatchObject({ kind: 'proxy' });
+    await expect(route('external.test')).resolves.toEqual({ kind: 'direct' });
+  });
+
   it('does not start CONNECT when TLS preparation consumes the deadline', async () => {
     const agent = createRequestAgent(new URL('https://target.test'), new URL('http://proxy.test:8080'), {}) as HttpsProxyAgent<string>;
     const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
@@ -691,6 +698,53 @@ describe('proxy routing using the shared requests package', () => {
       }
     }
   }, 6000);
+
+  it.each(['ready', 'expired', 'cancelled', 'closed'])('holds a SOCKS tunnel until destination TLS is %s', async (outcome) => {
+    const agent = createRequestAgent(new URL('https://target.test'), new URL('socks5h://proxy.test:1080'), {}) as SocksProxyAgent;
+    const socket = new net.Socket();
+    const tunnel = new net.Socket() as tls.TLSSocket;
+    const connect = vi.spyOn(net, 'connect').mockReturnValue(socket);
+    const negotiate = vi.spyOn(SocksClient, 'createConnection').mockResolvedValue({ socket });
+    const secure = vi.spyOn(tls, 'connect').mockReturnValue(tunnel);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+    const controller = new AbortController();
+    try {
+      pendingProxyConnections.set(request, { signal: controller.signal, deadline: createRequestDeadline(100), onStart: vi.fn() });
+      const pending = agent.connect(request, { host: 'target.test', port: 443, secureEndpoint: true });
+      const settled = vi.fn();
+      void pending.then(settled, settled);
+      socket.emit('connect');
+      await vi.waitFor(() => expect(secure).toHaveBeenCalledOnce());
+      expect(settled).not.toHaveBeenCalled();
+      clock.mockReturnValue(outcome === 'expired' ? 101 : 99);
+      if (outcome === 'cancelled') {
+        controller.abort();
+      } else if (outcome === 'closed') {
+        tunnel.destroy();
+      } else {
+        tunnel.emit('secureConnect');
+      }
+      if (outcome === 'ready') {
+        await expect(pending).resolves.toBe(tunnel);
+        request.emit('socket', tunnel);
+      } else {
+        const error = outcome === 'cancelled' ? { name: 'AbortError' } : { code: outcome === 'expired' ? 'ECONNABORTED' : 'ECONNRESET' };
+        await expect(pending).rejects.toMatchObject(error);
+        expect(socket.destroyed).toBe(true);
+        expect(tunnel.destroyed).toBe(true);
+      }
+    } finally {
+      controller.abort();
+      clock.mockRestore();
+      secure.mockRestore();
+      negotiate.mockRestore();
+      connect.mockRestore();
+      tunnel.destroy();
+      socket.destroy();
+      agent.destroy();
+    }
+  });
 
   it('stops before SOCKS negotiation if TCP connects after the deadline but before abort', async () => {
     const agent = createRequestAgent(new URL('http://target.test'), new URL('socks5h://proxy.test:1080'), {}) as SocksProxyAgent;

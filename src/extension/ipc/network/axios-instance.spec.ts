@@ -5,7 +5,7 @@ import https from 'https';
 import net from 'net';
 import fs from 'fs';
 import FormData from 'form-data';
-import { mkdtemp, writeFile, rm } from 'fs/promises';
+import { mkdtemp, rename, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import tls from 'tls';
@@ -845,8 +845,9 @@ describe('axios-instance connection log', () => {
     const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
     const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig');
     try {
-      await instance.get('/health', { socketPath: '/tmp/bruno-test.sock', adapter });
-      expect(adapter.mock.calls[0][0]).toMatchObject({ url: '/health', socketPath: '/tmp/bruno-test.sock' });
+      const socketPath = join(tmpdir(), 'bruno-test.sock');
+      await instance.get('/health', { socketPath, adapter });
+      expect(adapter.mock.calls[0][0]).toMatchObject({ url: '/health', socketPath });
       expect(discovery).not.toHaveBeenCalled();
     } finally {
       discovery.mockRestore();
@@ -907,6 +908,26 @@ describe('axios-instance connection log', () => {
       }
       expect(response.status).toBe(200);
     } finally {
+      instance.dispose();
+    }
+  });
+
+  it('keeps the existing per-hop timeout for a followed redirect', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const instance = createAxiosInstance({ proxyMode: 'off', timeout: 100 });
+    const respond = createStubAdapter([{ status: 302, headers: { location: '/next' } }, { status: 200 }]);
+    let elapsed = 0;
+    const adapter: AxiosAdapter = (config) => {
+      elapsed += 75;
+      clock.mockReturnValue(elapsed);
+
+      return respond(config);
+    };
+    try {
+      await expect(instance.get(baseUrl + '/start', { adapter })).resolves.toMatchObject({ status: 200 });
+      expect(elapsed).toBe(150);
+    } finally {
+      clock.mockRestore();
       instance.dispose();
     }
   });
@@ -1196,27 +1217,29 @@ describe('axios-instance connection log', () => {
     const proxy = http.createServer((req, res) => {
       res.end(JSON.stringify({ target: req.url, host: req.headers.host }));
     });
+    let instance: ReturnType<typeof createAxiosInstance> | undefined;
     try {
       proxy.listen(0, '127.0.0.1');
       await once(proxy, 'listening');
-      const instance = createAxiosInstance({
+      instance = createAxiosInstance({
+        timeout: 3000,
         proxyMode: 'on',
         proxyConfig: { hostname: '127.0.0.1', port: (proxy.address() as { port: number }).port }
       });
       for (const headers of [{ Host: 'virtual.example' }, {}]) {
         const response = await instance.request({ url: 'http://192.0.2.10:8080/ping', params: { q: 'one' }, headers });
-        const chunks: Buffer[] = [];
-        for await (const chunk of response.data as Readable) {
-          chunks.push(Buffer.from(chunk));
-        }
-        expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({
+        const body = await readResponseBody(response.data, response.request);
+        expect(JSON.parse(body.toString())).toEqual({
           target: 'http://192.0.2.10:8080/ping?q=one',
           host: headers.Host || '192.0.2.10:8080'
         });
       }
     } finally {
-      proxy.close();
+      instance?.dispose();
       proxy.closeAllConnections?.();
+      if (proxy.listening) {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      }
     }
   });
 
@@ -2168,13 +2191,20 @@ describe('axios-instance connection log', () => {
     const resolution = vi.spyOn(proxyUtils, 'resolveProxyRoute').mockImplementation(() =>
       new Promise((resolve) => { finishResolution = resolve; }));
     const adapter = vi.fn(createStubAdapter([{ status: 200 }]));
+    const instance = createAxiosInstance({ proxyMode: 'system' });
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {
-      await expect(createAxiosInstance({ proxyMode: 'system' }).request({ url: 'http://example.com', timeout: 100, adapter }))
+      const failure = expect(instance.request({ url: 'http://example.com', timeout: 100, adapter }))
         .rejects.toMatchObject({ code: AxiosError.ECONNABORTED, message: 'timeout of 100ms exceeded' });
+      await vi.advanceTimersByTimeAsync(0);
       expect(resolution).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(100);
+      await failure;
       expect(adapter).not.toHaveBeenCalled();
     } finally {
       finishResolution?.({ kind: 'direct' });
+      vi.useRealTimers();
+      instance.dispose();
       resolution.mockRestore();
       discovery.mockRestore();
     }
@@ -2385,7 +2415,7 @@ describe('multipart file stream lifecycle', () => {
 
   it.each(['invalid', 'timeout', 'cancel'] as const)('closes file parts after pre-dispatch %s', async (mode) => {
     await withFile(async (directory, file) => {
-      const open = vi.spyOn(fs, 'createReadStream');
+      const open = vi.spyOn(fs.promises, 'open');
       const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockImplementation(() => new Promise(() => {}));
       const controller = new AbortController();
       let form: ReturnType<typeof createFormData> | undefined;
@@ -2429,7 +2459,7 @@ describe('multipart file stream lifecycle', () => {
 
   it('closes earlier file parts if multipart construction fails', async () => {
     await withFile(async (directory, file) => {
-      const open = vi.spyOn(fs, 'createReadStream');
+      const open = vi.spyOn(fs.promises, 'open');
       try {
         expect(() => createFormData([
           { name: 'upload', type: 'file', value: [file, '../outside.txt'] }
@@ -2590,7 +2620,9 @@ describe('multipart file stream lifecycle', () => {
     const release = reserveLocalReadSlot();
     let finish!: (stat: fs.Stats) => void;
     const held = new Promise<fs.Stats>((resolve) => { finish = resolve; });
-    const stat = vi.spyOn(fs.promises, 'stat').mockReturnValueOnce(held);
+    const close = vi.fn(async () => {});
+    const stat = vi.fn(() => held);
+    const open = vi.spyOn(fs.promises, 'open').mockResolvedValueOnce({ stat, close } as unknown as fs.promises.FileHandle);
     const create = vi.spyOn(http.Agent.prototype, 'createConnection');
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     const guard = new Promise<never>((_, reject) => {
@@ -2616,6 +2648,8 @@ describe('multipart file stream lifecycle', () => {
       finish({ size: 10 } as fs.Stats);
       await vi.advanceTimersByTimeAsync(0);
       reserveLocalReadSlot()();
+      expect(close).toHaveBeenCalledOnce();
+      expect(open).toHaveBeenCalledOnce();
       expect(stat).toHaveBeenCalledOnce();
       expect(create).not.toHaveBeenCalled();
     } finally {
@@ -2625,19 +2659,67 @@ describe('multipart file stream lifecycle', () => {
       vi.useRealTimers();
       clearTimeout(watchdog);
       create.mockRestore();
-      stat.mockRestore();
+      open.mockRestore();
       instance.dispose();
     }
   });
 
-  it.each(['multipart payload', ''])('measures lazy file parts without opening them (payload=%j)', async (payload) => {
+  it('keeps native reads available when two multipart uploads are paused between chunks', async () => {
+    await withFile(async (directory, file) => {
+      await writeFile(file, Buffer.alloc(256 * 1024, 97));
+      const forms = Array.from({ length: 2 }, () => createFormData([{ name: 'upload', type: 'file', value: [file] }], directory));
+      try {
+        for (const form of forms) {
+          await measureMultipartFiles(form, new AbortController().signal);
+          let paused = false;
+          form.on('data', (chunk) => {
+            if (Buffer.isBuffer(chunk)) {
+              form.pause();
+              paused = true;
+            }
+          });
+          form.resume();
+          await vi.waitFor(() => expect(paused).toBe(true));
+        }
+        await vi.waitFor(() => {
+          const release = reserveLocalReadSlot();
+          try {
+            reserveLocalReadSlot()();
+          } finally {
+            release();
+          }
+        });
+      } finally {
+        forms.forEach(releaseFormData);
+      }
+    });
+  });
+
+  it('rejects non-regular multipart inputs and closes earlier descriptors', async () => {
+    await withFile(async (directory, file) => {
+      const form = createFormData([{ name: 'upload', type: 'file', value: [file, directory] }], directory);
+      const open = vi.spyOn(fs.promises, 'open');
+      try {
+        await expect(measureMultipartFiles(form, new AbortController().signal)).rejects.toThrow();
+        const first = await open.mock.results[0].value;
+        await vi.waitFor(() => expect(first.fd).toBe(-1));
+      } finally {
+        releaseFormData(form);
+        open.mockRestore();
+      }
+    });
+  });
+
+  it.each(['multipart payload', ''])('sends the measured files even after atomic replacement (payload=%j)', async (payload) => {
     await withFile(async (directory, file) => {
       await writeFile(file, payload);
-      const open = vi.spyOn(fs, 'createReadStream');
+      const open = vi.spyOn(fs.promises, 'open');
       const form = createFormData([{ name: 'upload', type: 'file', value: [file, file, file] }], directory);
       try {
         const length = await measureMultipartFiles(form, new AbortController().signal);
-        expect(open).not.toHaveBeenCalled();
+        expect(open).toHaveBeenCalledTimes(3);
+        await rename(file, join(directory, 'original.txt'));
+        await writeFile(file, 'replacement');
         const chunks: Buffer[] = [];
         const complete = new Promise<void>((resolve, reject) => {
           form.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
@@ -2646,9 +2728,11 @@ describe('multipart file stream lifecycle', () => {
         });
         form.resume();
         await complete;
-        expect(Buffer.concat(chunks).length).toBe(length);
-        expect(open).toHaveBeenCalledTimes(3);
-        expect(open.mock.results.every(({ value }) => value.closed)).toBe(true);
+        const body = Buffer.concat(chunks);
+        expect(body.length).toBe(length);
+        expect(body.toString()).not.toContain('replacement');
+        const handles = await Promise.all(open.mock.results.map(({ value }) => value));
+        expect(handles.every((handle) => handle.fd === -1)).toBe(true);
       } finally {
         releaseFormData(form);
         open.mockRestore();
@@ -2656,9 +2740,9 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
-  it('uploads more than two file parts without opening them ahead of consumption', async () => {
+  it.each([3, 65])('uploads %i parts using measured or streaming framing', async (count) => {
     await withFile(async (directory, file) => {
-      const open = vi.spyOn(fs, 'createReadStream');
+      const open = vi.spyOn(fs.promises, 'open');
       const chunks: Buffer[] = [];
       let declaredLength: string | undefined;
       const local = http.createServer((req, res) => {
@@ -2667,17 +2751,18 @@ describe('multipart file stream lifecycle', () => {
         req.on('end', () => res.end('ok'));
       });
       const instance = createAxiosInstance({ proxyMode: 'off', timeout: 5000 });
-      const form = createFormData([{ name: 'upload', type: 'file', value: [file, file, file] }], directory);
+      const form = createFormData([{ name: 'upload', type: 'file', value: Array(count).fill(file) }], directory);
       try {
         expect(open).not.toHaveBeenCalled();
         local.listen(0, '127.0.0.1');
         await once(local, 'listening');
         const response = await instance.post('http://127.0.0.1:' + (local.address() as net.AddressInfo).port, form, { headers: form.getHeaders() });
         await readResponseBody(response.data, response.request);
-        expect(open).toHaveBeenCalledTimes(3);
-        expect(Buffer.concat(chunks).toString().match(/multipart payload/g)).toHaveLength(3);
-        expect(declaredLength).toBe(String(Buffer.concat(chunks).length));
-        expect(open.mock.results.every(({ value }) => value.closed)).toBe(true);
+        expect(open).toHaveBeenCalledTimes(count);
+        expect(Buffer.concat(chunks).toString().match(/multipart payload/g)).toHaveLength(count);
+        expect(declaredLength).toBe(count === 3 ? String(Buffer.concat(chunks).length) : undefined);
+        const handles = await Promise.all(open.mock.results.map(({ value }) => value));
+        expect(handles.every((handle) => handle.fd === -1)).toBe(true);
       } finally {
         instance.dispose();
         releaseFormData(form);
@@ -2706,7 +2791,7 @@ describe('multipart file stream lifecycle', () => {
           res.end(req.url === '/start' ? undefined : 'ok');
         });
       });
-      const open = vi.spyOn(fs, 'createReadStream');
+      const open = vi.spyOn(fs.promises, 'open');
       const route = vi.spyOn(proxyUtils, 'resolveProxyRoute');
       let form: ReturnType<typeof createFormData> | undefined;
       let instance: ReturnType<typeof createAxiosInstance> | undefined;
@@ -2742,8 +2827,8 @@ describe('multipart file stream lifecycle', () => {
         }
         expect(open).toHaveBeenCalledTimes(fails ? 1 : 2);
         instance.dispose();
-        const streams = open.mock.results.map((result) => result.value as fs.ReadStream);
-        await vi.waitFor(() => expect(streams.every((stream) => stream.closed)).toBe(true));
+        const handles = await Promise.all(open.mock.results.map(({ value }) => value));
+        await vi.waitFor(() => expect(handles.every((handle) => handle.fd === -1)).toBe(true));
       } finally {
         instance?.dispose();
         releaseFormData(form);

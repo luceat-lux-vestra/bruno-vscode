@@ -25,6 +25,41 @@ export const classifyProxyConnectionFailure = (error: unknown, signal?: AbortSig
   return error;
 };
 
+// ClientRequest may flush buffered bytes immediately on socket assignment.
+// Wait for the destination handshake and reject a stale connection first.
+const waitForDestinationTls = async (socket: tls.TLSSocket, signal: AbortSignal, deadline?: RequestDeadline): Promise<void> => {
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      socket.off('secureConnect', ready);
+      socket.off('error', fail);
+      socket.off('close', closed);
+      signal.removeEventListener('abort', abort);
+    };
+    const ready = () => {
+      cleanup();
+      resolve();
+    };
+    const fail = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const closed = () => fail(Object.assign(new Error('Destination closed during TLS negotiation'), { code: 'ECONNRESET' }));
+    const abort = () => fail(signal.reason);
+    socket.once('secureConnect', ready);
+    socket.once('error', fail);
+    socket.once('close', closed);
+    signal.addEventListener('abort', abort, { once: true });
+    if (socket.destroyed) {
+      closed();
+    }
+  });
+  signal.throwIfAborted();
+  if (deadline) {
+    remainingRequestTime(deadline);
+  }
+};
+
 /** Own the SOCKS socket until handoff so abort can close it before ClientRequest owns it.
  * The library still implements SOCKS4/4a/5/5h negotiation and authentication. */
 const connectSocks = async (
@@ -112,6 +147,7 @@ const connectSocks = async (
     }
     signal.throwIfAborted();
     remainingHandshakeTime();
+    clearTimeout(handshakeTimer);
 
     if (options.secureEndpoint) {
       const { host: tlsHost, port: _port, path: _path, ...tlsOptions } = options;
@@ -122,9 +158,7 @@ const connectSocks = async (
         servername: net.isIP(tlsHost) ? '' : tlsOptions.servername ?? tlsHost,
         socket
       });
-      // If TLS fails before assignment, close the underlying SOCKS connection too.
-      tunnel.once('error', () => socket?.destroy());
-      remainingHandshakeTime();
+      await waitForDestinationTls(tunnel, signal, deadline);
     }
     // Keep ownership through the handoff, including TLS setup.
     request.once('socket', release);
@@ -361,13 +395,14 @@ const connectHttpTunnel = async (
       }
       if (options.secureEndpoint) {
         const { host: destination, port: _port, path: _path, ...tlsOptions } = options;
-        handoff = tls.connect({
+        const tunnel = tls.connect({
           ...tlsOptions,
           host: destination,
           servername: net.isIP(destination) ? '' : tlsOptions.servername ?? destination,
           socket
         });
-        handoff.once('error', () => socket.destroy());
+        handoff = tunnel;
+        await waitForDestinationTls(tunnel, signal, deadline);
       } else {
         handoff = socket;
       }
