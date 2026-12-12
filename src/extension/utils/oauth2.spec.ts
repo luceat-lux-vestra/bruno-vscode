@@ -939,8 +939,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
       });
       expect(clear).toHaveBeenCalledTimes(phase === 'refresh' ? 0 : 1);
       if (phase === 'refresh') {
-        expect(result).toMatchObject({ credentials: newer, credentialsRetained: true });
-        expect(result.error).toBeUndefined();
+        expect(result).toMatchObject({ credentials: null, credentialsRetained: true });
         expect(result.debugInfo?.data).toMatchObject([{ response: { status: 400, data: { error: 'invalid_grant' } } }]);
 
         return;
@@ -976,7 +975,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
           request: { oauth2: { accessTokenUrl: 'https://token.test', refreshTokenUrl: 'https://refresh.test',
             clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
         });
-        expect(result).toMatchObject({ url: 'https://token.test', credentials: current, credentialsRetained: true });
+        expect(result).toMatchObject({ url: 'https://token.test', credentials: null, credentialsRetained: true });
         expect(result.debugInfo?.data).toMatchObject([{ request: { url: 'https://refresh.test' }, response: { status: 200 } }]);
         expect(exchange).toHaveBeenCalledOnce();
         expect(update).not.toHaveBeenCalled();
@@ -987,7 +986,54 @@ describe('OAuth2 refresh credential lifecycle', () => {
       }
     });
 
-  test('both parallel requests use the first successfully refreshed token', async () => {
+  test.each(['write', 'clear then write'] as const)('keeps fresh client grants separate on a shared key after %s', async (mutation) => {
+    const key = { collectionUid: 'shared', url: 'https://token.test', credentialsId: 'default' };
+    const originalAdapter = axios.defaults.adapter;
+    let stored: Record<string, unknown> | null = null;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
+      stored = credentials ?? null;
+      return undefined;
+    });
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    try {
+      axios.defaults.adapter = async (config) => {
+        const clientId = new URLSearchParams(config.data).get('client_id');
+        if (clientId === 'A') {
+          started();
+          await gate;
+        }
+        return createMockAdapter({ access_token: clientId }).adapter(config);
+      };
+      const send = (clientId: string) => getOAuth2TokenUsingClientCredentials({
+        collectionUid: key.collectionUid,
+        request: { oauth2: { accessTokenUrl: key.url, credentialsPlacement: 'body', autoFetchToken: true, clientId } }
+      });
+      const first = send('A');
+      await running;
+      if (mutation === 'clear then write') clearOauth2Credentials(key);
+      const second = await send('B');
+      release();
+      const late = await first;
+      expect(second.credentials?.access_token).toBe('B');
+      expect(late.credentials?.access_token).toBe(mutation === 'write' ? 'A' : undefined);
+      expect(late.credentialsRetained).toBe(true);
+      expect(stored).toMatchObject({ access_token: 'B' });
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      axios.defaults.adapter = originalAdapter;
+      read.mockRestore();
+      write.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  test.each(['identical', 'different client', 'different scope'])('shares parallel refresh results only for equivalent inputs (%s)', async (inputs) => {
     let stored: Record<string, unknown> = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
     const originalAdapter = axios.defaults.adapter;
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
@@ -1005,15 +1051,20 @@ describe('OAuth2 refresh credential lifecycle', () => {
         if (!first) await saved;
         return createMockAdapter({ access_token: first ? 'winner' : 'late' }).adapter(config);
       };
-      const send = () => getOAuth2TokenUsingClientCredentials({
+      const send = (second: boolean) => getOAuth2TokenUsingClientCredentials({
         collectionUid: 'parallel',
-        request: { oauth2: { accessTokenUrl: 'https://token.test', clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
+        request: { oauth2: {
+          accessTokenUrl: 'https://token.test', autoRefreshToken: true, autoFetchToken: true,
+          clientId: second && inputs === 'different client' ? 'other' : 'id',
+          scope: second && inputs === 'different scope' ? 'write' : 'read'
+        } }
       });
-      const results = await Promise.all([send(), send()]);
+      const results = await Promise.all([send(false), send(true)]);
       expect(calls).toBe(2);
       expect(write).toHaveBeenCalledOnce();
+      expect(results[0].credentials?.access_token).toBe('winner');
+      expect(results[1].credentials?.access_token).toBe(inputs === 'identical' ? 'winner' : undefined);
       for (const result of results) {
-        expect(result.credentials?.access_token).toBe('winner');
         expect(result.debugInfo?.data).toMatchObject([{ response: { status: 200 } }]);
       }
     } finally {
@@ -1061,7 +1112,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
         });
         expect(result.debugInfo?.data).toMatchObject([{ response: { status: 400 } }, { response: { status: 200 } }]);
         const expected = mutation === 'replace' ? 'newer' : mutation === 'unrelated' ? 'fallback' : undefined;
-        expect(result.credentials?.access_token).toBe(expected);
+        expect(result.credentials?.access_token).toBe(mutation === 'unrelated' ? 'fallback' : undefined);
         expect(stored?.access_token).toBe(expected);
         expect(write).toHaveBeenCalledTimes(expected ? 1 : 0);
       } finally {

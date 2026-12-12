@@ -44,6 +44,7 @@ import { getCollectionFormat } from '../../utils/filesystem';
 import { doesItExist, readText } from '../../utils/file';
 import { parseRequest, parseFolder } from '../../utils/parse';
 import { registerOAuth2Handlers, applyOAuth2ToRequest, publishOAuth2Update } from './oauth2-handlers';
+import { OAuth2AuthorizationError } from '../../utils/oauth2';
 import {
   runPreRequestScript,
   runPostResponseVars,
@@ -571,6 +572,9 @@ const executeRequest = async (
 
     return result;
   } catch (caught) {
+    if (caught instanceof OAuth2AuthorizationError) {
+      request.oauth2Credentials = { ...caught.update, folderUid: request.oauth2Credentials?.folderUid };
+    }
     let error = normalizeRequestFailure(caught);
     let axiosError = error as AxiosError;
 
