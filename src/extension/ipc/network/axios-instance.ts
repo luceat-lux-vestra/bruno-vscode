@@ -341,6 +341,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     // Resolve against the final URL, not the original collection item. The same interceptor
     // also runs on redirects, OAuth token requests and digest authentication retries.
     let target: URL | undefined;
+    let explicitPort = false;
     if (options.proxyMode !== undefined && !requestConfig.socketPath && (requestConfig.url || requestConfig.baseURL)) {
       try {
         target = new URL(instance.getUri({ ...requestConfig, params: null }));
@@ -356,6 +357,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         }
         try {
           target = new URL(serialized);
+          // WHATWG URL strips an explicit default port. KIO distinguishes
+          // an omitted port from :80 or :443 when matching exceptions.
+          explicitPort = !!target.port || /^https?:\/\/[^/?#\\]*:\d+(?:[/?#\\]|$)/i.test(serialized.trim());
         } catch {
           throw new AxiosError('An absolute request URL or a valid baseURL is required', AxiosError.ERR_INVALID_URL, requestConfig);
         }
@@ -373,7 +377,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       : undefined;
     const route = target && isNetworkTarget
       ? await waitForProxyResolution(
-          () => resolveProxyRoute(target, proxyMode, proxyConfig, system, tlsOptions, requestConfig.signal, deadline),
+          () => resolveProxyRoute(target, proxyMode, proxyConfig, system, tlsOptions, requestConfig.signal, deadline, explicitPort),
           requestConfig.signal, deadline
         )
       : undefined;
@@ -440,10 +444,12 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     // Refresh the per-hop timeout for the VS Code-managed route as well. A caller's
     // custom transport still takes precedence when no timeline was requested.
     if (!route || route.kind === 'vscode-managed') {
+      // The host can choose a direct route on any hop. Only the selected
+      // forward proxy above may receive caller-supplied proxy credentials.
+      requestConfig.headers.delete('Proxy-Authorization');
       // Redirects and auth retries copy the previous Axios config. An explicit
       // agent from an earlier hop must not escape into the VS Code-managed path.
       if (previousRoute?.useExplicitAgent) {
-        requestConfig.headers.delete('Proxy-Authorization');
         requestConfig.httpAgent = undefined;
         requestConfig.httpsAgent = defaultHttpsAgent;
       }

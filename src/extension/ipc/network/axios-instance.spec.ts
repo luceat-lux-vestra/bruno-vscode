@@ -770,6 +770,53 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each([true, false])('strips proxy credentials from the first host-managed request (auto=%s)', async (autoDetect) => {
+    const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({ autoDetect });
+    const instance = createAxiosInstance({ proxyMode: 'system', timeout: 3000 });
+    const seen: http.IncomingHttpHeaders[] = [];
+    const server = http.createServer((req, res) => {
+      seen.push(req.headers);
+      res.end('ok');
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const response = await instance.get('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, {
+        headers: { 'pRoXy-AuThOrIzAtIoN': 'Basic proxy', Authorization: 'Bearer destination' }
+      });
+      for await (const _chunk of response.data as Readable) {
+        // Consume the response before disposing the host transport.
+      }
+      expect(seen).toHaveLength(1);
+      expect(seen[0]['proxy-authorization']).toBeUndefined();
+      expect(seen[0].authorization).toBe('Bearer destination');
+    } finally {
+      instance.dispose();
+      discovery.mockRestore();
+      server.closeAllConnections();
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  });
+
+  it.each(['service.test:443', 'https://service.test:443'])('matches KDE %s only for an explicit port', async (no_proxy) => {
+    const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({
+      https_proxy: 'http://proxy.test:3128', no_proxy, kdeBypass: 'exclude'
+    });
+    const instance = createAxiosInstance({ proxyMode: 'system' });
+    const adapter = vi.fn(createStubAdapter([{ status: 200 }, { status: 200 }]));
+    try {
+      await instance.get('https://service.test/path:443?port=:443', { adapter });
+      await instance.get('https://service.test:443/', { adapter });
+      expect(adapter.mock.calls[0][0].httpsAgent.proxy.hostname).toBe('proxy.test');
+      expect(adapter.mock.calls[1][0].httpsAgent.proxy).toBeUndefined();
+    } finally {
+      instance.dispose();
+      discovery.mockRestore();
+    }
+  });
+
   it('restores the host transport and default agent when a redirect has no system route', async () => {
     const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({ http_proxy: 'http://proxy.test:8080' });
     const instance = createAxiosInstance({ proxyMode: 'system' });

@@ -425,7 +425,7 @@ export type ProxyRoute =
 export const resolveProxyRoute = async (
   target: URL, mode: 'off' | 'on' | 'system', config?: ProxyConfig,
   system?: SystemProxyConfig, tlsOptions: https.AgentOptions = {},
-  signal?: AxiosRequestConfig['signal'], deadline?: RequestDeadline
+  signal?: AxiosRequestConfig['signal'], deadline?: RequestDeadline, explicitPort = !!target.port
 ): Promise<ProxyRoute> => {
   if (mode === 'off') {
     return { kind: 'direct' };
@@ -452,7 +452,7 @@ export const resolveProxyRoute = async (
     return proxy ? { kind: 'proxy', url: proxy } : { kind: 'direct' };
   }
   if (mode === 'system') {
-    const matched = matchesSystemBypass(target, system?.no_proxy, system?.kdeBypass ? 'kde' : system?.windowsBypass);
+    const matched = matchesSystemBypass(target, system?.no_proxy, system?.kdeBypass ? 'kde' : system?.windowsBypass, explicitPort);
     if (system?.kdeBypass === 'only' ? !matched : matched) {
       return { kind: 'direct' };
     }
