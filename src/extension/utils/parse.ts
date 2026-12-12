@@ -1,6 +1,7 @@
 import { stripDirtyMarker } from './dirty-marker';
 import { Uri } from 'vscode';
 import { Worker } from 'worker_threads';
+import { createTimeoutProbeQueue, isTimeoutProbeBusy } from './timeout-probe-queue';
 
 const { hasExplicitZeroTimeout } = require('./parse-timeout-probe.js') as {
   hasExplicitZeroTimeout: (source: string, format?: string) => boolean;
@@ -68,7 +69,7 @@ export const preserveTimeoutForSerialization = (item: any, format?: string): any
 const PROBE_WORKER_IDLE_MS = 30_000;
 let probeWorker: Worker | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
-let probeQueue: Promise<void> = Promise.resolve();
+const probeQueue = createTimeoutProbeQueue();
 let probeGeneration = 0;
 let probeDisposed = false;
 
@@ -117,7 +118,7 @@ const getProbeWorker = (): Worker => {
 
 const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean> => {
   const generation = probeGeneration;
-  const result = probeQueue.then(async () => {
+  return probeQueue.enqueue(source, async () => {
     if (probeDisposed || generation !== probeGeneration) {
       throw new Error('Timeout recovery worker is disposed');
     }
@@ -163,9 +164,6 @@ const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean
       }
     }
   });
-  probeQueue = result.then((): void => {}, (): void => {});
-
-  return result;
 };
 
 // Collection files go through these wrappers so a marker persisted by an older build still
@@ -209,6 +207,11 @@ export async function parseLargeRequestWithRedaction(bruContent: string): Promis
   try {
     return await parseRequestViaWorker(bruContent) as ParsedRequest;
   } catch (err) {
+    // Saturation is backpressure, not a reason to parse another large file
+    // synchronously on the extension host.
+    if (isTimeoutProbeBusy(err)) {
+      throw err;
+    }
     console.warn('Worker parsing failed, falling back to sync:', err);
     return parseRequest(bruContent) as ParsedRequest;
   }
