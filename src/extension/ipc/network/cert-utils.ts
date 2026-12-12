@@ -6,7 +6,7 @@ import { get } from 'lodash';
 import { preferencesUtil } from '../../store/preferences';
 import { getBrunoConfig } from '../../store/bruno-config';
 import { interpolateString, InterpolationOptions } from './interpolate-string';
-import { withLocalReadSlot } from './request-lifecycle';
+import { waitForProxyResolution, withLocalReadSlot } from './request-lifecycle';
 import type { ProxyConfig } from './proxy-utils';
 
 // The shared converter handles legacy collection proxy/auth settings.
@@ -111,6 +111,37 @@ function mergeCA(...args: (string | string[])[]): string {
   return [...ca].join('\n');
 }
 
+// Share only concurrent reads. A caller can leave without aborting a file
+// another request still needs. The slot follows native I/O through cleanup.
+const certificateReads = new Map<string, { result: Promise<Buffer>; controller: AbortController; readers: number }>();
+
+const readCertificate = async (file: string, signal?: AbortSignal): Promise<Buffer> => {
+  signal?.throwIfAborted();
+  let entry = certificateReads.get(file);
+  if (!entry) {
+    const controller = new AbortController();
+    const result = withLocalReadSlot(() => fs.promises.readFile(file, { signal: controller.signal }));
+    entry = { result, controller, readers: 0 };
+    certificateReads.set(file, entry);
+    const release = () => {
+      if (certificateReads.get(file) === entry) {
+        certificateReads.delete(file);
+      }
+    };
+    void result.then(release, release);
+  }
+  entry.readers++;
+  try {
+    return await waitForProxyResolution(() => entry.result, signal);
+  } finally {
+    entry.readers--;
+    if (!entry.readers && certificateReads.get(file) === entry) {
+      certificateReads.delete(file);
+      entry.controller.abort();
+    }
+  }
+};
+
 async function getNodeExtraCACerts(signal?: AbortSignal): Promise<string[]> {
   const extraCACertPath = process.env.NODE_EXTRA_CA_CERTS;
   if (!extraCACertPath) {
@@ -118,7 +149,7 @@ async function getNodeExtraCACerts(signal?: AbortSignal): Promise<string[]> {
   }
 
   try {
-    const extraCACert = await withLocalReadSlot(() => fs.promises.readFile(extraCACertPath, { encoding: 'utf8', signal }));
+    const extraCACert = (await readCertificate(extraCACertPath, signal)).toString('utf8');
 
     return extraCACert.trim() ? [extraCACert] : [];
   } catch (err) {
@@ -140,7 +171,7 @@ const getCACertificates = async (
   const customCerts: string[] = [];
   if (caCertFilePath) {
     try {
-      const customCert = await withLocalReadSlot(() => fs.promises.readFile(caCertFilePath, { encoding: 'utf8', signal }));
+      const customCert = (await readCertificate(caCertFilePath, signal)).toString('utf8');
       if (customCert.trim()) {
         customCerts.push(customCert);
       }
@@ -241,9 +272,9 @@ const getCertsAndProxyConfig = async ({
             let keyFilePath = interpolateString(clientCert?.keyFilePath || '', interpolationOptions);
             keyFilePath = path.isAbsolute(keyFilePath) ? keyFilePath : path.join(collectionPath, keyFilePath);
 
-            httpsAgentRequestFields.cert = await withLocalReadSlot(() => fs.promises.readFile(certFilePath, { signal }));
+            httpsAgentRequestFields.cert = await readCertificate(certFilePath, signal);
             signal?.throwIfAborted();
-            httpsAgentRequestFields.key = await withLocalReadSlot(() => fs.promises.readFile(keyFilePath, { signal }));
+            httpsAgentRequestFields.key = await readCertificate(keyFilePath, signal);
           } catch (err) {
             signal?.throwIfAborted();
             if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') {
@@ -256,7 +287,7 @@ const getCertsAndProxyConfig = async ({
           try {
             let pfxFilePath = interpolateString(clientCert?.pfxFilePath || '', interpolationOptions);
             pfxFilePath = path.isAbsolute(pfxFilePath) ? pfxFilePath : path.join(collectionPath, pfxFilePath);
-            httpsAgentRequestFields.pfx = await withLocalReadSlot(() => fs.promises.readFile(pfxFilePath, { signal }));
+            httpsAgentRequestFields.pfx = await readCertificate(pfxFilePath, signal);
           } catch (err) {
             signal?.throwIfAborted();
             if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') {

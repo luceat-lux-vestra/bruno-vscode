@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { withLocalReadSlot } from '../ipc/network/request-lifecycle';
 
 export interface FileBodyEntry {
   filePath?: string | null;
@@ -39,14 +40,23 @@ export const readFileBody = async (
   const resolvedPath = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(collectionPath, filePath);
 
   signal?.throwIfAborted();
-  const stats = await fs.promises.stat(resolvedPath).catch((): null => null);
-  signal?.throwIfAborted();
-  if (!stats?.isFile()) {
-    throw new Error(`File not found for request body: ${filePath}`);
-  }
 
-  return {
-    data: await fs.promises.readFile(resolvedPath, { signal }),
-    contentType: (entry.contentType || '').trim() || DEFAULT_FILE_BODY_CONTENT_TYPE
-  };
+  return withLocalReadSlot(async () => {
+    const stats = await fs.promises.stat(resolvedPath).catch((error: NodeJS.ErrnoException): null => {
+      if (error.code === 'EBUSY') {
+        throw error;
+      }
+
+      return null;
+    });
+    signal?.throwIfAborted();
+    if (!stats?.isFile()) {
+      throw new Error(`File not found for request body: ${filePath}`);
+    }
+
+    return {
+      data: await fs.promises.readFile(resolvedPath, { signal }),
+      contentType: (entry.contentType || '').trim() || DEFAULT_FILE_BODY_CONTENT_TYPE
+    };
+  });
 };

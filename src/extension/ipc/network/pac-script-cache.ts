@@ -1,5 +1,7 @@
 import axios, { AxiosError } from 'axios';
 import https from 'https';
+import dns from 'dns';
+import type { LookupFunction } from 'net';
 import http from 'http';
 import { createHash } from 'crypto';
 import { constants } from 'fs';
@@ -178,6 +180,7 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   const signal = controller.signal;
   const operation = (async (): Promise<string | undefined> => {
     let agent: https.Agent | undefined;
+    let lookupSettled: Promise<void> | undefined;
     try {
       let url = new URL(source);
       if (url.protocol === 'file:') {
@@ -211,9 +214,26 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
             callback(response);
           };
 
+          // Aborting a socket does not cancel getaddrinfo. A redirect can
+          // start its next lookup only after the preceding hop has resolved.
+          const resolveHost: LookupFunction = options.lookup ?? dns.lookup;
+          const lookup: LookupFunction = (host, settings, callback) => {
+            let done!: () => void;
+            lookupSettled = new Promise<void>((resolve) => { done = resolve; });
+            try {
+              resolveHost(host, settings, (...args) => {
+                done();
+                callback(...args);
+              });
+            } catch (error) {
+              done();
+              throw error;
+            }
+          };
+
           return options.protocol === 'https:'
-            ? https.request({ ...options, ...trust }, capture)
-            : http.request(options, capture);
+            ? https.request({ ...options, ...trust, lookup }, capture)
+            : http.request({ ...options, lookup }, capture);
         }
       };
       for (let redirects = 0; ; redirects++) {
@@ -288,6 +308,9 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
       return undefined;
     } finally {
       agent?.destroy();
+      if (lookupSettled) {
+        await lookupSettled;
+      }
     }
   })();
   // The HTTP reservation follows the underlying operation, not the evictable

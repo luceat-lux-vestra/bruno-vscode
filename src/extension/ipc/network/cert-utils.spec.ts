@@ -88,6 +88,35 @@ describe('getCertsAndProxyConfig TLS settings', () => {
     }
   });
 
+  it('shares extra CA reads across callers with independent cancellation and reloads after settlement', async () => {
+    vi.stubEnv('NODE_EXTRA_CA_CERTS', 'extra.pem');
+    let release!: (data: Buffer) => void;
+    const read = vi.spyOn(fs.promises, 'readFile')
+      .mockImplementationOnce(() => new Promise<Buffer>((resolve) => { release = resolve; }))
+      .mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'ENOENT' }))
+      .mockResolvedValueOnce(Buffer.from('new extra'));
+    const caller = new AbortController();
+    try {
+      const first = certsAndProxyConfig(caller.signal);
+      const others = [certsAndProxyConfig(), certsAndProxyConfig()];
+      expect(read).toHaveBeenCalledOnce();
+      caller.abort();
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      expect((read.mock.calls[0][1] as { signal: AbortSignal }).signal.aborted).toBe(false);
+      release(Buffer.from('old extra'));
+      for (const result of await Promise.all(others)) {
+        expect(result.httpsAgentRequestFields.ca).toContain('old extra');
+      }
+      expect((await certsAndProxyConfig()).httpsAgentRequestFields.caCertificatesCount?.extra).toBe(0);
+      expect((await certsAndProxyConfig()).httpsAgentRequestFields.ca).toContain('new extra');
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      release?.(Buffer.alloc(0));
+      read.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('holds native read slots after abort until the underlying filesystem operations settle', async () => {
     preferences.useCustomCa = true;
     preferences.customCaPath = 'custom.pem';

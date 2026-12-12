@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import axios from 'axios';
 import https from 'https';
+import dns from 'dns';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { proxyTestTls } from './proxy-test-tls.fixture';
@@ -88,6 +89,39 @@ describe('PAC download cache', () => {
       releases.forEach((release) => release({ status: 200, data: Readable.from(['late']) }));
       await vi.advanceTimersByTimeAsync(0);
       get.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains HTTP reservations after cancellation until native PAC lookups complete', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const releases: Array<() => void> = [];
+    const lookup = vi.spyOn(dns, 'lookup').mockImplementation(((_host, _options, callback) => {
+      releases.push(() => callback(Object.assign(new Error('temporary'), { code: 'EAI_AGAIN' })));
+    }) as typeof dns.lookup);
+    const source = (index: number) => 'http://pending-dns-' + index + '.test/proxy.pac';
+    try {
+      const requests = Array.from({ length: 8 }, (_, index) => getPacScript(source(index), {}));
+      const results = Promise.allSettled(requests);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(releases).toHaveLength(8);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect((await results).every((r) => r.status === 'rejected' && r.reason.code === 'ECONNABORTED')).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(getPacScript(source(8), {})).rejects.toBeInstanceOf(PacLoaderBusyError);
+      expect(lookup).toHaveBeenCalledTimes(8);
+      releases.shift()!();
+      await vi.advanceTimersByTimeAsync(0);
+      const retry = getPacScript(source(8), {});
+      const failure = expect(retry).rejects.toMatchObject({ code: 'EAI_AGAIN' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lookup).toHaveBeenCalledTimes(9);
+      releases.pop()!();
+      await failure;
+    } finally {
+      releases.forEach((release) => release());
+      await vi.advanceTimersByTimeAsync(0);
+      lookup.mockRestore();
       vi.useRealTimers();
     }
   });
