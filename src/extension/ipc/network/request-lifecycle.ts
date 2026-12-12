@@ -138,6 +138,23 @@ export const waitForProxyResolution = <T>(
   });
 };
 
+// Keep at least half the default four libuv workers available to unrelated
+// I/O. A cancelled PAC or certificate read still owns its slot until native
+// I/O settles. Do not queue more work behind a stalled filesystem.
+const MAX_PENDING_LOCAL_READS = 2;
+let pendingLocalReads = 0;
+export const withLocalReadSlot = async <T>(read: () => Promise<T>): Promise<T> => {
+  if (pendingLocalReads >= MAX_PENDING_LOCAL_READS) {
+    throw Object.assign(new Error('Local proxy or certificate read is busy, retry the request'), { code: 'EBUSY' });
+  }
+  pendingLocalReads++;
+  try {
+    return await read();
+  } finally {
+    pendingLocalReads--;
+  }
+};
+
 // File and certificate reads belong to a single preparation step. Stop
 // their I/O when the caller's deadline or cancellation ends the wait.
 export const waitForRequestRead = async <T>(
@@ -163,6 +180,9 @@ const responseCompletionTimeouts = new WeakMap<ClientRequest, AxiosError>();
 
 /** Record the deadline at the response end event, not the consumer continuation. */
 export const recordResponseCompletion = (request: ClientRequest, deadline?: RequestDeadline): void => {
+  // An unlimited exchange stays unlimited until the peer finishes its
+  // response. Only cleanup of a remaining upload uses the fallback grace.
+  if (outgoingDeadlines.get(request) === null) outgoingDeadlines.delete(request);
   if (deadline && requestTimeLeft(deadline) <= 0) {
     responseCompletionTimeouts.set(request, requestTimeoutError(deadline.timeout, deadline.policy));
   }

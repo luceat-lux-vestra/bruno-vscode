@@ -456,6 +456,23 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
+  it('bounds the unfinished upload once an untimed response has ended', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const { request, destroy } = pendingRequest();
+      const timeline: NetworkLogEntry[] = [];
+      observeOutgoingRequest(request, null);
+      recordResponseCompletion(request);
+      const waiting = waitForResponseUpload(request, undefined, timeline);
+      await vi.advanceTimersByTimeAsync(RESPONSE_UPLOAD_GRACE_MS);
+      await waiting;
+      expect(destroy).toHaveBeenCalledOnce();
+      expect(timeline).toContainEqual(expect.objectContaining({ type: 'error', message: expect.stringContaining('timeout') }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps an explicitly untimed upload alive beyond the response grace period', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     try {

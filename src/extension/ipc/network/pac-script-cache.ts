@@ -6,7 +6,7 @@ import { constants } from 'fs';
 import { open } from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
-import { createRequestDeadline, monotonicNow, requestTimeoutError, waitForProxyResolution } from './request-lifecycle';
+import { createRequestDeadline, monotonicNow, requestTimeoutError, waitForProxyResolution, withLocalReadSlot } from './request-lifecycle';
 
 // Match the shared resolver's download timeout, redirect limit and cache TTL.
 // Bound retained entries; a rejected download is never cached.
@@ -30,9 +30,6 @@ export const invalidatePacScript = (script: Promise<string | undefined>): void =
     }
   }
 };
-// A timed-out filesystem operation may still occupy a libuv worker. Bound
-// outstanding local operations independently of the evictable script cache.
-const MAX_PENDING_LOCAL_READS = 2;
 
 export class PacLoaderBusyError extends Error {
   readonly code = 'EBUSY';
@@ -88,16 +85,13 @@ const getLocalPac = (source: string): Promise<string | undefined> => {
   if (pending) {
     return monotonicNow() >= pending.expiresAt ? Promise.reject(new PacLoaderBusyError()) : pending.result;
   }
-  if (localReads.size >= MAX_PENDING_LOCAL_READS) {
-    return Promise.reject(new PacLoaderBusyError());
-  }
 
   const controller = new AbortController();
   const deadline = createRequestDeadline(DOWNLOAD_TIMEOUT_MS)!;
-  const operation = readLocalPac(source, controller.signal);
+  const operation = withLocalReadSlot(() => readLocalPac(source, controller.signal));
   const result = waitForProxyResolution(() => operation, undefined, deadline)
     .catch((error: unknown): undefined => {
-      if (isResourceExhaustion(error)) {
+      if (isResourceExhaustion(error) || (error as NodeJS.ErrnoException)?.code === 'EBUSY') {
         throw new PacLoaderBusyError();
       }
       if (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT)) {
@@ -285,6 +279,9 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
       if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
           (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT))) {
         throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
+      }
+      if ((error as NodeJS.ErrnoException)?.code === 'EAI_AGAIN') {
+        throw Object.assign(new Error('Temporary PAC DNS failure, retry the request'), { code: 'EAI_AGAIN' });
       }
       // Ordinary PAC download failure retains the desktop DIRECT fallback.
       return undefined;

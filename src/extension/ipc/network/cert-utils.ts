@@ -6,6 +6,7 @@ import { get } from 'lodash';
 import { preferencesUtil } from '../../store/preferences';
 import { getBrunoConfig } from '../../store/bruno-config';
 import { interpolateString, InterpolationOptions } from './interpolate-string';
+import { withLocalReadSlot } from './request-lifecycle';
 import type { ProxyConfig } from './proxy-utils';
 
 // The shared converter handles legacy collection proxy/auth settings.
@@ -117,11 +118,12 @@ async function getNodeExtraCACerts(signal?: AbortSignal): Promise<string[]> {
   }
 
   try {
-    const extraCACert = await fs.promises.readFile(extraCACertPath, { encoding: 'utf8', signal });
+    const extraCACert = await withLocalReadSlot(() => fs.promises.readFile(extraCACertPath, { encoding: 'utf8', signal }));
 
     return extraCACert.trim() ? [extraCACert] : [];
   } catch (err) {
     signal?.throwIfAborted();
+    if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
       console.error('Failed to read NODE_EXTRA_CA_CERTS:', (err as Error).message);
     }
@@ -136,12 +138,13 @@ const getCACertificates = async (
   const customCerts: string[] = [];
   if (caCertFilePath) {
     try {
-      const customCert = await fs.promises.readFile(caCertFilePath, { encoding: 'utf8', signal });
+      const customCert = await withLocalReadSlot(() => fs.promises.readFile(caCertFilePath, { encoding: 'utf8', signal }));
       if (customCert.trim()) {
         customCerts.push(customCert);
       }
     } catch (err) {
       signal?.throwIfAborted();
+      if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error(`Invalid custom CA certificate path: ${caCertFilePath}`);
       }
@@ -149,6 +152,7 @@ const getCACertificates = async (
     }
   }
 
+  signal?.throwIfAborted();
   const includeDefaults = !caCertFilePath || shouldKeepDefaultCerts;
   const system = includeDefaults ? getSystemCerts() : [];
   const roots = includeDefaults ? [...tls.rootCertificates] : [];
@@ -189,6 +193,7 @@ const getCertsAndProxyConfig = async ({
     httpsAgentRequestFields.rejectUnauthorized = false;
   }
 
+  signal?.throwIfAborted();
   const { promptVariables } = collection;
   const collectionVariables = request.collectionVariables || {};
   const folderVariables = request.folderVariables || {};
@@ -232,10 +237,12 @@ const getCertsAndProxyConfig = async ({
             let keyFilePath = interpolateString(clientCert?.keyFilePath || '', interpolationOptions);
             keyFilePath = path.isAbsolute(keyFilePath) ? keyFilePath : path.join(collectionPath, keyFilePath);
 
-            httpsAgentRequestFields.cert = await fs.promises.readFile(certFilePath, { signal });
-            httpsAgentRequestFields.key = await fs.promises.readFile(keyFilePath, { signal });
+            httpsAgentRequestFields.cert = await withLocalReadSlot(() => fs.promises.readFile(certFilePath, { signal }));
+            signal?.throwIfAborted();
+            httpsAgentRequestFields.key = await withLocalReadSlot(() => fs.promises.readFile(keyFilePath, { signal }));
           } catch (err) {
             signal?.throwIfAborted();
+            if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
             console.error('Error reading cert/key file', err);
             throw new Error('Error reading cert/key file' + err);
           }
@@ -243,9 +250,10 @@ const getCertsAndProxyConfig = async ({
           try {
             let pfxFilePath = interpolateString(clientCert?.pfxFilePath || '', interpolationOptions);
             pfxFilePath = path.isAbsolute(pfxFilePath) ? pfxFilePath : path.join(collectionPath, pfxFilePath);
-            httpsAgentRequestFields.pfx = await fs.promises.readFile(pfxFilePath, { signal });
+            httpsAgentRequestFields.pfx = await withLocalReadSlot(() => fs.promises.readFile(pfxFilePath, { signal }));
           } catch (err) {
             signal?.throwIfAborted();
+            if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
             console.error('Error reading pfx file', err);
             throw new Error('Error reading pfx file' + err);
           }

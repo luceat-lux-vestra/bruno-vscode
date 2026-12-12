@@ -5,6 +5,7 @@ import { cloneDeep, each, get } from 'lodash';
 import { registerHandler, sendToWebview } from '../handlers';
 import { interpolateVars } from './interpolate-vars';
 import { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth } from '../../utils/collection';
+import { waitForRequestRead } from './request-lifecycle';
 import { getCertsAndProxyConfig } from './cert-utils';
 import { getRuntimeVariables } from '../../store/runtime-variables';
 import { setAuthHeaders, applyWsseHeader } from './prepare-request';
@@ -194,6 +195,7 @@ const registerWsEventHandlers = (): void => {
   const sendEvent = createSendEvent();
   wsClient = new WsClient(sendEvent);
 
+  const pendingStarts = new Map<string, AbortController>();
   registerHandler('renderer:ws:start-connection', async (args) => {
     const [params] = args as [{
       request: WsRequestItem;
@@ -207,6 +209,9 @@ const registerWsEventHandlers = (): void => {
     const { request, collection, environment, settings, options = {} } = params;
     const runtimeVariables = getRuntimeVariables(collection.uid);
 
+    pendingStarts.get(request.uid)?.abort();
+    const start = new AbortController();
+    pendingStarts.set(request.uid, start);
     try {
       const requestCopy = cloneDeep(request);
       const preparedRequest = await prepareWsRequest(requestCopy, collection, environment, runtimeVariables, {});
@@ -219,16 +224,8 @@ const registerWsEventHandlers = (): void => {
         timestamp: Date.now()
       };
 
-      if (!connectOnly && wsClient) {
-        const hasMessages = preparedRequest.body?.ws?.some((msg) => msg.content?.length);
-        if (hasMessages) {
-          preparedRequest.body?.ws?.forEach((message) => {
-            wsClient?.queueMessage(preparedRequest.uid, collection.uid, message.content);
-          });
-        }
-      }
-
-      const certsAndProxyConfig = await getCertsAndProxyConfig({
+      const certsAndProxyConfig = await waitForRequestRead((signal) => getCertsAndProxyConfig({
+        signal,
         collectionUid: collection.uid,
         collection: collection as never,
         request: preparedRequest as never,
@@ -237,8 +234,9 @@ const registerWsEventHandlers = (): void => {
         processEnvVars: preparedRequest.processEnvVars,
         collectionPath: collection.pathname,
         globalEnvironmentVariables: collection.globalEnvironmentVariables
-      });
+      }), start.signal);
 
+      start.signal.throwIfAborted();
       const { httpsAgentRequestFields } = certsAndProxyConfig;
 
       const sslOptions = {
@@ -249,6 +247,15 @@ const registerWsEventHandlers = (): void => {
         pfx: httpsAgentRequestFields.pfx,
         passphrase: httpsAgentRequestFields.passphrase
       };
+
+      if (!connectOnly && wsClient) {
+        const hasMessages = preparedRequest.body?.ws?.some((msg) => msg.content?.length);
+        if (hasMessages) {
+          preparedRequest.body?.ws?.forEach((message) => {
+            wsClient?.queueMessage(preparedRequest.uid, collection.uid, message.content);
+          });
+        }
+      }
 
       await wsClient?.startConnection({
         request: preparedRequest as never,
@@ -261,10 +268,12 @@ const registerWsEventHandlers = (): void => {
         }
       });
 
+      if (start.signal.aborted) return { success: false };
       sendEvent('main:ws:request', preparedRequest.uid, collection.uid, requestSent);
 
       return { success: true };
     } catch (error) {
+      if (start.signal.aborted) return { success: false };
       console.error('Error starting WebSocket connection:', error);
       if (error instanceof Error) {
         sendEvent('main:ws:error', request.uid, collection.uid, { error: error.message });
@@ -272,6 +281,8 @@ const registerWsEventHandlers = (): void => {
       }
       sendEvent('main:ws:error', request.uid, collection.uid, { error: String(error) });
       return { success: false, error: String(error) };
+    } finally {
+      if (pendingStarts.get(request.uid) === start) pendingStarts.delete(request.uid);
     }
   });
 
@@ -347,6 +358,7 @@ const registerWsEventHandlers = (): void => {
     const [requestId, code, reason] = args as [string, number | undefined, string | undefined];
 
     try {
+      pendingStarts.get(requestId)?.abort();
       wsClient?.close(requestId, code, reason);
       return { success: true };
     } catch (error) {

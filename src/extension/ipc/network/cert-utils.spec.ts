@@ -88,6 +88,38 @@ describe('getCertsAndProxyConfig TLS settings', () => {
     }
   });
 
+  it('holds native read slots after abort until the underlying filesystem operations settle', async () => {
+    preferences.useCustomCa = true;
+    preferences.customCaPath = 'custom.pem';
+    const releases: Array<() => void> = [];
+    const read = vi.spyOn(fs.promises, 'readFile').mockImplementation(() =>
+      new Promise<string>((resolve) => releases.push(() => resolve('cert'))));
+    try {
+      for (let i = 0; i < 2; i++) {
+        const controller = new AbortController();
+        const pending = waitForRequestRead(certsAndProxyConfig, controller.signal);
+        await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(i + 1));
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+      }
+      await expect(certsAndProxyConfig()).rejects.toMatchObject({ code: 'EBUSY' });
+      preferences.useCustomCa = false;
+      vi.stubEnv('NODE_EXTRA_CA_CERTS', 'extra.pem');
+      await expect(certsAndProxyConfig()).rejects.toMatchObject({ code: 'EBUSY' });
+      expect(read).toHaveBeenCalledTimes(2);
+      releases[0]();
+      await Promise.resolve();
+      read.mockResolvedValueOnce('extra');
+      await expect(certsAndProxyConfig()).resolves.toMatchObject({
+        httpsAgentRequestFields: { caCertificatesCount: { extra: 1 } }
+      });
+    } finally {
+      releases.forEach((release) => release());
+      read.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('passes client certificate and key bytes through on a successful read', async () => {
     preferences.verifyTls = false;
     preferences.clientCerts = [{ domain: 'example.com', certFilePath: 'client.pem', keyFilePath: 'key.pem' }];
