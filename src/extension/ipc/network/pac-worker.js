@@ -3,8 +3,7 @@
 // or interrupt another request.
 const { parentPort, workerData } = require('worker_threads');
 const dns = require('dns');
-const net = require('net');
-const { errorMonitor } = require('events');
+const os = require('os');
 const { isPacResourceError } = require('./pac-resource-error.js');
 
 // The pinned PAC helpers intentionally swallow DNS lookup failures. Observe
@@ -32,15 +31,14 @@ dns.lookup = function (...args) {
     throw error;
   }
 };
-// myIpAddress() also catches socket errors and substitutes a local address.
-// Observe connection failures without changing the helper's error handling.
-const connect = net.Socket.prototype.connect;
-net.Socket.prototype.connect = function (...args) {
-  this.once(errorMonitor, recordResourceFailure);
+// Bruno's PAC wrapper supplies its own myIpAddress implementation using
+// os.networkInterfaces, rather than the default resolver's TCP probe.
+// Preserve native errors before the QuickJS boundary can erase their codes.
+const networkInterfaces = os.networkInterfaces;
+os.networkInterfaces = function (...args) {
   try {
-    return Reflect.apply(connect, this, args);
+    return Reflect.apply(networkInterfaces, this, args);
   } catch (error) {
-    this.removeListener(errorMonitor, recordResourceFailure);
     recordResourceFailure(error);
     throw error;
   }
@@ -96,5 +94,5 @@ async function resolve() {
 
 void resolve().finally(() => {
   dns.lookup = lookup;
-  net.Socket.prototype.connect = connect;
+  os.networkInterfaces = networkInterfaces;
 });

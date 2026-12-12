@@ -52,7 +52,7 @@ vi.mock('worker_threads', async (importOriginal) => {
       const gate = url === evaluationGate.url ? evaluationGate.buffer : undefined;
       const wasmFailure = url === 'http://wasm-failure.test/';
       const dnsFailure = /^http:\/\/pac-dns-(ENOMEM|EAI_MEMORY|EAI_AGAIN|ENOTFOUND)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
-      const socketFailure = /^http:\/\/pac-socket-(EMFILE|EADDRNOTAVAIL|ECONNREFUSED)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
+      const interfaceResult = /^http:\/\/pac-interface-(EMFILE|ENOBUFS|success)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
       const prelude = gate ? 'Atomics.wait(new Int32Array(workerData.gate), 0, 0);' : wasmFailure ? [
         'const fs = require("node:fs");',
         'const read = fs.readFileSync;',
@@ -65,9 +65,11 @@ vi.mock('worker_threads', async (importOriginal) => {
       ].join('\n') : dnsFailure ? [
         'const dns = require("node:dns");',
         'dns.lookup = (...args) => { const callback = args.at(-1); process.nextTick(() => callback(Object.assign(new Error("mock DNS failure"), { code: ' + JSON.stringify(dnsFailure) + ' }))); };'
-      ].join('\n') : socketFailure ? [
-        'const net = require("node:net");',
-        'net.Socket.prototype.connect = function () { process.nextTick(() => this.destroy(Object.assign(new Error("mock socket failure"), { code: ' + JSON.stringify(socketFailure) + ' }))); return this; };'
+      ].join('\n') : interfaceResult ? [
+        'const os = require("node:os");',
+        interfaceResult === 'SUCCESS'
+          ? 'os.networkInterfaces = () => ({ test: [{ family: "IPv4", internal: false, address: "192.0.2.123" }] });'
+          : 'os.networkInterfaces = () => { throw Object.assign(new Error("mock interface failure"), { code: ' + JSON.stringify(interfaceResult) + ' }); };'
       ].join('\n') : '';
       super(prelude ? 'const { workerData } = require("worker_threads");' + prelude + 'require(workerData.filename);' : filename,
         prelude ? { ...options, eval: true, workerData: { ...options?.workerData, gate, filename: String(filename) } } : options);
@@ -1280,15 +1282,15 @@ describe('proxy routing using the shared requests package', () => {
     }
   }, 10000);
 
-  it.each(['EMFILE', 'EADDRNOTAVAIL', 'ECONNREFUSED'])('distinguishes resource errors in PAC myIpAddress from ordinary socket failure (%s)', async (code) => {
-    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-socket-'));
+  it.each(['EMFILE', 'ENOBUFS', 'success'])('observes the shared PAC myIpAddress interface lookup (%s)', async (code) => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-interface-'));
     try {
       const file = join(directory, 'proxy.pac');
-      await writeFile(file, 'function FindProxyForURL(url, host) { myIpAddress(); return "DIRECT"; }');
-      const pending = resolveProxyRoute(new URL('http://pac-socket-' + code.toLowerCase() + '.test'), 'system', undefined,
+      await writeFile(file, 'function FindProxyForURL(url, host) { return myIpAddress() === "192.0.2.123" ? "PROXY proxy.test:8080" : "DIRECT"; }');
+      const pending = resolveProxyRoute(new URL('http://pac-interface-' + code.toLowerCase() + '.test'), 'system', undefined,
         { pac_url: pathToFileURL(file).href });
-      if (code === 'ECONNREFUSED') {
-        await expect(pending).resolves.toEqual({ kind: 'direct' });
+      if (code === 'success') {
+        await expect(pending).resolves.toMatchObject({ kind: 'proxy' });
       } else {
         await expect(pending).rejects.toMatchObject({ code: 'EBUSY' });
       }
