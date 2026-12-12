@@ -72,6 +72,20 @@ describe('saved HTTP timeout inheritance', () => {
     expect(parseRequest(source, { format: 'bru' }).settings.timeout).toBe(timeout);
   });
 
+  it('preserves a quoted Bru zero timeout in both parsers and on conversion to YAML', async () => {
+    const { stringifyRequest } = require('@usebruno/filestore');
+    const source = [
+      'meta {', '  name: quoted', '  type: http', '  seq: 1', '}',
+      'get {', '  url: http://example.test', '  body: none', '  auth: none', '}',
+      'settings {', '  timeout: "0"', '}'
+    ].join('\n');
+    const item = parseRequest(source, { format: 'bru' });
+    expect(item.settings.timeout).toBe(0);
+    expect((await parseRequestViaWorker(source, { format: 'bru' })).settings.timeout).toBe(0);
+    const saved = await stringifyRequest(preserveTimeoutForSerialization(item, 'yml'), { format: 'yml' });
+    expect(parseRequest(saved, { format: 'yml' }).settings.timeout).toBe(0);
+  });
+
   it('recovers concurrent worker-parsed Bru requests without treating embedded settings as explicit zero', async () => {
     const source = (timeout?: number) => [
       'meta {', '  name: timeout', '  type: http', '  seq: 1', '}',
