@@ -98,7 +98,10 @@ const getLocalPac = (source: string): Promise<string | undefined> => {
       if (isPacResourceError(error)) {
         throw new PacLoaderBusyError();
       }
-      if (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT)) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT') {
+        throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
+      }
+      if (axios.isAxiosError(error) && error.code === AxiosError.ECONNABORTED) {
         throw error;
       }
 
@@ -300,7 +303,8 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
         throw new PacLoaderBusyError();
       }
       if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
-          (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT))) {
+          (error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' ||
+          (axios.isAxiosError(error) && error.code === AxiosError.ECONNABORTED)) {
         throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
       }
       if ((error as NodeJS.ErrnoException)?.code === 'EAI_AGAIN') {

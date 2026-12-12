@@ -118,6 +118,7 @@ const getProbeWorker = (): Worker => {
 
 const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean> => {
   const generation = probeGeneration;
+
   return probeQueue.enqueue(source, async () => {
     if (probeDisposed || generation !== probeGeneration) {
       throw new Error('Timeout recovery worker is disposed');

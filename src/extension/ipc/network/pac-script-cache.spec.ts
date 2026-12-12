@@ -66,6 +66,22 @@ describe('PAC download cache', () => {
     }
   });
 
+  it('propagates native PAC read timeouts but retains ordinary missing-file fallback', async () => {
+    const source = pathToFileURL(join(tmpdir(), 'pac-native-timeout.pac')).href;
+    const error = Object.assign(new Error('native read timed out'), { code: 'ETIMEDOUT' });
+    const open = vi.mocked(fsPromises.open).mockRejectedValueOnce(error);
+    const get = vi.spyOn(axios, 'get').mockRejectedValueOnce(error);
+    try {
+      await expect(getPacScript(source, {})).rejects.toMatchObject({ code: 'ECONNABORTED' });
+      await expect(getPacScript('http://pac-native-timeout.test/proxy.pac', {})).rejects.toMatchObject({ code: 'ECONNABORTED' });
+      open.mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+      await expect(getPacScript(source, {})).resolves.toBeUndefined();
+    } finally {
+      open.mockReset();
+      get.mockRestore();
+    }
+  });
+
   it('bounds concurrent HTTP downloads and keeps timed-out reservations until the adapter settles', async () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     const releases: Array<(value: any) => void> = [];

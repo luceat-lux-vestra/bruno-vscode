@@ -20,8 +20,20 @@ const helperStopped = async (pid: number) => {
     return false;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ESRCH' || code === 'ENOENT') {
+    if (code === 'ESRCH') {
       return true;
+    }
+    if (code === 'ENOENT') {
+      try {
+        process.kill(pid, 0);
+
+        return false;
+      } catch (failure) {
+        if ((failure as NodeJS.ErrnoException).code === 'ESRCH') {
+          return true;
+        }
+        throw failure;
+      }
     }
     throw error;
   }
@@ -48,6 +60,24 @@ describe('AWS credential_process', () => {
     } finally {
       vi.unstubAllEnvs();
       await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.each([29999, 30000, 30001])('checks the profile deadline at child close (%i ms)', async (elapsed) => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, send: vi.fn() });
+    const fork = vi.spyOn(childProcess, 'fork').mockReturnValue(child as unknown as childProcess.ChildProcess);
+    try {
+      const pending = resolveAwsV4Credentials({ awsv4config: { profileName: 'deadline' } });
+      const assertion = elapsed >= 30000 ? expect(pending).rejects.toMatchObject(timeoutError)
+        : expect(pending).resolves.toMatchObject({ accessKeyId: 'key' });
+      child.emit('message', { accessKeyId: 'key', secretAccessKey: 'secret' });
+      clock.mockReturnValue(elapsed);
+      child.emit('close', 0);
+      await assertion;
+    } finally {
+      clock.mockRestore();
+      fork.mockRestore();
     }
   });
 

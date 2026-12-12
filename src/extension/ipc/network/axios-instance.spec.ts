@@ -945,6 +945,27 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each([false, true])('rejects a late custom adapter fulfillment before the timer runs (stream=%s)', async (streamed) => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const instance = createAxiosInstance({ timeout: 100 });
+    const stream = new PassThrough();
+    try {
+      const adapter = createStubAdapter([{ status: 200, data: streamed ? stream : 'late' }]);
+      await expect(instance.get(baseUrl, { adapter: async (config) => {
+        clock.mockReturnValue(101);
+
+        return adapter(config);
+      } })).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      if (streamed) {
+        expect(stream.destroyed).toBe(true);
+      }
+    } finally {
+      clock.mockRestore();
+      stream.destroy();
+      instance.dispose();
+    }
+  });
+
   it.each([200, 400])('retains the custom adapter deadline through a %i response body', async (status) => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     const instance = createAxiosInstance({ timeout: 100 });

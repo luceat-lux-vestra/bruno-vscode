@@ -160,12 +160,32 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         remainingRequestTime(budget);
         cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
       }
+      const rejectLateCustomResponse = (response?: AxiosResponse): boolean => {
+        if (!customAdapter || monotonicNow() < budget.expiresAt) {
+          return false;
+        }
+        if (response?.data instanceof Readable) {
+          response.data.destroy();
+        }
+        const request = response?.request;
+        if (request instanceof http.ClientRequest && !request.destroyed && !request.writableFinished) {
+          request.destroy();
+        }
+        reject(requestTimeoutError(budget.timeout, budget.policy));
+
+        return true;
+      };
       void adapter(config).then((response) => {
-        trackBody(response);
-        resolve(response);
+        if (!rejectLateCustomResponse(response)) {
+          trackBody(response);
+          resolve(response);
+        }
       }, (error) => {
-        trackBody((error as AxiosError)?.response);
-        reject(error);
+        const response = (error as AxiosError)?.response;
+        if (!rejectLateCustomResponse(response)) {
+          trackBody(response);
+          reject(error);
+        }
       }).catch(reject);
     }).finally(() => {
       cancel?.();

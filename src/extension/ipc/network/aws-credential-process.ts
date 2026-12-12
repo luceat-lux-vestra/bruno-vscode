@@ -17,6 +17,7 @@ export const lookupAwsProfile = (
   options: { profile: string; ignoreCache: true }, onTimeout: () => void
 ): Promise<ProfileCredentials> =>
   new Promise((resolve, reject) => {
+    const expiresAt = performance.now() + PROFILE_TIMEOUT_MS;
     const windows = process.platform === 'win32';
     let child: childProcess.ChildProcess;
     try {
@@ -70,15 +71,25 @@ export const lookupAwsProfile = (
         }
       }
     };
+    let timedOut = false;
+    const expire = () => {
+      if (!timedOut) {
+        timedOut = true;
+        failed = true;
+        onTimeout();
+      }
+    };
     const timer = setTimeout(() => {
-      failed = true;
-      onTimeout();
+      expire();
       stop(true);
-    }, PROFILE_TIMEOUT_MS);
+    }, Math.max(0, Math.ceil(expiresAt - performance.now())));
     child.once('message', (result: ProfileCredentials | 'provider-error') => { credentials = result; });
     child.on('error', () => { failed = true; });
     child.once('close', async (code) => {
       closed = true;
+      if (performance.now() >= expiresAt) {
+        expire();
+      }
       clearTimeout(retry);
       clearTimeout(timer);
       await stopping;
