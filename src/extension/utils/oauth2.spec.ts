@@ -1033,7 +1033,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
-  test.each(['identical', 'different client', 'different scope'])('shares parallel refresh results only for equivalent inputs (%s)', async (inputs) => {
+  test.each(['identical', 'different placement', 'different client', 'different scope', 'different TLS'])('shares parallel refresh results only for equivalent inputs (%s)', async (inputs) => {
     let stored: Record<string, unknown> = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
     const originalAdapter = axios.defaults.adapter;
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
@@ -1056,14 +1056,18 @@ describe('OAuth2 refresh credential lifecycle', () => {
         request: { oauth2: {
           accessTokenUrl: 'https://token.test', autoRefreshToken: true, autoFetchToken: true,
           clientId: second && inputs === 'different client' ? 'other' : 'id',
-          scope: second && inputs === 'different scope' ? 'write' : 'read'
-        } }
+          scope: second && inputs === 'different scope' ? 'write' : 'read',
+          tokenHeaderPrefix: second && inputs === 'different placement' ? 'Custom' : 'Bearer'
+        } },
+        resolveCertsAndProxyConfig: async () => ({ proxyMode: 'off', proxyConfig: {},
+          interpolationOptions: {} as never, httpsAgentRequestFields: { keepAlive: true,
+            cert: Buffer.from(second && inputs === 'different TLS' ? 'cert-B' : 'cert-A') } })
       });
       const results = await Promise.all([send(false), send(true)]);
       expect(calls).toBe(2);
       expect(write).toHaveBeenCalledOnce();
       expect(results[0].credentials?.access_token).toBe('winner');
-      expect(results[1].credentials?.access_token).toBe(inputs === 'identical' ? 'winner' : undefined);
+      expect(results[1].credentials?.access_token).toBe(['identical', 'different placement'].includes(inputs) ? 'winner' : undefined);
       for (const result of results) {
         expect(result.debugInfo?.data).toMatchObject([{ response: { status: 200 } }]);
       }
@@ -1071,6 +1075,57 @@ describe('OAuth2 refresh credential lifecycle', () => {
       finishSecond();
       axios.defaults.adapter = originalAdapter;
       read.mockRestore();
+      write.mockRestore();
+    }
+  });
+
+  test('keeps a rotated refresh token when an equivalent peer fails first with different token placement', async () => {
+    let stored: Record<string, unknown> | null = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+    const originalAdapter = axios.defaults.adapter;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
+      stored = null;
+      return undefined;
+    });
+    const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
+      stored = credentials ?? null;
+      return undefined;
+    });
+    let calls = 0;
+    try {
+      axios.defaults.adapter = async (config) => {
+        if (++calls === 1) {
+          started();
+          await gate;
+          return createMockAdapter({ access_token: 'rotated', refresh_token: 'new-refresh' }).adapter(config);
+        }
+        throw new AxiosError('invalid grant', AxiosError.ERR_BAD_REQUEST, config, undefined, {
+          status: 400, statusText: 'Bad Request', headers: {}, config,
+          data: Buffer.from(JSON.stringify({ error: 'invalid_grant' }))
+        });
+      };
+      const send = (prefix: string) => refreshOauth2Token({
+        collectionUid: 'rotation-order',
+        requestCopy: { oauth2: { accessTokenUrl: 'https://token.test', clientId: 'id', tokenHeaderPrefix: prefix } }
+      });
+      const success = send('Bearer');
+      await ready;
+      const failure = await send('Custom');
+      expect(failure.credentials).toBeNull();
+      expect(stored).toBeNull();
+      release();
+      expect((await success).credentials?.access_token).toBe('rotated');
+      expect(stored).toMatchObject({ refresh_token: 'new-refresh' });
+      expect(write).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      axios.defaults.adapter = originalAdapter;
+      read.mockRestore();
+      clear.mockRestore();
       write.mockRestore();
     }
   });

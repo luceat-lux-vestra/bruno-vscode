@@ -37,13 +37,30 @@ interface TokenRequestConfig {
 
 
 type CredentialKey = Pick<OAuth2TokenResult, 'collectionUid' | 'url' | 'credentialsId'>;
-type RefreshInput = { oauth: OAuth2; request: TokenRequestConfig; previous: Record<string, unknown> };
+type ExchangeInput = { request: TokenRequestConfig; transport?: string };
+type RefreshInput = ExchangeInput & { grant: Pick<OAuth2, 'grantType' | 'clientId' | 'clientSecret' | 'scope' |
+  'username' | 'password' | 'authorizationUrl' | 'callbackUrl' | 'pkce' | 'state'>; previous: Record<string, unknown> };
+
+// An exchange with unresolved settings must never match a peer. Hash the
+// resolved TLS material in memory, without retaining private keys or logging it.
+const transportFingerprintKey = crypto.randomBytes(32);
+const transportFingerprint = (settings?: CertsAndProxyConfigResult): string =>
+  crypto.createHmac('sha256', transportFingerprintKey)
+    .update(JSON.stringify(settings ? {
+      proxyMode: settings.proxyMode,
+      proxyConfig: settings.proxyConfig,
+      tls: settings.httpsAgentRequestFields
+    } : null)).digest('hex');
+
+const equivalentExchange = (left?: ExchangeInput, right?: ExchangeInput): boolean =>
+  !!left?.transport && !!right?.transport && isDeepStrictEqual(left, right);
 type PendingGrant = CredentialKey & {
   cleared?: boolean;
   replaced?: boolean;
   renewing?: boolean;
   invalidatedByPeer?: boolean;
   refresh?: RefreshInput;
+  exchange?: ExchangeInput;
   winner?: Record<string, unknown>;
 };
 type GrantOptions = {
@@ -78,7 +95,7 @@ const trackGrant = (
 // of the same grant with the same inputs may reuse a winning token.
 const supersedeGrants = (
   collectionUid: string, url: string | undefined, credentialsId: string,
-  write?: { credentials: Record<string, unknown>; refresh?: RefreshInput }
+  write?: { credentials: Record<string, unknown>; refresh?: RefreshInput; exchange?: ExchangeInput }
 ) => {
   for (const grant of pendingGrants) {
     if (grant.collectionUid !== collectionUid || grant.credentialsId !== credentialsId ||
@@ -87,7 +104,8 @@ const supersedeGrants = (
       grant.cleared = true;
     } else {
       grant.replaced = true;
-      grant.winner = grant.refresh && isDeepStrictEqual(grant.refresh, write.refresh) ? write.credentials : undefined;
+      grant.winner = equivalentExchange(grant.refresh, write.refresh) || equivalentExchange(grant.exchange, write.exchange)
+        ? write.credentials : undefined;
     }
   }
 };
@@ -101,13 +119,13 @@ export const persistOauth2Credentials = ({ collectionUid, url, credentials, cred
   url: string;
   credentials: Record<string, unknown>;
   credentialsId: string;
-}, refresh?: RefreshInput): void => {
+}, refresh?: RefreshInput, exchange?: ExchangeInput): void => {
   if (credentials.error || !credentials.access_token) return;
   const enhancedCredentials = {
     ...credentials,
     created_at: Date.now()
   };
-  supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh });
+  supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange });
   oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId });
 };
 
@@ -206,7 +224,8 @@ const safeParseJSONBuffer = (data: unknown): Record<string, unknown> | null => {
 
 const fetchTokenFromUrl = async (
   requestConfig: TokenRequestConfig,
-  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig
+  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig,
+  onResolvedTransport?: (fingerprint: string) => void
 ): Promise<{ credentials: Record<string, unknown> | null; requestDetails: Record<string, unknown> }> => {
   let requestDetails: Record<string, unknown> = { request: {}, response: {} };
   let parsedResponseData: Record<string, unknown> | null = null;
@@ -225,6 +244,9 @@ const fetchTokenFromUrl = async (
     const certsAndProxyConfig = resolveCertsAndProxyConfig && await waitForProxyResolution(
       () => resolveCertsAndProxyConfig(requestConfig.url, signal), signal, deadline
     );
+    if (onResolvedTransport && (!resolveCertsAndProxyConfig || certsAndProxyConfig?.httpsAgentRequestFields)) {
+      onResolvedTransport(transportFingerprint(certsAndProxyConfig));
+    }
     instance = createAxiosInstance({
       ...(certsAndProxyConfig && axiosOptionsFromCertsAndProxyConfig(certsAndProxyConfig)),
       timeout,
@@ -499,10 +521,14 @@ const exchangeToken = async (
   if (grantCancelled(pending)) {
     return supersededGrant(key, debugInfo);
   }
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings);
+  const exchange: ExchangeInput = { request: requestConfig };
+  pending.exchange = exchange;
+  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings,
+    (fingerprint) => { exchange.transport = fingerprint; });
   debugInfo.data.push(requestDetails);
   if (grantCancelled(pending)) {
-    return supersededGrant(key, debugInfo);
+    const current = !pending.cleared && pending.winner ? getStoredOauth2Credentials(key) : null;
+    return supersededGrant(key, debugInfo, current && pending.winner && sameCredentials(current, pending.winner) ? current : undefined);
   }
   const result = { ...key, debugInfo };
   if (!credentials?.access_token || credentials.error) {
@@ -514,7 +540,7 @@ const exchangeToken = async (
   if (pending.replaced) {
     return { ...result, credentials, credentialsRetained: true };
   }
-  persistOauth2Credentials({ collectionUid, url, credentials, credentialsId });
+  persistOauth2Credentials({ collectionUid, url, credentials, credentialsId }, undefined, exchange);
 
   return { ...result, credentials };
 };
@@ -869,12 +895,20 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   }
   requestConfig.data = qs.stringify(data);
 
-  const refresh = { oauth: oAuth, request: requestConfig, previous: credentials };
+  const refresh: RefreshInput = {
+    grant: {
+      grantType: oAuth.grantType, clientId: oAuth.clientId, clientSecret: oAuth.clientSecret,
+      scope: oAuth.scope, username: oAuth.username, password: oAuth.password,
+      authorizationUrl: oAuth.authorizationUrl, callbackUrl: oAuth.callbackUrl, pkce: oAuth.pkce, state: oAuth.state
+    },
+    request: requestConfig, previous: credentials
+  };
   const pending: PendingGrant = { ...key, refresh };
   pendingGrants.add(pending);
   let response: Awaited<ReturnType<typeof fetchTokenFromUrl>>;
   try {
-    response = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
+    response = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig,
+      (fingerprint) => { refresh.transport = fingerprint; });
   } finally {
     pendingGrants.delete(pending);
   }
@@ -900,7 +934,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
       // exchange may outlive this internal clear. Manual clears still win.
       for (const peer of pendingGrants) {
         if (peer.collectionUid === collectionUid && peer.url === url && peer.credentialsId === key.credentialsId &&
-            isDeepStrictEqual(peer.refresh, refresh)) {
+            equivalentExchange(peer.refresh, refresh)) {
           peer.invalidatedByPeer = true;
         }
       }
