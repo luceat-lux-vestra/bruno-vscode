@@ -5,7 +5,8 @@ import { cloneDeep, each, get } from 'lodash';
 import { registerHandler, sendToWebview } from '../handlers';
 import { interpolateVars } from './interpolate-vars';
 import { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth } from '../../utils/collection';
-import { createRequestDeadline, remainingRequestTime, waitForRequestRead } from './request-lifecycle';
+import { createRequestDeadline, waitForRequestRead } from './request-lifecycle';
+import { startAfterWebSocketClose } from './ws-start';
 import { getCertsAndProxyConfig } from './cert-utils';
 import { getRuntimeVariables } from '../../store/runtime-variables';
 import { setAuthHeaders, applyWsseHeader } from './prepare-request';
@@ -241,7 +242,6 @@ const registerWsEventHandlers = (): void => {
       }), start.signal, deadline);
 
       start.signal.throwIfAborted();
-      const timeout = deadline ? Math.ceil(remainingRequestTime(deadline)) : settings.timeout;
       const { httpsAgentRequestFields } = certsAndProxyConfig;
 
       const sslOptions = {
@@ -253,25 +253,28 @@ const registerWsEventHandlers = (): void => {
         passphrase: httpsAgentRequestFields.passphrase
       };
 
-      if (!connectOnly && wsClient) {
-        const hasMessages = preparedRequest.body?.ws?.some((msg) => msg.content?.length);
-        if (hasMessages) {
-          preparedRequest.body?.ws?.forEach((message) => {
-            wsClient?.queueMessage(preparedRequest.uid, collection.uid, message.content);
-          });
-        }
-      }
+      const client = wsClient;
+      if (client) {
+        await startAfterWebSocketClose(client, preparedRequest.uid, start.signal, deadline, settings.timeout, (timeout) => {
+          // Queue only after the earlier close has finished clearing its state.
+          if (!connectOnly && preparedRequest.body?.ws?.some((msg) => msg.content?.length)) {
+            preparedRequest.body.ws.forEach((message) => {
+              client.queueMessage(preparedRequest.uid, collection.uid, message.content);
+            });
+          }
 
-      await wsClient?.startConnection({
-        request: preparedRequest as never,
-        collection: collection as never,
-        options: {
-          timeout,
-          keepAlive: settings.keepAliveInterval ? settings.keepAliveInterval > 0 : false,
-          keepAliveInterval: settings.keepAliveInterval,
-          sslOptions
-        }
-      });
+          return client.startConnection({
+            request: preparedRequest as never,
+            collection: collection as never,
+            options: {
+              timeout,
+              keepAlive: settings.keepAliveInterval ? settings.keepAliveInterval > 0 : false,
+              keepAliveInterval: settings.keepAliveInterval,
+              sslOptions
+            }
+          });
+        });
+      }
 
       if (start.signal.aborted) {
         return { success: false };
