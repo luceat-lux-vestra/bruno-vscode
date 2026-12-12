@@ -145,12 +145,15 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
 
 // New renderers need a cached snapshot too. Pending discovery publishes on
 // settlement, but only while its entry is still current.
-export const refreshSystemProxySnapshot = (): void => {
+export const refreshSystemProxySnapshot = (): SystemProxyConfig | undefined => {
   const result = getSystemProxyConfig();
   const entry = discovery;
   if (entry?.result === result && entry.snapshot) {
     publishSystemProxySnapshot(entry.snapshot);
+    return undefined;
   }
+
+  return getEnvironmentProxyConfig();
 };
 
 const normalizeBypass = (value?: string | string[]): string =>

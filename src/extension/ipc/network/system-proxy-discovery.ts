@@ -1,3 +1,4 @@
+import { isIPv6 } from 'net';
 import { execFile } from 'child_process';
 import type { SystemProxyConfig } from './proxy-utils';
 
@@ -167,18 +168,23 @@ const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfi
     return null;
   }
   // Read the replacement itself. An earlier linux-system result may be from KDE.
-  const [httpHost, httpPort, httpsHost, httpsPort, bypass] = await Promise.all([
+  // GSettings reads host and port separately. Confirm the entire tuple
+  // before using it so a change under manual mode cannot mix endpoints.
+  const settings = () => Promise.all([
     get('host', schema + '.http'), get('port', schema + '.http'),
     get('host', schema + '.https'), get('port', schema + '.https'), get('ignore-hosts')
   ]);
-  if ([httpHost, httpPort, httpsHost, httpsPort, bypass].some((value) => typeof value !== 'string') ||
-      (await get('mode'))?.trim() !== mode) {
+  const initial = await settings();
+  const confirmed = await settings();
+  if (!confirmed.every((value): value is string => typeof value === 'string') ||
+      confirmed.some((value, index) => value !== initial[index]) || (await get('mode'))?.trim() !== mode) {
     return null;
   }
+  const [httpHost, httpPort, httpsHost, httpsPort, bypass] = confirmed;
   const endpoint = (host: string, port: string) => {
     const name = host.trim().replace(/^'|'$/g, '');
 
-    return name && port.trim() ? normalizeProxyUrl(name + ':' + port.trim()) : null;
+    return name && port.trim() ? normalizeProxyUrl((isIPv6(name) ? '[' + name + ']' : name) + ':' + port.trim()) : null;
   };
   const http_proxy = endpoint(httpHost, httpPort);
   const https_proxy = endpoint(httpsHost, httpsPort);
@@ -188,20 +194,21 @@ const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfi
     : {};
 };
 
-const kdeHasNoPac = async (read: ReadSetting): Promise<boolean> => {
+const readKdeReplacementMode = async (read: ReadSetting): Promise<string | undefined> => {
   const args = ['--group', 'Proxy Settings', '--key'];
   const getMode = () => read('kreadconfig5', ['--default', '0', ...args, 'ProxyType']);
   const mode = await getMode();
-  if (mode === null || ['0', '1', '4'].includes(mode?.trim() || '')) {
-    return true;
+  if (mode === null) return 'absent';
+  if (mode && ['0', '1', '4'].includes(mode.trim())) {
+    return mode.trim();
   }
   if (mode?.trim() === '2') {
     const url = await read('kreadconfig5', [...args, 'Proxy Config Script']);
 
-    return typeof url === 'string' && url.trim() === '' && (await getMode())?.trim() === '2';
+    if (typeof url === 'string' && url.trim() === '' && (await getMode())?.trim() === '2') return '2';
   }
 
-  return false;
+  return undefined;
 };
 
 export const confirmSystemProxyReplacement = async (
@@ -225,12 +232,12 @@ export const confirmSystemProxyReplacement = async (
   }
   // Read the replacement after the mode check, including when a formerly
   // empty KDE configuration has just switched to manual.
-  const noKdePac = await kdeHasNoPac(read);
+  const kdeMode = await readKdeReplacementMode(read);
   const replacement = await rediscover();
   if (replacement.pac_url) {
     return replacement;
   }
-  if (!noKdePac) {
+  if (!kdeMode || kdeMode !== await readKdeReplacementMode(read)) {
     return null;
   }
   // GNOME has precedence. Bracket the KDE observation so a PAC moving
@@ -272,7 +279,9 @@ export const discoverSystemProxy = (resolve = getSystemProxy, platform = process
         return { ...system, pacProvider };
       }
 
-      return system;
+      // The pinned macOS resolver reports macos-system even for an empty
+      // successful scutil result. Only its failure path returns environment.
+      return platform === 'darwin' && system.source === 'environment' ? { ...system, discoveryError: true } : system;
     });
   } finally {
     for (const [key, value] of saved) {

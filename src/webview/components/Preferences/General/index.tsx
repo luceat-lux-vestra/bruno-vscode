@@ -214,10 +214,12 @@ const General = () => {
           <div className="section-title">System proxy status</div>
           <div className="setting-description">
             {systemProxy?.discoveryError
-              ? 'OS proxy lookup failed; available environment settings are shown.'
-              : systemProxy?.pacConfigured
-                ? 'A PAC configuration was detected.'
-                : 'No PAC configuration was reported. Environment-only results may not represent all OS settings.'}
+              ? 'OS proxy lookup failed. Available fallback settings are shown.'
+              : systemProxy?.pacConfigured === undefined
+                ? 'Checking system proxy settings…'
+                : systemProxy.pacConfigured
+                  ? 'A PAC configuration was detected.'
+                  : 'No PAC configuration was reported. Environment-only results may not represent all OS settings.'}
           </div>
           {systemProxy?.http_proxy ? <div className="setting-description">HTTP: {systemProxy.http_proxy}</div> : null}
           {systemProxy?.https_proxy ? <div className="setting-description">HTTPS: {systemProxy.https_proxy}</div> : null}

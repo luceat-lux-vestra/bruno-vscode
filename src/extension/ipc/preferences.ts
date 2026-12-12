@@ -16,7 +16,10 @@ const registerPreferencesIpc = (): void => {
 
     // System proxy information is global, and OS discovery may take time.
     // Don't delay renderer readiness or use the transient IPC context after awaiting.
-    refreshSystemProxySnapshot();
+    const pending = refreshSystemProxySnapshot();
+    if (pending) {
+      sendToWebview('main:load-system-proxy-env', { ...toSystemProxyDisplay(pending), pacConfigured: undefined });
+    }
 
     try {
       const globalEnvironments = globalEnvironmentsStore.getGlobalEnvironments();

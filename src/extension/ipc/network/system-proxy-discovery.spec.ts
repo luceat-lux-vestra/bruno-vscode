@@ -2,6 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { confirmSystemProxyReplacement, discoverWindowsProxy, discoverSystemProxy } from './system-proxy-discovery';
 
 describe('system proxy discovery environment boundary', () => {
+  it('keeps macOS fallback endpoints while distinguishing a failed scutil lookup from no PAC', async () => {
+    const environment = { source: 'environment', http_proxy: 'http://env.test:8080' };
+    await expect(discoverSystemProxy(async () => environment, 'darwin')).resolves.toEqual({ ...environment, discoveryError: true });
+    const direct = { source: 'macos-system', pac_url: null };
+    await expect(discoverSystemProxy(async () => direct, 'darwin')).resolves.toEqual(direct);
+  });
+
   it('normalizes blank overrides only during the synchronous shared capture', async () => {
     vi.stubEnv('http_proxy', '  ');
     vi.stubEnv('no_proxy', ', ; ');
@@ -177,6 +184,36 @@ describe('confirmed PAC removal', () => {
       http_proxy: 'http://gnome.test:3128', https_proxy: null, no_proxy: 'printer,test', source: 'linux-system'
     });
     expect(discover).not.toHaveBeenCalled();
+  });
+
+  it.each(['::1', '[::1]'])('confirms the complete GNOME endpoint and brackets %s once', async (host) => {
+    let first = true;
+    const read = async (_command: string, args: string[]) => {
+      if (args[2] === 'mode') return "'manual'";
+      if (args[2] === 'host' && args[1].endsWith('.http')) {
+        const observed = first ? 'old.test' : host;
+        first = false;
+
+        return "'" + observed + "'";
+      }
+
+      return args[2] === 'port' ? '3128' : "''";
+    };
+    const confirm = () => confirmSystemProxyReplacement('linux', candidate, async () => candidate, read);
+    await expect(confirm()).resolves.toBeNull();
+    await expect(confirm()).resolves.toMatchObject({ http_proxy: 'http://[::1]:3128' });
+  });
+
+  it('keeps the PAC when KDE enables it during rediscovery', async () => {
+    let mode = '0';
+    const read = async (command: string, args: string[]) =>
+      command === 'gsettings' ? "'none'" : args.at(-1) === 'ProxyType' ? mode : 'http://new.test/pac';
+    const rediscover = async () => {
+      mode = '2';
+
+      return candidate;
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, rediscover, read)).resolves.toBeNull();
   });
 
   it('checks KDE when GNOME is absent or supplies no route', async () => {

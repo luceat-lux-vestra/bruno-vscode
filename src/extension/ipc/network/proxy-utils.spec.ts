@@ -5,12 +5,14 @@ import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { createRequestAgent, getSystemProxyConfig, refreshSystemProxySnapshot, resolveProxyRoute, setSystemProxySnapshotListener } from './proxy-utils';
-import { AxiosError } from 'axios';
+import { Readable } from 'stream';
+import axios, { AxiosError } from 'axios';
 import http from 'http';
 import net from 'net';
 import { once } from 'events';
 import type { AddressInfo } from 'net';
-import { createRequestDeadline } from './request-lifecycle';
+import { SocksClient } from 'socks';
+import { createRequestDeadline, pendingProxyConnections } from './request-lifecycle';
 import type { Worker, WorkerOptions } from 'worker_threads';
 import { confirmSystemProxyReplacement, discoverSystemProxy } from './system-proxy-discovery';
 
@@ -221,7 +223,8 @@ describe('proxy routing using the shared requests package', () => {
         complete = resolve;
         reject = fail;
       }));
-      refreshSystemProxySnapshot();
+      expect(refreshSystemProxySnapshot()).toMatchObject({ http_proxy: 'http://old-renderer.test:8080' });
+      expect(listener).not.toHaveBeenCalled();
       const old = getSystemProxyConfig();
       vi.stubEnv('http_proxy', 'http://new-renderer.test:8080');
       discover.mockResolvedValueOnce({ source: 'system', no_proxy: 'current.test' });
@@ -243,7 +246,7 @@ describe('proxy routing using the shared requests package', () => {
       // A later renderer still receives the current cached snapshot without
       // starting discovery again.
       const calls = discover.mock.calls.length;
-      refreshSystemProxySnapshot();
+      expect(refreshSystemProxySnapshot()).toBeUndefined();
       expect(discover).toHaveBeenCalledTimes(calls);
       expect(listener).toHaveBeenCalledTimes(2);
       expect(listener).toHaveBeenLastCalledWith(current);
@@ -491,6 +494,32 @@ describe('proxy routing using the shared requests package', () => {
       expect((await resolveProxyUrl(new URL(target), 'system', undefined, system))?.hostname).toBe('proxy.example.com');
     }
     expect(await resolveProxyUrl(new URL('http://10.20.1.2'), 'system', undefined, { ...system, no_proxy: '0x0a.024.0.0/16' })).toBeUndefined();
+  });
+
+  it('stops before SOCKS negotiation if TCP connects after the deadline but before abort', async () => {
+    const agent = createRequestAgent(new URL('http://target.test'), new URL('socks5h://proxy.test:1080'), {}) as SocksProxyAgent;
+    const socket = new net.Socket();
+    const connect = vi.spyOn(net, 'connect').mockReturnValue(socket);
+    const negotiate = vi.spyOn(SocksClient, 'createConnection').mockRejectedValue(new Error('unexpected negotiation'));
+    const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      pendingProxyConnections.set(request, {
+        signal: new AbortController().signal, deadline: createRequestDeadline(100), onStart: vi.fn()
+      });
+      const pending = agent.connect(request, { host: 'target.test', port: 80, secureEndpoint: false });
+      vi.advanceTimersByTime(101);
+      socket.emit('connect');
+      await expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(negotiate).not.toHaveBeenCalled();
+      expect(socket.destroyed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      connect.mockRestore();
+      negotiate.mockRestore();
+      socket.destroy();
+      agent.destroy();
+    }
   });
 
   it('requests IPv4 DNS resolution for a local SOCKS4 lookup', async () => {
@@ -926,6 +955,20 @@ describe('proxy routing using the shared requests package', () => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 10000);
+
+  it('retries temporary PAC DNS failures without routing DIRECT until an ordinary 404', async () => {
+    const get = vi.spyOn(axios, 'get').mockRejectedValueOnce(new AxiosError('temporary', 'EAI_AGAIN'))
+      .mockResolvedValueOnce({ status: 404, data: Readable.from([]) });
+    const route = () => resolveProxyRoute(new URL('https://example.test'), 'system', undefined,
+      { pac_url: 'https://temporary-dns.test/proxy.pac' });
+    try {
+      await expect(route()).rejects.toMatchObject({ code: 'EAI_AGAIN' });
+      await expect(route()).resolves.toEqual({ kind: 'direct' });
+      expect(get).toHaveBeenCalledTimes(2);
+    } finally {
+      get.mockRestore();
+    }
+  });
 
   it('shares one HTTP PAC download across requests while evaluating each destination', async () => {
     let downloads = 0;
