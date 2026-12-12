@@ -365,6 +365,14 @@ export const confirmSystemProxyReplacement = async (
   const get = (key: string) => read('kreadconfig5', ['--default', '', '--group', 'Proxy Settings', '--key', key]);
   const readManual = () => Promise.all([get('httpProxy'), get('httpsProxy'), get('NoProxyFor')]);
   const manual = kdeMode === '1' ? await readManual() : undefined;
+  // The shared resolver captures and overlays process variables before
+  // discovery. Compare the independently verified fallback on that basis.
+  const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
+  const override = {
+    http: normalizeProxyUrl([http_proxy, HTTP_PROXY, all_proxy, ALL_PROXY].map((value) => value?.trim()).find(Boolean)),
+    https: normalizeProxyUrl([https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY].map((value) => value?.trim()).find(Boolean)),
+    bypass: [no_proxy, NO_PROXY].map(normalizeBypass).find(Boolean)
+  };
   const replacement: SystemProxyConfig = manual ? { source: 'linux-system' } : await rediscover();
   if (replacement.pac_url) {
     return replacement;
@@ -395,9 +403,9 @@ export const confirmSystemProxyReplacement = async (
     // A nonmanual desktop cannot authenticate a desktop endpoint. Accept
     // only a matching independently read environment-file/systemd route.
     const fallback = await readFallback();
-    if (!fallback || linuxEndpoint(replacement.http_proxy) !== fallback.http_proxy ||
-        linuxEndpoint(replacement.https_proxy) !== fallback.https_proxy ||
-        normalizeBypass(replacement.no_proxy) !== fallback.no_proxy) {
+    if (!fallback || linuxEndpoint(replacement.http_proxy) !== (override.http || fallback.http_proxy) ||
+        linuxEndpoint(replacement.https_proxy) !== (override.https || fallback.https_proxy) ||
+        normalizeBypass(replacement.no_proxy) !== (override.bypass || fallback.no_proxy)) {
       return null;
     }
     const finalGnome = await readGnomeReplacement(read, true);

@@ -339,12 +339,30 @@ describe('confirmed PAC removal', () => {
     expect(environment).toEqual({ source: 'linux-system', http_proxy: 'http://fallback.test:3128',
       https_proxy: null, no_proxy: 'localhost,printer' });
     expect(systemd).toEqual({ ...environment, https_proxy: 'http://fallback.test:3128' });
-    for (const fallback of [environment!, systemd!]) {
-      await expect(confirmSystemProxyReplacement('linux', candidate, async () => fallback, read, async () => fallback))
-        .resolves.toBe(fallback);
+    clearProxyEnvironment();
+    try {
+      for (const fallback of [environment!, systemd!]) {
+        await expect(confirmSystemProxyReplacement('linux', candidate, async () => fallback, read, async () => fallback))
+          .resolves.toBe(fallback);
+        await expect(confirmSystemProxyReplacement('linux', candidate,
+          async () => ({ ...fallback, http_proxy: 'http://stale.test:8080' }), read, async () => fallback))
+          .resolves.toBeNull();
+      }
+      vi.stubEnv('https_proxy', 'http://process.test:8080');
+      vi.stubEnv('no_proxy', 'process.test;localhost');
+      const effective = { ...systemd!, source: 'linux-system + environment',
+        https_proxy: 'http://process.test:8080', no_proxy: 'process.test,localhost' };
+      await expect(confirmSystemProxyReplacement('linux', candidate, async () => effective, read, async () => systemd))
+        .resolves.toBe(effective);
       await expect(confirmSystemProxyReplacement('linux', candidate,
-        async () => ({ ...fallback, http_proxy: 'http://stale.test:8080' }), read, async () => fallback))
+        async () => ({ ...effective, http_proxy: 'http://stale.test:8080' }), read, async () => systemd))
         .resolves.toBeNull();
+      vi.stubEnv('https_proxy', '');
+      const bypassOnly = { ...systemd!, no_proxy: 'process.test,localhost' };
+      await expect(confirmSystemProxyReplacement('linux', candidate, async () => bypassOnly, read, async () => systemd))
+        .resolves.toBe(bypassOnly);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
