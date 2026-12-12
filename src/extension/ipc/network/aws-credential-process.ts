@@ -28,6 +28,7 @@ export const lookupAwsProfile = (
       });
     } catch {
       reject(workerFailure());
+
       return;
     }
     let credentials: ProfileCredentials | 'provider-error' | undefined;
@@ -47,7 +48,9 @@ export const lookupAwsProfile = (
         stopping = new Promise<void>((done) => {
           const finish = (error: unknown) => {
             // Retry a failed tree stop once, after the same cleanup interval.
-            if (error && canRetry && !closed) retry = setTimeout(() => stop(false), TASKKILL_TIMEOUT_MS);
+            if (error && canRetry && !closed) {
+              retry = setTimeout(() => stop(false), TASKKILL_TIMEOUT_MS);
+            }
             done();
           };
           try {

@@ -123,7 +123,9 @@ async function getNodeExtraCACerts(signal?: AbortSignal): Promise<string[]> {
     return extraCACert.trim() ? [extraCACert] : [];
   } catch (err) {
     signal?.throwIfAborted();
-    if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
+    if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') {
+      throw err;
+    }
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
       console.error('Failed to read NODE_EXTRA_CA_CERTS:', (err as Error).message);
     }
@@ -144,7 +146,9 @@ const getCACertificates = async (
       }
     } catch (err) {
       signal?.throwIfAborted();
-      if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
+      if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') {
+        throw err;
+      }
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error(`Invalid custom CA certificate path: ${caCertFilePath}`);
       }
@@ -242,7 +246,9 @@ const getCertsAndProxyConfig = async ({
             httpsAgentRequestFields.key = await withLocalReadSlot(() => fs.promises.readFile(keyFilePath, { signal }));
           } catch (err) {
             signal?.throwIfAborted();
-            if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
+            if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') {
+              throw err;
+            }
             console.error('Error reading cert/key file', err);
             throw new Error('Error reading cert/key file' + err);
           }
@@ -253,7 +259,9 @@ const getCertsAndProxyConfig = async ({
             httpsAgentRequestFields.pfx = await withLocalReadSlot(() => fs.promises.readFile(pfxFilePath, { signal }));
           } catch (err) {
             signal?.throwIfAborted();
-            if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') throw err;
+            if ((err as NodeJS.ErrnoException)?.code === 'EBUSY') {
+              throw err;
+            }
             console.error('Error reading pfx file', err);
             throw new Error('Error reading pfx file' + err);
           }

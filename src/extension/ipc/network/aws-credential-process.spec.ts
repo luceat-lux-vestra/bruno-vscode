@@ -20,7 +20,9 @@ const helperStopped = async (pid: number) => {
     return false;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ESRCH' || code === 'ENOENT') return true;
+    if (code === 'ESRCH' || code === 'ENOENT') {
+      return true;
+    }
     throw error;
   }
 };

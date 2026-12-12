@@ -711,6 +711,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   const credentials = getStoredOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
   if (!credentials?.refresh_token) {
     clearOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
+
     return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: false };
   }
 

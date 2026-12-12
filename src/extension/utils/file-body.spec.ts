@@ -7,6 +7,7 @@ describe('file body cancellation', () => {
     const controller = new AbortController();
     const stat = vi.spyOn(fs.promises, 'stat').mockImplementation(async () => {
       controller.abort();
+
       return { isFile: () => true } as fs.Stats;
     });
     const read = vi.spyOn(fs.promises, 'readFile');

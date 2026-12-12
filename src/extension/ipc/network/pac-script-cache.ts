@@ -97,6 +97,7 @@ const getLocalPac = (source: string): Promise<string | undefined> => {
       if (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT)) {
         throw error;
       }
+
       return undefined;
     })
     .finally(() => controller.abort());
