@@ -205,7 +205,7 @@ export const parseEnvironment = (content: string, options?: ParseOptions): any =
 
 export async function parseLargeRequestWithRedaction(bruContent: string): Promise<ParsedRequest> {
   try {
-    return await parseRequestViaWorker(bruContent) as ParsedRequest;
+    return await parseRequestViaWorker(bruContent, { format: 'bru' }) as ParsedRequest;
   } catch (err) {
     // Saturation is backpressure, not a reason to parse another large file
     // synchronously on the extension host.
@@ -213,6 +213,6 @@ export async function parseLargeRequestWithRedaction(bruContent: string): Promis
       throw err;
     }
     console.warn('Worker parsing failed, falling back to sync:', err);
-    return parseRequest(bruContent) as ParsedRequest;
+    return parseRequest(bruContent, { format: 'bru' }) as ParsedRequest;
   }
 }

@@ -143,15 +143,27 @@ export const waitForProxyResolution = <T>(
 // I/O settles. Do not queue more work behind a stalled filesystem.
 const MAX_PENDING_LOCAL_READS = 2;
 let pendingLocalReads = 0;
-export const withLocalReadSlot = async <T>(read: () => Promise<T>): Promise<T> => {
+export const reserveLocalReadSlot = (): (() => void) => {
   if (pendingLocalReads >= MAX_PENDING_LOCAL_READS) {
     throw Object.assign(new Error('Local file reads are busy, retry the request'), { code: 'EBUSY' });
   }
   pendingLocalReads++;
+  let released = false;
+
+  return () => {
+    if (!released) {
+      released = true;
+      pendingLocalReads--;
+    }
+  };
+};
+
+export const withLocalReadSlot = async <T>(read: () => Promise<T>): Promise<T> => {
+  const release = reserveLocalReadSlot();
   try {
     return await read();
   } finally {
-    pendingLocalReads--;
+    release();
   }
 };
 
@@ -502,16 +514,33 @@ export const preserveOutgoingBackpressure = (request: ClientRequest, response: I
   if (!socket || request.writableFinished || request.destroyed) {
     return;
   }
+  // A synthetic drain cannot reset Node's private needDrain flag. Track
+  // actual public write() results instead of treating that stale flag as
+  // proof of a new blocked write. Native drains clear the same state.
+  let pendingDrain = request.writableNeedDrain;
+  const originalWrite = request.write;
+  const write = function (this: ClientRequest, ...args: any[]): boolean {
+    const accepted = Reflect.apply(originalWrite, this, args) as boolean;
+    if (!accepted) {
+      pendingDrain = true;
+    }
+    return accepted;
+  } as typeof request.write;
+  request.write = write;
+  const onDrain = () => { pendingDrain = false; };
+  request.prependListener('drain', onDrain);
   const forwardDrain = () => {
     if (response.complete && request.socket === socket && !request.destroyed &&
-        !request.writableFinished && request.writableNeedDrain && !socket.writableNeedDrain) {
-      // The public needDrain flag can remain set after a forwarded drain.
-      // Do not replay it again on end without another socket drain.
-      response.off('end', forwardDrain);
+        !request.writableFinished && pendingDrain && !socket.writableNeedDrain) {
+      pendingDrain = false;
       request.emit('drain');
     }
   };
   const cleanup = () => {
+    request.off('drain', onDrain);
+    if (request.write === write) {
+      request.write = originalWrite;
+    }
     socket.off('drain', forwardDrain);
     response.off('end', forwardDrain);
     request.off('finish', cleanup);

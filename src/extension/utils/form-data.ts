@@ -2,6 +2,8 @@ import { forEach } from 'lodash';
 import FormData from 'form-data';
 import fs from 'fs';
 import path from 'path';
+import { Readable } from 'stream';
+import { reserveLocalReadSlot } from '../ipc/network/request-lifecycle';
 
 export interface MultipartField {
   name: string;
@@ -85,7 +87,39 @@ export const formatMultipartData = (multipartData: MultipartField[], boundary: s
 };
 
 // Only track file streams opened by this module, not caller-owned streams.
-const ownedFileStreams = new WeakMap<FormData, fs.ReadStream[]>();
+const ownedFileStreams = new WeakMap<FormData, Readable[]>();
+
+// FormData consumes each part sequentially. Open only when it requests
+// data, reserve across actual file I/O, and wait for close before advancing
+// to the next part. The path property preserves FormData's length lookup.
+const lazyFilePart = (filePath: string): Readable => {
+  let file: fs.ReadStream | undefined;
+  async function* chunks() {
+    const release = reserveLocalReadSlot();
+    try {
+      file = fs.createReadStream(filePath);
+      const closed = new Promise<void>((resolve) => file!.once('close', resolve));
+      try {
+        yield* file;
+      } finally {
+        file.destroy();
+        await closed;
+      }
+    } finally {
+      release();
+    }
+  }
+  const part = Readable.from(chunks(), { objectMode: false, highWaterMark: 1 });
+  // Destroy the native stream immediately when the outer part is abandoned;
+  // async generator return() may otherwise wait on an in-flight read.
+  const destroy = part.destroy;
+  part.destroy = function (error?: Error): Readable {
+    file?.destroy();
+    return destroy.call(this, error);
+  };
+
+  return Object.assign(part, { path: filePath });
+};
 
 /** Release owned file parts once the entire request chain is finished. */
 export const releaseFormData = (data: unknown): void => {
@@ -102,7 +136,7 @@ export const releaseFormData = (data: unknown): void => {
 
 export const createFormData = (data: MultipartField[], collectionPath: string): FormData => {
   const form = new FormData();
-  const streams: fs.ReadStream[] = [];
+  const streams: Readable[] = [];
   ownedFileStreams.set(form, streams);
 
   try {
@@ -138,7 +172,7 @@ export const createFormData = (data: MultipartField[], collectionPath: string): 
             throw new Error(`File path "${filePath}" resolves outside the collection directory`);
           }
           options.filename = path.basename(resolvedPath);
-          const stream = fs.createReadStream(resolvedPath);
+          const stream = lazyFilePart(resolvedPath);
           streams.push(stream);
           form.append(name, stream, options);
         });

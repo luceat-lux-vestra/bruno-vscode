@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { activateTimeoutProbe, disposeTimeoutProbe, parseRequest, parseRequestViaWorker, preserveTimeoutForSerialization } from './parse';
+import { describe, expect, it, vi } from 'vitest';
+import { activateTimeoutProbe, disposeTimeoutProbe, parseRequest, parseRequestViaWorker, parseLargeRequestWithRedaction, preserveTimeoutForSerialization } from './parse';
 
 describe('saved HTTP timeout inheritance', () => {
   it.each([undefined, 0, 500, 'inherit'])('preserves Bru timeout %s', (timeout) => {
@@ -100,6 +100,23 @@ describe('saved HTTP timeout inheritance', () => {
     ]);
     expect(inherited.settings.timeout).toBeUndefined();
     expect(unlimited.settings.timeout).toBe(0);
+  }, 15000);
+
+  it('parses large Bru updates through the worker with explicit format', async () => {
+    const source = [
+      'meta {', '  name: large', '  type: http', '  seq: 1', '}',
+      'get {', '  url: http://example.test', '  body: none', '  auth: none', '}',
+      'settings {', '  encodeUrl: true', '}'
+    ].join('\n');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await parseLargeRequestWithRedaction(source);
+      expect(result).toMatchObject({ name: 'large' });
+      expect(result).not.toHaveProperty('settings.timeout');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   }, 15000);
 
   it('does not recreate the recovery worker after disposal', async () => {

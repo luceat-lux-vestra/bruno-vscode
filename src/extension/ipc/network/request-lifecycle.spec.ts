@@ -8,7 +8,8 @@ import type { NetworkLogEntry } from '@bruno-types';
 
 it('does not repeat a forwarded socket drain on response end while the request still reports backpressure', () => {
   const socket = Object.assign(new EventEmitter(), { writableNeedDrain: false });
-  const request = Object.assign(new EventEmitter(), { socket, writableNeedDrain: true });
+  const originalWrite = vi.fn().mockReturnValue(false);
+  const request = Object.assign(new EventEmitter(), { socket, writableNeedDrain: true, write: originalWrite });
   const response = Object.assign(new EventEmitter(), { complete: true });
   const drain = vi.fn();
   request.on('drain', drain);
@@ -17,8 +18,16 @@ it('does not repeat a forwarded socket drain on response end while the request s
   response.emit('end');
   expect(drain).toHaveBeenCalledOnce();
   socket.emit('drain');
+  expect(drain).toHaveBeenCalledOnce();
+  expect(request.write('more')).toBe(false);
+  socket.emit('drain');
   expect(drain).toHaveBeenCalledTimes(2);
+  expect(request.write('native')).toBe(false);
+  request.emit('drain');
+  socket.emit('drain');
+  expect(drain).toHaveBeenCalledTimes(3);
   request.emit('finish');
+  expect(request.write).toBe(originalWrite);
   expect(socket.listenerCount('drain')).toBe(0);
 });
 
