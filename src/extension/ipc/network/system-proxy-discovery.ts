@@ -78,7 +78,8 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
     }
   }
   const winHttp = await read('netsh', ['winhttp', 'show', 'proxy']);
-  if (winHttp && !winHttp.includes('Direct access (no proxy server)')) {
+  const direct = winHttp?.split(/\r?\n/).some((line) => /^Direct access \(no proxy server\)\.?$/i.test(line.trim()));
+  if (winHttp && !direct) {
     const server = winHttp.match(/^[ \t]*Proxy Server\(s\)[ \t]*:[ \t]*([^\r\n]+)/im)?.[1]?.trim();
     if (server) {
       const bypass = winHttp.match(/^[ \t]*Bypass List[ \t]*:[ \t]*([^\r\n]+)/im)?.[1]?.trim();
@@ -86,7 +87,9 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
       return { provider: 'winhttp', config: nativeProxyConfig(server, bypass) };
     }
   }
-  const winHttpFailed = winHttp == null;
+  // netsh localizes its output. A successful command with an unknown
+  // format cannot confirm direct mode. Keep the normal fallback visible.
+  const winHttpFailed = !direct;
   const environmentProviders: Array<[WindowsProxyProvider, string]> = [
     ['machine-environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'],
     ['user-environment', 'HKCU\\Environment']
@@ -220,18 +223,15 @@ export const confirmSystemProxyReplacement = async (
   if (!before || before.source) {
     return before;
   }
-  const current = await rediscover();
-  if (current.pac_url) {
-    return current;
-  }
-  if (!await kdeHasNoPac(read)) {
-    return null;
-  }
-  // KDE may have removed or changed its manual route between discovery
-  // and the mode check. Only use endpoints read after that check.
-  const replacement = current.http_proxy || current.https_proxy || current.no_proxy ? await rediscover() : current;
+  // Read the replacement after the mode check, including when a formerly
+  // empty KDE configuration has just switched to manual.
+  const noKdePac = await kdeHasNoPac(read);
+  const replacement = await rediscover();
   if (replacement.pac_url) {
     return replacement;
+  }
+  if (!noKdePac) {
+    return null;
   }
   // GNOME has precedence. Bracket the KDE observation so a PAC moving
   // from KDE to GNOME cannot turn two partial reads into proof of removal.

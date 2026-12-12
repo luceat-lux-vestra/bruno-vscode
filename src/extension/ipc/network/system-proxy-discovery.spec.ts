@@ -65,6 +65,20 @@ describe('Windows bypass provenance', () => {
     }
   });
 
+  it.each(['', 'Aktuelle WinHTTP-Proxyeinstellungen:\r\n    Proxyserver : proxy.test:3128\r\n', '현재 WinHTTP 프록시 설정:\r\n    직접 액세스'])
+    ('reports an unrecognized WinHTTP result without guessing a route (%s)', async (output) => {
+      clearProxyEnvironment();
+      try {
+        vi.stubEnv('https_proxy', 'env.test:8443');
+        const result = await discoverWindowsProxy(async (command) => command === 'reg' ? header : output);
+        expect(result).toMatchObject({
+          source: 'environment', discoveryError: true, http_proxy: null, https_proxy: 'http://env.test:8443'
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
   it('recognizes active WinHTTP bypass and does not reinterpret registry NO_PROXY', async () => {
     clearProxyEnvironment();
     try {
@@ -135,7 +149,8 @@ describe('confirmed PAC removal', () => {
       const current = await confirmSystemProxyReplacement('wininet', provisional, () => discoverWindowsProxy(read));
       expect(current).toMatchObject({ http_proxy: 'http://recovered.test:8080', windowsBypass: 'wininet' });
       expect(current).not.toHaveProperty('discoveryError');
-      expect((await discoverWindowsProxy(async () => header))).not.toHaveProperty('discoveryError');
+      const direct = await discoverWindowsProxy(async (command) => command === 'reg' ? header : 'Direct access (no proxy server).');
+      expect(direct).not.toHaveProperty('discoveryError');
       await expect(confirmSystemProxyReplacement('wininet', provisional, () => discoverWindowsProxy(async () => 'invalid')))
         .resolves.toBeNull();
     } finally {
@@ -203,6 +218,21 @@ describe('confirmed PAC removal', () => {
     };
     const discover = async () => checked ? current : manual;
     await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(current);
+  });
+
+  it('discovers a newly enabled KDE manual proxy even when the provisional route is empty', async () => {
+    const manual = { source: 'linux-system', http_proxy: 'http://new.test:3128', no_proxy: 'local' };
+    let enabled = false;
+    const read = async (command: string) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      enabled = true;
+
+      return '1';
+    };
+    const discover = async () => enabled ? manual : candidate;
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(manual);
   });
 
   it('rejects a mixed observation when the PAC moves from KDE to GNOME', async () => {
