@@ -380,6 +380,26 @@ const resolveStoredCredentials = async ({
   return { shouldFetch: false, result: { collectionUid, url, credentials: null, credentialsId } };
 };
 
+// Client credentials, password and authorization code share the same
+// persistence rules. Refresh handles invalid_grant separately.
+const exchangeToken = async (
+  requestConfig: TokenRequestConfig, resolveSettings: ResolveCertsAndProxyConfig | undefined,
+  { collectionUid, url, credentialsId, credentialsRetained, debugInfo = { data: [] } }: Omit<OAuth2TokenResult, 'credentials' | 'error'>
+): Promise<OAuth2TokenResult> => {
+  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings);
+  debugInfo.data.push(requestDetails);
+  const result = { collectionUid, url, credentialsId, debugInfo };
+  if (!credentials?.access_token || credentials.error) {
+    const error = typeof credentials?.error_description === 'string' ? credentials.error_description
+      : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed';
+
+    return { ...result, credentials: null, error, credentialsRetained: credentialsRetained !== false };
+  }
+  persistOauth2Credentials({ collectionUid, url, credentials, credentialsId });
+
+  return { ...result, credentials };
+};
+
 export const getOAuth2TokenUsingClientCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
   request: Record<string, unknown>;
   collectionUid: string;
@@ -429,18 +449,9 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   }
   requestConfig.data = qs.stringify(data);
 
-  const debugInfo: { data: unknown[] } = { data: [] };
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
-  debugInfo.data.push(requestDetails);
-
-  const successful = Boolean(credentials?.access_token && !credentials.error);
-  if (successful) {
-    persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
-  }
-
-  return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
-    ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
-    ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+    collectionUid, url, credentialsId: credentialsId || 'default', credentialsRetained: resolved.credentialsRetained
+  });
 };
 
 export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collectionUid, forceFetch = false, resolveCertsAndProxyConfig }: {
@@ -504,18 +515,9 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   }
   requestConfig.data = qs.stringify(data);
 
-  const debugInfo: { data: unknown[] } = { data: [] };
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
-  debugInfo.data.push(requestDetails);
-
-  const successful = Boolean(credentials?.access_token && !credentials.error);
-  if (successful) {
-    persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
-  }
-
-  return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
-    ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
-    ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+    collectionUid, url, credentialsId: credentialsId || 'default', credentialsRetained: resolved.credentialsRetained
+  });
 };
 
 
@@ -616,17 +618,9 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   }
   requestConfig.data = qs.stringify(data);
 
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
-  debugInfo.data.push(requestDetails);
-
-  const successful = Boolean(credentials?.access_token && !credentials.error);
-  if (successful) {
-    persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
-  }
-
-  return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
-    ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
-    ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
+  return exchangeToken(requestConfig, resolveCertsAndProxyConfig, {
+    collectionUid, url, credentialsId: credentialsId || 'default', credentialsRetained: resolved.credentialsRetained, debugInfo
+  });
 };
 
 
