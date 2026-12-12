@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -345,13 +345,22 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       // disable Axios's own timer. Reject this dispatch from our deadline
       // callback without manufacturing extra error events on ClientRequest.
       const adapter = requestConfig.adapter;
+      const budget = transportOptions.deadline;
       requestConfig.adapter = (config) => {
         config.adapter = adapter;
+        let cancel: (() => void) | undefined;
 
         return new Promise<AxiosResponse>((resolve, reject) => {
           transportOptions.onPendingTimeout = reject;
+          // A custom adapter can ignore transport.request. Keep the full
+          // deadline while the adapter's own timer is disabled.
+          if (budget.timeout > MAX_TIMER_DELAY_MS) {
+            remainingRequestTime(budget);
+            cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
+          }
           void axios.getAdapter(adapter)(config).then(resolve, reject);
         }).finally(() => {
+          cancel?.();
           delete transportOptions.onPendingTimeout;
         });
       };

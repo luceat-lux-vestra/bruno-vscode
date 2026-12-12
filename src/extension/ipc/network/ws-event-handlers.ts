@@ -5,7 +5,7 @@ import { cloneDeep, each, get } from 'lodash';
 import { registerHandler, sendToWebview } from '../handlers';
 import { interpolateVars } from './interpolate-vars';
 import { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth } from '../../utils/collection';
-import { waitForRequestRead } from './request-lifecycle';
+import { createRequestDeadline, remainingRequestTime, waitForRequestRead } from './request-lifecycle';
 import { getCertsAndProxyConfig } from './cert-utils';
 import { getRuntimeVariables } from '../../store/runtime-variables';
 import { setAuthHeaders, applyWsseHeader } from './prepare-request';
@@ -224,6 +224,10 @@ const registerWsEventHandlers = (): void => {
         timestamp: Date.now()
       };
 
+      // The shared WsClient defaults to 30s when omitted or NaN. Include
+      // certificate I/O in that handshake budget and preserve explicit zero.
+      const configured = Number(settings.timeout);
+      const deadline = createRequestDeadline(Number.isNaN(configured) ? 30_000 : configured);
       const certsAndProxyConfig = await waitForRequestRead((signal) => getCertsAndProxyConfig({
         signal,
         collectionUid: collection.uid,
@@ -234,9 +238,10 @@ const registerWsEventHandlers = (): void => {
         processEnvVars: preparedRequest.processEnvVars,
         collectionPath: collection.pathname,
         globalEnvironmentVariables: collection.globalEnvironmentVariables
-      }), start.signal);
+      }), start.signal, deadline);
 
       start.signal.throwIfAborted();
+      const timeout = deadline ? Math.ceil(remainingRequestTime(deadline)) : settings.timeout;
       const { httpsAgentRequestFields } = certsAndProxyConfig;
 
       const sslOptions = {
@@ -261,7 +266,7 @@ const registerWsEventHandlers = (): void => {
         request: preparedRequest as never,
         collection: collection as never,
         options: {
-          timeout: settings.timeout,
+          timeout,
           keepAlive: settings.keepAliveInterval ? settings.keepAliveInterval > 0 : false,
           keepAliveInterval: settings.keepAliveInterval,
           sslOptions

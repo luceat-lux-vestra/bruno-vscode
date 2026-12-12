@@ -54,6 +54,36 @@ it.each(['ws', 'grpc'])('invalidates only the pending %s start when closed durin
   expect(queue).toHaveBeenCalledTimes(ws ? 1 : 0);
 });
 
+it.each([0, 100, undefined])('includes certificate I/O in the WebSocket handshake timeout (%s)', async (timeout) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const request = { uid: 'ws-tab', request: { url: 'ws://test', body: { ws: [{ content: 'hello' }] } } };
+    const params = { request, collection: { uid: 'collection' }, settings: { timeout } };
+    let finish!: () => void;
+    read.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ httpsAgentRequestFields: {} });
+    }));
+    const start = handlers.get('renderer:ws:start-connection')!;
+    const result = start([params]).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(timeout === undefined ? 30_000 : timeout === 0 ? 31_000 : 40);
+    expect(read).toHaveBeenCalledOnce();
+    if (timeout === undefined) {
+      expect(read.mock.calls[0][0].signal.aborted).toBe(true);
+      await expect(result).resolves.toMatchObject({ code: 'ECONNABORTED' });
+      expect(queue).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+    } else {
+      finish();
+      await expect(result).resolves.toEqual({ success: true });
+      expect(connect.mock.calls[0][0].options.timeout).toBe(timeout === 0 ? 0 : 60);
+    }
+  } finally {
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it.each(['connected', 'connecting', 'disconnecting', 'disconnected'])('queues messages only for a live WebSocket (%s)', async (state) => {
   const item = { uid: 'tab', request: { url: 'ws://test', body: { ws: [{ content: 'hello' }] } } };
   const send = handlers.get('renderer:ws:queue-message')!;

@@ -1,10 +1,26 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import { PassThrough } from 'stream';
-import { ClientRequest } from 'http';
+import { ClientRequest, type IncomingMessage } from 'http';
 import { EventEmitter } from 'events';
-import { createRequestDeadline, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
+import { preserveOutgoingBackpressure, createRequestDeadline, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
 import type { NetworkLogEntry } from '@bruno-types';
+
+it('does not repeat a forwarded socket drain on response end while the request still reports backpressure', () => {
+  const socket = Object.assign(new EventEmitter(), { writableNeedDrain: false });
+  const request = Object.assign(new EventEmitter(), { socket, writableNeedDrain: true });
+  const response = Object.assign(new EventEmitter(), { complete: true });
+  const drain = vi.fn();
+  request.on('drain', drain);
+  preserveOutgoingBackpressure(request as unknown as ClientRequest, response as unknown as IncomingMessage);
+  socket.emit('drain');
+  response.emit('end');
+  expect(drain).toHaveBeenCalledOnce();
+  socket.emit('drain');
+  expect(drain).toHaveBeenCalledTimes(2);
+  request.emit('finish');
+  expect(socket.listenerCount('drain')).toBe(0);
+});
 
 describe('waitForRequestRead', () => {
   it('interrupts a private read on caller cancellation without waiting for its I/O to settle', async () => {

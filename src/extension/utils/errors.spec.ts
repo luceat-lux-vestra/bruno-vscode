@@ -20,6 +20,8 @@ describe('collection network error boundary', () => {
     for (const property of ['config', 'request', 'cause', 'options', 'response']) {
       expect(safe).not.toHaveProperty(property);
     }
+    expect(safe.message).not.toContain(password);
+    expect(safe.stack).not.toContain(password);
     expect(JSON.stringify(safe)).not.toContain(password);
     expect(safe.stack).not.toBe(original.stack);
   });

@@ -453,6 +453,9 @@ export const preserveOutgoingBackpressure = (request: ClientRequest, response: I
   const forwardDrain = () => {
     if (response.complete && request.socket === socket && !request.destroyed &&
         !request.writableFinished && request.writableNeedDrain && !socket.writableNeedDrain) {
+      // The public needDrain flag can remain set after a forwarded drain.
+      // Do not replay it again on end without another socket drain.
+      response.off('end', forwardDrain);
       request.emit('drain');
     }
   };

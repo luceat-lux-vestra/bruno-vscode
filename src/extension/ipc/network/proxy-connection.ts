@@ -241,7 +241,11 @@ const readFinalConnectResponse = async (
         throw Object.assign(new Error('Invalid proxy CONNECT header'), { code: 'EPROXYCONNECT' });
       }
       const key = name.toLowerCase();
-      headers[key] = headers[key] === undefined ? value : String(headers[key]) + ', ' + value;
+      if (key === 'set-cookie') {
+        (headers[key] ??= []).push(value);
+      } else {
+        headers[key] = headers[key] === undefined ? value : String(headers[key]) + ', ' + value;
+      }
     }
     response = { statusCode: Number(status[1]), statusMessage: status[2] || '', headers };
     head = block.subarray(end + 4);

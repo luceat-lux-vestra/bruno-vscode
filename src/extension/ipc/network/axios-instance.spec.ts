@@ -925,6 +925,26 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it('enforces long deadlines even if a custom adapter never starts the managed transport', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const instance = createAxiosInstance({ timeout: MAX_TIMER_DELAY_MS + 100 });
+    const adapter = vi.fn(() => new Promise<AxiosResponse>(() => {}));
+    try {
+      const request = instance.get(baseUrl, { adapter });
+      let settled = false;
+      const result = request.catch((error) => error).finally(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(MAX_TIMER_DELAY_MS);
+      expect(adapter).toHaveBeenCalledOnce();
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe(true);
+      await expect(result).resolves.toMatchObject({ code: AxiosError.ECONNABORTED });
+    } finally {
+      instance.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it('retains a Node-safe adapter timeout for a caller-owned transport', async () => {
     const instance = createAxiosInstance({ timeout: MAX_TIMER_DELAY_MS + 100 });
     const transport = { request: vi.fn() };
