@@ -1979,6 +1979,8 @@ describe('axios-instance connection log', () => {
   it.each([false, true])('does not retry an incomplete NTLM challenge (malformed=%s)', async (malformed) => {
     const sockets = new Set<net.Socket>();
     let attempts = 0;
+    let challengeReceived!: () => void;
+    const received = new Promise<void>((resolve) => { challengeReceived = resolve; });
     const server = http.createServer((_req, res) => {
       attempts++;
       res.writeHead(401, { 'WWW-Authenticate': malformed ? 'NTLM ' + 'A'.repeat(64) : 'NTLM', 'Content-Length': 100 });
@@ -1991,6 +1993,21 @@ describe('axios-instance connection log', () => {
     const instance = createAxiosInstance({
       proxyMode: 'off', ntlmConfig: { username: 'user', password: 'pass' }
     });
+    const realSetTimeout = setTimeout;
+    const realClearTimeout = clearTimeout;
+    // Explicitly observe headers on the client side before advancing the
+    // monotonic clock. The watchdog still uses real time.
+    const nativeEmit = http.ClientRequest.prototype.emit;
+    const emit = vi.spyOn(http.ClientRequest.prototype, 'emit').mockImplementation(function (this: http.ClientRequest, event: string | symbol, ...args: any[]) {
+      const result = nativeEmit.call(this, event, ...args);
+      if (event === 'response' && args[0]?.statusCode === 401 && args[0]?.headers?.['www-authenticate'] === 'NTLM') {
+        challengeReceived();
+      }
+      return result;
+    });
+    if (!malformed) {
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    }
     try {
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
@@ -2000,18 +2017,24 @@ describe('axios-instance connection log', () => {
         const pending = instance.get('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, {
           timeout: malformed ? 0 : 150, signal: controller.signal
         });
-        await Promise.race([
-          malformed ? expect(pending).rejects.toThrow('Invalid message signature') : expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED }),
-          new Promise<never>((_, reject) => {
-            guard = setTimeout(() => reject(new Error('NTLM challenge did not settle after deadline')), 2500);
-          })
-        ]);
+        const assertion = malformed ? expect(pending).rejects.toThrow('Invalid message signature')
+          : expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+        const watchdog = new Promise<never>((_, reject) => {
+          guard = realSetTimeout(() => reject(new Error('NTLM challenge did not settle after deadline')), 2500);
+        });
+        if (!malformed) {
+          await Promise.race([received, watchdog]);
+          await vi.advanceTimersByTimeAsync(150);
+        }
+        await Promise.race([assertion, watchdog]);
       } finally {
-        clearTimeout(guard);
+        realClearTimeout(guard);
         controller.abort();
       }
       expect(attempts).toBe(1);
     } finally {
+      emit.mockRestore();
+      vi.useRealTimers();
       instance.dispose();
       sockets.forEach((socket) => socket.destroy());
       if (server.listening) {

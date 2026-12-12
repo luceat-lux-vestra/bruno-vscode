@@ -259,6 +259,9 @@ export const trackAdapterResponseBody = (stream: Readable, request: unknown, dea
     if (state.settledAt === undefined) {
       state.timeout = requestTimeoutError(deadline.timeout, deadline.policy);
       stream.destroy(state.timeout);
+      if (request instanceof ClientRequest && !request.destroyed && !request.writableFinished) {
+        request.destroy(state.timeout);
+      }
     }
   });
 };

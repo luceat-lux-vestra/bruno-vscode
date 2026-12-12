@@ -3,7 +3,7 @@ import { AxiosError } from 'axios';
 import { PassThrough } from 'stream';
 import { ClientRequest, type IncomingMessage } from 'http';
 import { EventEmitter } from 'events';
-import { preserveOutgoingBackpressure, createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
+import { preserveOutgoingBackpressure, createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, trackAdapterResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
 import type { NetworkLogEntry } from '@bruno-types';
 
 it('does not repeat a forwarded socket drain on response end while the request still reports backpressure', () => {
@@ -188,6 +188,30 @@ describe('waitForOutgoingRequest', () => {
 
     return { request, destroy };
   };
+
+  it.each([false, true])('expires an unmanaged adapter body and preserves finished uploads (%s)', async (finished) => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const { request, destroy } = pendingRequest();
+    const stream = new PassThrough();
+    try {
+      Object.defineProperty(request, 'writableFinished', { value: finished });
+      trackAdapterResponseBody(stream, request, createRequestDeadline(100)!);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(stream.destroyed).toBe(false);
+      expect(destroy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stream.destroyed).toBe(true);
+      if (finished) {
+        expect(destroy).not.toHaveBeenCalled();
+      } else {
+        expect(destroy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: AxiosError.ECONNABORTED }));
+      }
+      await expect(readResponseBody(stream, request)).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+    } finally {
+      stream.destroy();
+      vi.useRealTimers();
+    }
+  });
 
   it('classifies an NTLM stream error at its observed time rather than the later retry', () => {
     const { request } = pendingRequest();
