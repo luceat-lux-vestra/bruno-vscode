@@ -461,16 +461,22 @@ describe('logConnection', () => {
     }
   });
 
-  it.each([99, 100])('checks a fresh proxy socket at handoff with %i ms elapsed', async (elapsed) => {
+  it.each([
+    { reused: false, elapsed: 99 }, { reused: false, elapsed: 100 },
+    { reused: true, elapsed: 99 }, { reused: true, elapsed: 100 }, { reused: true, elapsed: 101 }
+  ])('checks the proxy socket at handoff (reused=$reused, elapsed=$elapsed)', async ({ reused, elapsed }) => {
     const proxy = http.createServer((_req, res) => res.end('ok'));
     let requests = 0;
     proxy.on('request', () => { requests++; });
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
     let agent: http.Agent | undefined;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
     const connect = net.connect;
     const open = vi.spyOn(net, 'connect').mockImplementation(((options: net.NetConnectOpts) => {
       const socket = connect(options);
-      socket.prependOnceListener('connect', () => clock.mockReturnValue(elapsed));
+      if (!reused) {
+        socket.prependOnceListener('connect', () => clock.mockReturnValue(elapsed));
+      }
 
       return socket;
     }) as typeof net.connect);
@@ -479,18 +485,33 @@ describe('logConnection', () => {
       await once(proxy, 'listening');
       const target = new URL('http://api.example.test/');
       agent = createRequestAgent(target, new URL('http://127.0.0.1:' + (proxy.address() as net.AddressInfo).port), {});
-      const transport = createConnectionLoggingTransport({
-        log: createRecorder().log, proxyModeMessage: 'Proxy mode: on', useExplicitAgent: true,
-        deadline: createRequestDeadline(100)
-      });
-      const done = new Promise<void>((resolve, reject) => {
+      let wasReused = false;
+      const send = (warmup: boolean) => new Promise<void>((resolve, reject) => {
+        const transport = createConnectionLoggingTransport({
+          log: createRecorder().log, proxyModeMessage: 'Proxy mode: on', useExplicitAgent: true,
+          deadline: warmup ? undefined : createRequestDeadline(100)
+        });
         const request = transport.request({ protocol: 'http:', host: target.hostname, path: '/', agent }, (response) => {
           response.once('end', resolve);
           response.resume();
         });
         request.once('error', reject);
+        watchdog = setTimeout(() => {
+          reject(new Error('Proxy socket handoff stalled'));
+          request.destroy();
+        }, 2000);
         request.end();
-      });
+        wasReused = request.reusedSocket;
+        if (!warmup && reused) {
+          // Advance after construction, before Node's next-tick socket assignment.
+          clock.mockReturnValue(elapsed);
+        }
+      }).finally(() => clearTimeout(watchdog));
+      if (reused) {
+        await send(true);
+        requests = 0;
+      }
+      const done = send(false);
       if (elapsed < 100) {
         await done;
         expect(requests).toBe(1);
@@ -498,6 +519,7 @@ describe('logConnection', () => {
         await expect(done).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
         expect(requests).toBe(0);
       }
+      expect(wasReused).toBe(reused);
     } finally {
       open.mockRestore();
       clock.mockRestore();

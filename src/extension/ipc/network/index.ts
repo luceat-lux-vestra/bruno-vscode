@@ -26,7 +26,7 @@ import { getPreferences, preferencesUtil } from '../../store/preferences';
 import { getProcessEnvVars } from '../../store/process-env';
 import { getRuntimeVariables, setRuntimeVariables } from '../../store/runtime-variables';
 import { getCertsAndProxyConfig } from './cert-utils';
-import { createRequestDeadline, readResponseBody, waitForProxyResolution, waitForResponseUpload, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, readResponseBody, waitForProxyResolution, waitForRequestRead, waitForResponseUpload, type RequestDeadline } from './request-lifecycle';
 import {
   getEnvVars,
   getTreePathFromCollectionToItem,
@@ -381,7 +381,8 @@ const executeRequest = async (
     }
 
     // The client certificate is picked by the URL's host, so OAuth2 token requests resolve their own.
-    const certsAndProxyConfigFor = (url: string | undefined) => getCertsAndProxyConfig({
+    const certsAndProxyConfigFor = (url: string | undefined, signal?: AbortSignal) => getCertsAndProxyConfig({
+      signal,
       collectionUid: context.collectionUid,
       collection: { promptVariables: request.promptVariables } as never,
       request: {
@@ -416,8 +417,6 @@ const executeRequest = async (
     const preferences = getPreferences();
     const timeout = preparedRequest.timeout ?? request.settings?.timeout ?? preferences?.request?.timeout ?? 0;
     const deadline = createRequestDeadline(timeout);
-    const waitForPreparation = <T>(work: () => Promise<T>): Promise<T> =>
-      waitForProxyResolution(work, abortController.signal, deadline);
     (preparedRequest as typeof preparedRequest & { initialDeadline?: RequestDeadline }).initialDeadline = deadline;
 
     if (request.body?.mode === 'multipartForm' && request.body.multipartForm) {
@@ -437,15 +436,9 @@ const executeRequest = async (
     }
 
     if (request.body?.mode === 'file') {
-      // The wait owns its budget; also abort the private file read on expiry
-      // or cancellation without affecting any shared discovery operation.
-      const fileController = new AbortController();
-      let fileBody: Awaited<ReturnType<typeof readFileBody>>;
-      try {
-        fileBody = await waitForPreparation(() => readFileBody(request.body.file, context.collectionPath, fileController.signal));
-      } finally {
-        fileController.abort();
-      }
+      const fileBody = await waitForRequestRead(
+        (signal) => readFileBody(request.body.file, context.collectionPath, signal), abortController.signal, deadline
+      );
       preparedRequest.data = fileBody?.data;
       if (fileBody) {
         const contentTypeSet = Object.keys(preparedRequest.headers).some((key) => key.toLowerCase() === 'content-type');
@@ -455,7 +448,9 @@ const executeRequest = async (
       }
     }
 
-    const certsAndProxyConfig = await waitForPreparation(() => certsAndProxyConfigFor(request.url));
+    const certsAndProxyConfig = await waitForRequestRead(
+      (signal) => certsAndProxyConfigFor(request.url, signal), abortController.signal, deadline
+    );
 
     const followRedirects = request.settings?.followRedirects ?? true;
     let requestMaxRedirects = request.settings?.maxRedirects ?? (request as unknown as { maxRedirects?: number }).maxRedirects ?? 5;
@@ -521,7 +516,7 @@ const executeRequest = async (
     axiosInstance = createAxiosInstance(axiosOptions);
 
     if (request.awsv4config) {
-      request.awsv4config = await waitForPreparation(() => resolveAwsV4Credentials(request));
+      request.awsv4config = await waitForProxyResolution(() => resolveAwsV4Credentials(request), abortController.signal, deadline);
       addAwsV4Interceptor(axiosInstance, request);
       // The interceptor already holds the credentials, so drop them from the request object
       delete request.awsv4config;

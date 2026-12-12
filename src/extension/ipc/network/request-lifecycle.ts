@@ -138,6 +138,19 @@ export const waitForProxyResolution = <T>(
   });
 };
 
+// File and certificate reads belong to a single preparation step. Stop
+// their I/O when the caller's deadline or cancellation ends the wait.
+export const waitForRequestRead = async <T>(
+  read: (signal: AbortSignal) => Promise<T>, signal: RequestSignal, deadline?: RequestDeadline
+): Promise<T> => {
+  const controller = new AbortController();
+  try {
+    return await waitForProxyResolution(() => read(controller.signal), signal, deadline);
+  } finally {
+    controller.abort();
+  }
+};
+
 // HTTP can finish receiving the response before it finishes sending the request.
 // Observe the writable side at dispatch so even a failure before the response
 // consumer starts waiting is retained. Resolve (rather than reject) until awaited.

@@ -268,8 +268,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       }
       const cacheKey = target.protocol + '|' + (proxy?.href || '');
       const agentField = target.protocol === 'http:' ? 'httpAgent' : 'httpsAgent';
-      let agent = (proxyMode === 'off' && requestConfig[agentField]) || agents.get(cacheKey);
-      if (!agent) {
+      const override = proxyMode === 'off' ? requestConfig[agentField] : undefined;
+      let agent = override ?? agents.get(cacheKey);
+      if (agent == null) {
         agent = createRequestAgent(target, proxy, tlsOptions);
         agents.set(cacheKey, agent);
       }

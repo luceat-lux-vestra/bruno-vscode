@@ -28,6 +28,7 @@ export interface SystemProxyConfig {
   windowsBypass?: 'wininet' | 'winhttp';
   pacProvider?: PacProvider;
   discoveryError?: boolean;
+  winInetVerified?: boolean;
 }
 
 type SharedAgents = { httpAgent?: http.Agent; httpsAgent?: http.Agent };
@@ -273,7 +274,7 @@ const isWorkerResourceError = (error: unknown): boolean =>
 
 type PacWorkerResult =
   | { kind: 'directive'; directive: string | null }
-  | { kind: 'initialization-failed' }
+  | { kind: 'initialization-failed'; code?: string }
   | { kind: 'resolution-failed' };
 
 /** PAC uses Bruno's public resolver, but runs in a request-owned worker. */
@@ -323,8 +324,15 @@ const resolvePacProxy = async (
       worker.once('message', (message: PacWorkerResult) => {
         // A reported initialization failure is independent of caller cancellation
         // during cleanup; only the exact failed cache entry may be evicted.
-        if (message.kind === 'initialization-failed' && scriptEntry) {
-          invalidatePacScript(scriptEntry);
+        if (message.kind === 'initialization-failed') {
+          if (isWorkerResourceError(message)) {
+            reject(pacWorkerBusyError());
+
+            return;
+          }
+          if (scriptEntry) {
+            invalidatePacScript(scriptEntry);
+          }
         }
         resolve(message);
       });

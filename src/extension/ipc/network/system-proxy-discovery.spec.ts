@@ -22,14 +22,16 @@ describe('system proxy discovery environment boundary', () => {
 
 const header = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n';
 
-describe('Windows bypass provenance', () => {
-  const clearProxyEnvironment = () => {
-    for (const name of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) {
-      vi.stubEnv(name, '');
-      if (process.platform !== 'win32') vi.stubEnv(name.toUpperCase(), '');
+const clearProxyEnvironment = () => {
+  for (const name of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) {
+    vi.stubEnv(name, '');
+    if (process.platform !== 'win32') {
+      vi.stubEnv(name.toUpperCase(), '');
     }
-  };
+  }
+};
 
+describe('Windows bypass provenance', () => {
   it('selects active WinINet overrides from the same read as the endpoint', async () => {
     clearProxyEnvironment();
     try {
@@ -42,6 +44,22 @@ describe('Windows bypass provenance', () => {
 
       vi.stubEnv('no_proxy', 'other*');
       await expect(discoverWindowsProxy(read)).resolves.toMatchObject({ no_proxy: 'other*', windowsBypass: undefined });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('distinguishes a failed WinHTTP lookup from confirmed direct access after inactive WinINet', async () => {
+    clearProxyEnvironment();
+    try {
+      const discover = (winHttp?: string) => discoverWindowsProxy(async (command) => command === 'reg' ? header : winHttp);
+      const failed = await discover();
+      expect(failed).toMatchObject({ source: 'environment', discoveryError: true });
+      await expect(confirmSystemProxyReplacement('wininet', failed, vi.fn())).resolves.toBe(failed);
+      expect(await discover('Direct access (no proxy server)')).not.toHaveProperty('discoveryError');
+      const fallback = await discoverWindowsProxy(async (command, args) =>
+        command === 'netsh' ? undefined : args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080' : header);
+      expect(fallback).toMatchObject({ http_proxy: 'http://proxy:8080', discoveryError: true });
     } finally {
       vi.unstubAllEnvs();
     }
@@ -110,10 +128,7 @@ describe('confirmed PAC removal', () => {
     const registry = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    recovered.test:8080';
     const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('Proxy Server(s) : fallback.test:8080')
       .mockResolvedValueOnce(registry);
-    for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) {
-      vi.stubEnv(key, '');
-      vi.stubEnv(key.toUpperCase(), '');
-    }
+    clearProxyEnvironment();
     try {
       const provisional = await discoverWindowsProxy(read);
       expect(provisional).toMatchObject({ http_proxy: 'http://fallback.test:8080', discoveryError: true });
@@ -169,6 +184,25 @@ describe('confirmed PAC removal', () => {
       command !== 'gsettings' ? '0' : args[0] === 'list-schemas' ? 'org.gnome.desktop.interface' : undefined;
     await expect(confirmSystemProxyReplacement('linux', candidate, discover, missingSchema)).resolves.toBe(candidate);
     await expect(confirmSystemProxyReplacement('linux', candidate, discover, async () => undefined)).resolves.toBeNull();
+  });
+
+  it.each([
+    { mode: '0', current: candidate },
+    { mode: '1', current: { source: 'linux-system', http_proxy: 'http://kde.test:8080' } },
+    { mode: '1', current: { source: 'linux-system', https_proxy: 'http://new.test:8080', no_proxy: 'local' } }
+  ])('refreshes the KDE endpoint after checking proxy mode $mode ($current)', async ({ mode, current }) => {
+    const manual = { source: 'linux-system', http_proxy: 'http://kde.test:8080' };
+    let checked = false;
+    const read = async (command: string) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      checked = true;
+
+      return mode;
+    };
+    const discover = async () => checked ? current : manual;
+    await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(current);
   });
 
   it('rejects a mixed observation when the PAC moves from KDE to GNOME', async () => {

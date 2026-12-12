@@ -3,8 +3,21 @@ import { AxiosError } from 'axios';
 import { PassThrough } from 'stream';
 import { ClientRequest } from 'http';
 import { EventEmitter } from 'events';
-import { createRequestDeadline, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForResponseUpload } from './request-lifecycle';
+import { createRequestDeadline, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
 import type { NetworkLogEntry } from '@bruno-types';
+
+describe('waitForRequestRead', () => {
+  it('interrupts a private read on caller cancellation without waiting for its I/O to settle', async () => {
+    const controller = new AbortController();
+    const stopped = vi.fn();
+    const pending = waitForRequestRead((signal) => new Promise(() => {
+      signal.addEventListener('abort', stopped, { once: true });
+      controller.abort();
+    }), controller.signal);
+    await expect(pending).rejects.toMatchObject({ code: AxiosError.ERR_CANCELED });
+    expect(stopped).toHaveBeenCalledOnce();
+  });
+});
 
 describe('waitForProxyResolution', () => {
   it('does not start work for an already-canceled request', async () => {

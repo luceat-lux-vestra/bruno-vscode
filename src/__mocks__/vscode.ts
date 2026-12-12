@@ -3,8 +3,10 @@
  * Stubs out VS Code APIs that extension code imports.
  */
 import { vi } from 'vitest';
+import { join } from 'path';
 
 export const Uri = {
+  joinPath: (base: { fsPath: string }, ...parts: string[]) => Uri.file(join(base.fsPath, ...parts)),
   parse: (value: string) => ({
     scheme: 'https',
     authority: '',

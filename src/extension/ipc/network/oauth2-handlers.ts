@@ -35,7 +35,8 @@ interface FetchOAuth2Payload {
 const resolveCertsAndProxyConfigFromPayload = (
   { request, collection }: FetchOAuth2Payload,
   collectionUid: string
-): ResolveCertsAndProxyConfig => (url) => getCertsAndProxyConfig({
+): ResolveCertsAndProxyConfig => (url, signal) => getCertsAndProxyConfig({
+  signal,
   collectionUid,
   collection: { promptVariables: request.promptVariables as Record<string, string> | undefined },
   request: { url },

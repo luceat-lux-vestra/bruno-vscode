@@ -24,7 +24,7 @@ const oauth2Store = new Oauth2Store();
 
 
 /** Resolves the TLS and proxy settings for a token request's URL. */
-export type ResolveCertsAndProxyConfig = (url: string) => Promise<CertsAndProxyConfigResult>;
+export type ResolveCertsAndProxyConfig = (url: string, signal: AbortSignal) => Promise<CertsAndProxyConfigResult>;
 
 interface TokenRequestConfig {
   method: string;
@@ -160,7 +160,7 @@ const fetchTokenFromUrl = async (
     const signal = timeoutController.signal;
     timer = setTimeout(() => timeoutController.abort(requestTimeoutError(timeout)), timeout);
     const certsAndProxyConfig = resolveCertsAndProxyConfig && await waitForProxyResolution(
-      () => resolveCertsAndProxyConfig(requestConfig.url), signal, deadline
+      () => resolveCertsAndProxyConfig(requestConfig.url, signal), signal, deadline
     );
     instance = createAxiosInstance({
       ...(certsAndProxyConfig && axiosOptionsFromCertsAndProxyConfig(certsAndProxyConfig)),
@@ -363,12 +363,14 @@ const resolveStoredCredentials = async ({
 
         return { shouldFetch: true, credentialsRetained: false };
       }
+
       return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
     } else if (!autoRefreshToken && autoFetchToken) {
       clearOauth2Credentials({ collectionUid, url, credentialsId });
 
       return { shouldFetch: true, credentialsRetained: false };
     }
+
     // No auto-refresh, no auto-fetch: return expired token
     return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
   }
@@ -435,6 +437,7 @@ export const getOAuth2TokenUsingClientCredentials = async ({ request, collection
   if (successful) {
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
+
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
     ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
     ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
@@ -509,6 +512,7 @@ export const getOAuth2TokenUsingPasswordCredentials = async ({ request, collecti
   if (successful) {
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
+
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
     ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
     ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };
@@ -619,6 +623,7 @@ export const getOAuth2TokenUsingAuthorizationCode = async ({ request, collection
   if (successful) {
     persistOauth2Credentials({ collectionUid, url, credentials, credentialsId: credentialsId || 'default' });
   }
+
   return { collectionUid, url, credentials: successful ? credentials : null, credentialsId: credentialsId || 'default',
     ...(!successful && { error: typeof credentials?.error_description === 'string' ? credentials.error_description : typeof credentials?.error === 'string' ? credentials.error : 'OAuth2 token exchange failed' }),
     ...(!successful && { credentialsRetained: resolved.credentialsRetained !== false }), debugInfo };

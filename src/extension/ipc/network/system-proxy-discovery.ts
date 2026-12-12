@@ -41,7 +41,7 @@ const normalizeBypass = (value?: string | null): string | null =>
   value?.split(/[,;\s]+/).filter(Boolean).join(',') || null;
 
 type WindowsProxyProvider = 'wininet' | 'winhttp' | 'machine-environment' | 'user-environment';
-type WindowsProxySnapshot = { provider: WindowsProxyProvider; config: SystemProxyConfig };
+type WindowsProxySnapshot = { provider?: WindowsProxyProvider; config?: SystemProxyConfig; winHttpFailed?: boolean };
 
 const nativeProxyConfig = (server: string, bypass?: string): SystemProxyConfig => {
   let httpProxy: string | null = null;
@@ -64,7 +64,7 @@ const nativeProxyConfig = (server: string, bypass?: string): SystemProxyConfig =
 // The shared resolver collapses all four providers into windows-system.
 // Select the endpoint and bypass grammar from the same read instead of
 // re-reading another provider and comparing only its bypass text.
-const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): Promise<WindowsProxySnapshot | undefined> => {
+const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): Promise<WindowsProxySnapshot> => {
   if (registry) {
     const value = (name: string) => registryValue(registry, name);
     const enabled = /^(?:0x0*1|1)$/i.test(value('ProxyEnable') || '');
@@ -86,6 +86,7 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
       return { provider: 'winhttp', config: nativeProxyConfig(server, bypass) };
     }
   }
+  const winHttpFailed = winHttp == null;
   const environmentProviders: Array<[WindowsProxyProvider, string]> = [
     ['machine-environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'],
     ['user-environment', 'HKCU\\Environment']
@@ -96,12 +97,12 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
     const httpProxy = normalizeProxyUrl(registryValue(registry, 'HTTP_PROXY'));
     const httpsProxy = normalizeProxyUrl(registryValue(registry, 'HTTPS_PROXY'));
     if (httpProxy || httpsProxy) {
-      return { provider, config: { http_proxy: httpProxy, https_proxy: httpsProxy,
+      return { provider, winHttpFailed, config: { http_proxy: httpProxy, https_proxy: httpsProxy,
         no_proxy: normalizeBypass(registryValue(registry, 'NO_PROXY')) } };
     }
   }
 
-  return undefined;
+  return { winHttpFailed };
 };
 
 export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxySetting): Promise<SystemProxyConfig> => {
@@ -114,12 +115,14 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
   };
   const registry = await read('reg', ['query', registryPath]);
   const validRegistry = registry && registry.split(/\r?\n/).some((line) => registryHeader.test(line.trim()));
-  const status = validRegistry ? {} : { discoveryError: true };
-  const snapshot = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
-  if (!snapshot) {
+  const { provider, config, winHttpFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
+  // WinHTTP failures affect display and cache freshness, but a valid
+  // WinINet read still proves removal of its AutoConfigURL.
+  const status = !validRegistry ? { discoveryError: true }
+    : winHttpFailed ? { discoveryError: true, winInetVerified: true } : {};
+  if (!config) {
     return { ...environment, ...status, source: 'environment' };
   }
-  const { provider, config } = snapshot;
   const native = provider === 'wininet' || provider === 'winhttp';
 
   return {
@@ -205,9 +208,10 @@ export const confirmSystemProxyReplacement = async (
   if (provider === 'wininet') {
     // A successful discovery already checked AutoConfigURL in the same
     // registry read as the route. Retry a failed read once, using its route.
-    const current = candidate.discoveryError ? await rediscover() : candidate;
+    const unverified = (config: SystemProxyConfig) => config.discoveryError && !config.winInetVerified;
+    const current = unverified(candidate) ? await rediscover() : candidate;
 
-    return current.discoveryError ? null : current;
+    return unverified(current) ? null : current;
   }
   if (provider !== 'linux') {
     return provider === 'macos' && candidate.source?.startsWith('macos-system') ? candidate : null;
@@ -223,11 +227,17 @@ export const confirmSystemProxyReplacement = async (
   if (!await kdeHasNoPac(read)) {
     return null;
   }
+  // KDE may have removed or changed its manual route between discovery
+  // and the mode check. Only use endpoints read after that check.
+  const replacement = current.http_proxy || current.https_proxy || current.no_proxy ? await rediscover() : current;
+  if (replacement.pac_url) {
+    return replacement;
+  }
   // GNOME has precedence. Bracket the KDE observation so a PAC moving
   // from KDE to GNOME cannot turn two partial reads into proof of removal.
   const after = await readGnomeReplacement(read);
 
-  return after && (after.source ? after : current);
+  return after && (after.source ? after : replacement);
 };
 
 export const discoverSystemProxy = (resolve = getSystemProxy, platform = process.platform): Promise<SystemProxyConfig> => {

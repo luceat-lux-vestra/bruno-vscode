@@ -45,8 +45,19 @@ vi.mock('worker_threads', async (importOriginal) => {
       }
       const url = String(options?.workerData?.requestUrl);
       const gate = url === evaluationGate.url ? evaluationGate.buffer : undefined;
-      super(gate ? 'const { workerData } = require("worker_threads"); Atomics.wait(new Int32Array(workerData.gate), 0, 0); require(workerData.filename);' : filename,
-        gate ? { ...options, eval: true, workerData: { ...options?.workerData, gate, filename: String(filename) } } : options);
+      const wasmFailure = url === 'http://wasm-failure.test/';
+      const prelude = gate ? 'Atomics.wait(new Int32Array(workerData.gate), 0, 0);' : wasmFailure ? [
+        'const fs = require("node:fs");',
+        'const read = fs.readFileSync;',
+        'fs.readFileSync = (file, ...args) => {',
+        '  if (String(file).endsWith(".wasm")) {',
+        '    throw Object.assign(new Error("Too many open files"), { code: "EMFILE" });',
+        '  }',
+        '  return read(file, ...args);',
+        '};'
+      ].join('\n') : '';
+      super(prelude ? 'const { workerData } = require("worker_threads");' + prelude + 'require(workerData.filename);' : filename,
+        prelude ? { ...options, eval: true, workerData: { ...options?.workerData, gate, filename: String(filename) } } : options);
       const record = { worker: this, url, online: false, exited: false };
       workers.push(record);
       this.once('online', () => {
@@ -778,6 +789,22 @@ describe('proxy routing using the shared requests package', () => {
     } finally {
       controller.abort();
       await Promise.all(workers.slice(first).map(({ worker }) => worker.terminate()));
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 10000);
+
+  it('retries QuickJS descriptor exhaustion without selecting DIRECT or evicting the script', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-wasm-'));
+    try {
+      const file = join(directory, 'proxy.pac');
+      await writeFile(file, 'function FindProxyForURL() { return "PROXY proxy.example.com:8080"; }');
+      const system = { pac_url: pathToFileURL(file).href };
+      await expect(resolveProxyRoute(new URL('http://wasm-failure.test'), 'system', undefined, system))
+        .rejects.toMatchObject({ code: 'EBUSY' });
+      await rm(file);
+      await expect(resolveProxyRoute(new URL('http://retry.test'), 'system', undefined, system))
+        .resolves.toMatchObject({ kind: 'proxy', url: new URL('http://proxy.example.com:8080/') });
+    } finally {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 10000);

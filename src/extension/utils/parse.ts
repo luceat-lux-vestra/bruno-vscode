@@ -1,5 +1,5 @@
 import { stripDirtyMarker } from './dirty-marker';
-import { join } from 'path';
+import { Uri } from 'vscode';
 import { Worker } from 'worker_threads';
 
 const { hasExplicitZeroTimeout } = require('./parse-timeout-probe.js') as {
@@ -97,7 +97,7 @@ const retireWorker = (worker: Worker): void => {
 const getProbeWorker = (): Worker => {
   clearTimeout(idleTimer);
   if (!probeWorker) {
-    const worker = new Worker(join(__dirname, 'parse-timeout-worker.js'));
+    const worker = new Worker(Uri.joinPath(Uri.file(__dirname), 'parse-timeout-worker.js').fsPath);
     probeWorker = worker;
     // Also observe infrastructure failures between tasks.
     worker.on('error', () => {

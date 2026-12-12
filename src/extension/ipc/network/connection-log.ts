@@ -203,8 +203,18 @@ const armRequestTimeout = (
   // Construction may have consumed the budget. Deliver the error through
   // the request/agent rather than throwing with an orphaned request.
   const cancel = scheduleRequestDeadline(deadline, expire);
+  // Node can assign a pooled socket on the next tick and flush buffered
+  // bytes before the timer runs. At this point the request owns the socket.
+  const checkSocketDeadline = () => {
+    if (!request.destroyed && requestTimeLeft(deadline) <= 0) {
+      cancel();
+      expire();
+    }
+  };
+  request.once('socket', checkSocketDeadline);
   const clear = () => {
     cancel();
+    request.off('socket', checkSocketDeadline);
     request.off('close', clear);
   };
   request.once('close', clear);
@@ -267,8 +277,11 @@ export const createConnectionLoggingTransport = (options: ConnectionLogOptions) 
     };
     // VS Code may replace the supplied agent in its patched http(s).request. Bypass that
     // patch for explicit Bruno routes, including direct connections with proxy disabled.
-    const request = options.useExplicitAgent && sendOptions.agent
-      ? new http.ClientRequest(sendOptions, onResponse)
+    // For agent: false, ClientRequest creates a one-use agent from the
+    // protocol default. Supply the same HTTPS default as https.request.
+    const request = options.useExplicitAgent && sendOptions.agent != null
+      ? new http.ClientRequest(isHttps && sendOptions.agent === false
+        ? { ...sendOptions, _defaultAgent: https.globalAgent } : sendOptions, onResponse)
       : transport.request(sendOptions, onResponse);
     observeOutgoingRequest(request, deadline ?? (options.timeout === 0 ? null : undefined));
     // Every explicit proxy agent can hold a socket before ClientRequest owns it.

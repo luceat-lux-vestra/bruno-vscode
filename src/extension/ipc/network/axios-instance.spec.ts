@@ -515,6 +515,36 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each(['http', 'https'])('preserves agent: false on explicit direct %s requests', async (scheme) => {
+    const secure = scheme === 'https';
+    const reply = (_req: http.IncomingMessage, res: http.ServerResponse) => res.end('ok');
+    const local = secure ? https.createServer(proxyTestTls, reply) : http.createServer(reply);
+    const instance = createAxiosInstance({ proxyMode: 'off', timeout: 3000, httpsAgentOptions: { rejectUnauthorized: false } });
+    const managed = vi.spyOn(secure ? https : http, 'request');
+    try {
+      local.listen(0, '127.0.0.1');
+      await once(local, 'listening');
+      const url = scheme + '://127.0.0.1:' + (local.address() as net.AddressInfo).port;
+      const send = async (override = false) => {
+        const response = await instance.get(url, override ? { [scheme + 'Agent']: false } : {});
+        expect((await readResponseBody(response.data, response.request)).toString()).toBe('ok');
+
+        return response.request.socket;
+      };
+      const pooled = await send();
+      const first = await send(true);
+      const second = await send(true);
+      expect(new Set([pooled, first, second]).size).toBe(3);
+      expect(await send()).toBe(pooled);
+      expect(managed).not.toHaveBeenCalled();
+    } finally {
+      managed.mockRestore();
+      instance.dispose();
+      local.closeAllConnections();
+      await new Promise<void>((resolve) => local.close(() => resolve()));
+    }
+  });
+
   it.each([200, 400])('releases a request-owned agent after consuming a %i response', async (status) => {
     const connections = new Set<net.Socket>();
     const local = http.createServer((_req, res) => {

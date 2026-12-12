@@ -1,6 +1,7 @@
 import type { AxiosInstance } from 'axios';
 import { fromIni } from '@aws-sdk/credential-providers';
 import { aws4Interceptor } from 'aws4-axios';
+import { withBoundedCredentialProcess } from './aws-credential-process';
 
 export interface AwsV4Config {
   profileName?: string;
@@ -33,7 +34,7 @@ const lookupProfile = (profile: string): Promise<ProfileCredentials> => {
   if (pendingProfiles.size >= MAX_PENDING_PROFILE_LOOKUPS) {
     return Promise.reject(Object.assign(new Error('AWS profile resolution is busy; retry the request'), { code: 'EBUSY' }));
   }
-  const operation = Promise.resolve().then(() => fromIni({ profile, ignoreCache: true })());
+  const operation = withBoundedCredentialProcess(() => fromIni({ profile, ignoreCache: true })());
   pendingProfiles.set(profile, operation);
   const release = () => {
     if (pendingProfiles.get(profile) === operation) {

@@ -649,7 +649,7 @@ describe('OAuth2 Helper - TLS and proxy settings', () => {
       resolveCertsAndProxyConfig
     });
 
-    expect(resolveCertsAndProxyConfig).toHaveBeenCalledWith('https://auth.example.com/token');
+    expect(resolveCertsAndProxyConfig).toHaveBeenCalledWith('https://auth.example.com/token', expect.any(AbortSignal));
     expect(getCapturedConfig().httpsAgent.options).toMatchObject({ rejectUnauthorized: false, ca: 'custom-ca' });
   });
 
@@ -735,6 +735,7 @@ describe('OAuth2 token upload lifecycle', () => {
   }, 5000);
 
   test('bounds certificate and proxy discovery before token dispatch', async () => {
+    let aborted = false;
     const configuredTimeout = vi.spyOn(preferencesUtil, 'getRequestTimeout').mockReturnValue(100);
     const originalAdapter = axios.defaults.adapter;
     const adapter = vi.fn(createMockAdapter().adapter);
@@ -744,8 +745,14 @@ describe('OAuth2 token upload lifecycle', () => {
         request: { oauth2: { grantType: 'client_credentials',
           accessTokenUrl: 'https://auth.example.com/token', clientId: 'id' } },
         collectionUid: 'stalled-token-discovery', forceFetch: true,
-        resolveCertsAndProxyConfig: () => new Promise(() => {})
+        resolveCertsAndProxyConfig: (_url, signal) => new Promise((_, reject) => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+            reject(signal.reason);
+          }, { once: true });
+        })
       });
+      expect(aborted).toBe(true);
       expect(result.credentials).toBeNull();
       expect(result.debugInfo?.data[0]).toMatchObject({ response: { statusText: AxiosError.ECONNABORTED } });
       expect(adapter).not.toHaveBeenCalled();

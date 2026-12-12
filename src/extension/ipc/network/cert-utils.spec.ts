@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'fs';
+import { createRequestDeadline, waitForRequestRead } from './request-lifecycle';
 import { getCertsAndProxyConfig } from './cert-utils';
 
 const preferences = vi.hoisted(() => ({
   verifyTls: true,
   useCustomCa: false,
   customCaPath: null as string | null,
+  clientCerts: [] as object[],
   collectionProxy: undefined as unknown,
   globalProxy: { disabled: true } as { disabled?: boolean; inherit?: boolean }
 }));
@@ -20,10 +23,11 @@ vi.mock('../../store/preferences', () => ({
 }));
 
 vi.mock('../../store/bruno-config', () => ({
-  getBrunoConfig: () => ({ proxy: preferences.collectionProxy })
+  getBrunoConfig: () => ({ proxy: preferences.collectionProxy, clientCertificates: { certs: preferences.clientCerts } })
 }));
 
-const certsAndProxyConfig = () => getCertsAndProxyConfig({
+const certsAndProxyConfig = (signal?: AbortSignal) => getCertsAndProxyConfig({
+  signal,
   collectionUid: 'collection',
   collection: {},
   request: { url: 'https://example.com' },
@@ -41,6 +45,60 @@ describe('getCertsAndProxyConfig TLS settings', () => {
     preferences.customCaPath = null;
     preferences.collectionProxy = undefined;
     preferences.globalProxy = { disabled: true };
+  });
+
+  it.each(['cert', 'key', 'pfx', 'custom', 'extra'])('interrupts a pending %s read at the request deadline', async (field) => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const controller = new AbortController();
+    const stopped = vi.fn();
+    const read = vi.spyOn(fs.promises, 'readFile').mockImplementation(async (path, options) => {
+      if (String(path).endsWith(field + '.pem')) {
+        return new Promise<Buffer>((_, reject) => {
+          const { signal } = options as { signal: AbortSignal };
+          signal.addEventListener('abort', () => {
+            stopped();
+            reject(signal.reason);
+          }, { once: true });
+        });
+      }
+
+      return Buffer.from('cert');
+    });
+    try {
+      preferences.verifyTls = field === 'custom' || field === 'extra';
+      preferences.useCustomCa = field === 'custom';
+      preferences.customCaPath = 'custom.pem';
+      vi.stubEnv('NODE_EXTRA_CA_CERTS', 'extra.pem');
+      preferences.clientCerts = [{
+        domain: 'example.com', type: field === 'pfx' ? 'pfx' : 'cert',
+        certFilePath: 'cert.pem', keyFilePath: 'key.pem', pfxFilePath: 'pfx.pem'
+      }];
+      const pending = waitForRequestRead(certsAndProxyConfig, controller.signal, createRequestDeadline(100));
+      const result = expect(pending).rejects.toMatchObject({ code: 'ECONNABORTED' });
+      await vi.advanceTimersByTimeAsync(100);
+      await result;
+      expect(stopped).toHaveBeenCalledOnce();
+      expect(controller.signal.aborted).toBe(false);
+    } finally {
+      controller.abort();
+      preferences.clientCerts = [];
+      read.mockRestore();
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+    }
+  });
+
+  it('passes client certificate and key bytes through on a successful read', async () => {
+    preferences.verifyTls = false;
+    preferences.clientCerts = [{ domain: 'example.com', certFilePath: 'client.pem', keyFilePath: 'key.pem' }];
+    const read = vi.spyOn(fs.promises, 'readFile').mockResolvedValueOnce(Buffer.from('cert')).mockResolvedValueOnce(Buffer.from('key'));
+    try {
+      const result = await waitForRequestRead(certsAndProxyConfig, new AbortController().signal);
+      expect(result.httpsAgentRequestFields).toMatchObject({ cert: Buffer.from('cert'), key: Buffer.from('key') });
+    } finally {
+      preferences.clientCerts = [];
+      read.mockRestore();
+    }
   });
 
   it('loads CA certificates when verification is on', async () => {

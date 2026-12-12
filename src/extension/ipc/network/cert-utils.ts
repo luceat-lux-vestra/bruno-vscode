@@ -2,7 +2,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as tls from 'tls';
-import * as vscode from 'vscode';
 import { get } from 'lodash';
 import { preferencesUtil } from '../../store/preferences';
 import { getBrunoConfig } from '../../store/bruno-config';
@@ -44,6 +43,7 @@ interface HttpsAgentFields {
 }
 
 interface CertsAndProxyConfigParams {
+  signal?: AbortSignal;
   collectionUid: string;
   collection: Collection;
   request: Request;
@@ -110,85 +110,58 @@ function mergeCA(...args: (string | string[])[]): string {
   return [...ca].join('\n');
 }
 
-function getNodeExtraCACerts(): string[] {
+async function getNodeExtraCACerts(signal?: AbortSignal): Promise<string[]> {
   const extraCACertPath = process.env.NODE_EXTRA_CA_CERTS;
-  if (!extraCACertPath) return [];
-
-  try {
-    if (fs.existsSync(extraCACertPath)) {
-      const extraCACert = fs.readFileSync(extraCACertPath, 'utf8');
-      if (extraCACert && extraCACert.trim()) {
-        return [extraCACert];
-      }
-    }
-  } catch (err) {
-    console.error(`Failed to read NODE_EXTRA_CA_CERTS from ${extraCACertPath}:`, (err as Error).message);
+  if (!extraCACertPath) {
+    return [];
   }
 
-  return [];
+  try {
+    const extraCACert = await fs.promises.readFile(extraCACertPath, { encoding: 'utf8', signal });
+
+    return extraCACert.trim() ? [extraCACert] : [];
+  } catch (err) {
+    signal?.throwIfAborted();
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.error('Failed to read NODE_EXTRA_CA_CERTS:', (err as Error).message);
+    }
+
+    return [];
+  }
 }
 
-const getCACertificates = ({ caCertFilePath, shouldKeepDefaultCerts = true }: CACertificatesOptions): CACertificatesResult => {
-  try {
-    let caCertificatesCount: CACertificatesCount = {
-      system: 0,
-      root: 0,
-      custom: 0,
-      extra: 0
-    };
-
-    let systemCerts: string[] = [];
-    let rootCerts: string[] = [];
-    let customCerts: string[] = [];
-    let nodeExtraCerts: string[] = [];
-
-    if (caCertFilePath) {
-      if (fs.existsSync(caCertFilePath)) {
-        try {
-          const customCert = fs.readFileSync(caCertFilePath, 'utf8');
-          if (customCert && customCert.trim()) {
-            customCerts.push(customCert);
-            caCertificatesCount.custom = customCerts.length;
-          }
-        } catch (err) {
-          console.error(`Failed to read custom CA certificate from ${caCertFilePath}:`, (err as Error).message);
-          throw new Error(`Unable to load custom CA certificate: ${(err as Error).message}`);
-        }
-      } else {
+const getCACertificates = async (
+  { caCertFilePath, shouldKeepDefaultCerts = true }: CACertificatesOptions, signal?: AbortSignal
+): Promise<CACertificatesResult> => {
+  const customCerts: string[] = [];
+  if (caCertFilePath) {
+    try {
+      const customCert = await fs.promises.readFile(caCertFilePath, { encoding: 'utf8', signal });
+      if (customCert.trim()) {
+        customCerts.push(customCert);
+      }
+    } catch (err) {
+      signal?.throwIfAborted();
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error(`Invalid custom CA certificate path: ${caCertFilePath}`);
       }
-
-      if (shouldKeepDefaultCerts) {
-        systemCerts = getSystemCerts();
-        caCertificatesCount.system = systemCerts.length;
-
-        rootCerts = [...tls.rootCertificates];
-        caCertificatesCount.root = rootCerts.length;
-      }
-    } else {
-      systemCerts = getSystemCerts();
-      caCertificatesCount.system = systemCerts.length;
-
-      rootCerts = [...tls.rootCertificates];
-      caCertificatesCount.root = rootCerts.length;
+      throw new Error(`Unable to load custom CA certificate: ${(err as Error).message}`);
     }
-
-    nodeExtraCerts = getNodeExtraCACerts();
-    caCertificatesCount.extra = nodeExtraCerts.length;
-
-    const mergedCerts = mergeCA(systemCerts, rootCerts, customCerts, nodeExtraCerts);
-
-    return {
-      caCertificates: mergedCerts,
-      caCertificatesCount
-    };
-  } catch (err) {
-    console.error('Error configuring CA certificates:', (err as Error).message);
-    throw err; // Re-throw certificate loading errors as they're critical
   }
+
+  const includeDefaults = !caCertFilePath || shouldKeepDefaultCerts;
+  const system = includeDefaults ? getSystemCerts() : [];
+  const roots = includeDefaults ? [...tls.rootCertificates] : [];
+  const extra = await getNodeExtraCACerts(signal);
+
+  return {
+    caCertificates: mergeCA(system, roots, customCerts, extra),
+    caCertificatesCount: { system: system.length, root: roots.length, custom: customCerts.length, extra: extra.length }
+  };
 };
 
 const getCertsAndProxyConfig = async ({
+  signal,
   collectionUid,
   collection,
   request,
@@ -198,6 +171,7 @@ const getCertsAndProxyConfig = async ({
   collectionPath,
   globalEnvironmentVariables
 }: CertsAndProxyConfigParams): Promise<CertsAndProxyConfigResult> => {
+  signal?.throwIfAborted();
   const httpsAgentRequestFields: HttpsAgentFields = { keepAlive: true };
 
   if (preferencesUtil.shouldVerifyTls()) {
@@ -205,10 +179,10 @@ const getCertsAndProxyConfig = async ({
     const caCertFilePath = preferencesUtil.shouldUseCustomCaCertificate()
       ? preferencesUtil.getCustomCaCertificateFilePath() ?? undefined
       : undefined;
-    const { caCertificates, caCertificatesCount } = getCACertificates({
+    const { caCertificates, caCertificatesCount } = await getCACertificates({
       caCertFilePath,
       shouldKeepDefaultCerts: preferencesUtil.shouldKeepDefaultCaCertificates()
-    });
+    }, signal);
     httpsAgentRequestFields.ca = caCertificates;
     httpsAgentRequestFields.caCertificatesCount = caCertificatesCount;
   } else {
@@ -258,9 +232,10 @@ const getCertsAndProxyConfig = async ({
             let keyFilePath = interpolateString(clientCert?.keyFilePath || '', interpolationOptions);
             keyFilePath = path.isAbsolute(keyFilePath) ? keyFilePath : path.join(collectionPath, keyFilePath);
 
-            httpsAgentRequestFields.cert = fs.readFileSync(certFilePath);
-            httpsAgentRequestFields.key = fs.readFileSync(keyFilePath);
+            httpsAgentRequestFields.cert = await fs.promises.readFile(certFilePath, { signal });
+            httpsAgentRequestFields.key = await fs.promises.readFile(keyFilePath, { signal });
           } catch (err) {
+            signal?.throwIfAborted();
             console.error('Error reading cert/key file', err);
             throw new Error('Error reading cert/key file' + err);
           }
@@ -268,8 +243,9 @@ const getCertsAndProxyConfig = async ({
           try {
             let pfxFilePath = interpolateString(clientCert?.pfxFilePath || '', interpolationOptions);
             pfxFilePath = path.isAbsolute(pfxFilePath) ? pfxFilePath : path.join(collectionPath, pfxFilePath);
-            httpsAgentRequestFields.pfx = fs.readFileSync(pfxFilePath);
+            httpsAgentRequestFields.pfx = await fs.promises.readFile(pfxFilePath, { signal });
           } catch (err) {
+            signal?.throwIfAborted();
             console.error('Error reading pfx file', err);
             throw new Error('Error reading pfx file' + err);
           }
