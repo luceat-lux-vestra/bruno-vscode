@@ -5,6 +5,7 @@ import { ClientRequest, type IncomingMessage } from 'http';
 import { EventEmitter } from 'events';
 import { preserveOutgoingBackpressure, createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, RESPONSE_UPLOAD_GRACE_MS, readResponseBody, trackAdapterResponseBody, observeOutgoingRequest, normalizeResponseBodyError, recordResponseCompletion, recordResponseTeardownTimeout, waitForOutgoingRequest, waitForProxyResolution, waitForRequestRead, waitForResponseUpload } from './request-lifecycle';
 import type { NetworkLogEntry } from '@bruno-types';
+import { reserveLocalReadSlot, withStreamingReadSlot } from './request-lifecycle';
 
 it('does not repeat a forwarded socket drain on response end while the request still reports backpressure', () => {
   const socket = Object.assign(new EventEmitter(), { writableNeedDrain: false });
@@ -29,6 +30,33 @@ it('does not repeat a forwarded socket drain on response end while the request s
   request.emit('finish');
   expect(request.write).toBe(originalWrite);
   expect(socket.listenerCount('drain')).toBe(0);
+});
+
+describe('admitted streaming reads', () => {
+  it('waits for capacity and removes canceled waiters without releasing native reads early', async () => {
+    const first = reserveLocalReadSlot();
+    const second = reserveLocalReadSlot();
+    const canceled = new AbortController();
+    const read = vi.fn(async () => 42);
+    const skipped = vi.fn(async () => 0);
+    try {
+      const pending = withStreamingReadSlot(read, new AbortController().signal);
+      const aborted = expect(withStreamingReadSlot(skipped, canceled.signal)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(read).not.toHaveBeenCalled();
+      canceled.abort();
+      await aborted;
+      expect(skipped).not.toHaveBeenCalled();
+      expect(() => reserveLocalReadSlot()).toThrow(/busy/);
+      first();
+      await expect(pending).resolves.toBe(42);
+      expect(read).toHaveBeenCalledOnce();
+      expect(skipped).not.toHaveBeenCalled();
+    } finally {
+      first();
+      second();
+      canceled.abort();
+    }
+  });
 });
 
 describe('waitForRequestRead', () => {

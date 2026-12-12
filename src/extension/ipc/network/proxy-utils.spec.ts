@@ -52,6 +52,7 @@ vi.mock('worker_threads', async (importOriginal) => {
       const gate = url === evaluationGate.url ? evaluationGate.buffer : undefined;
       const wasmFailure = url === 'http://wasm-failure.test/';
       const dnsFailure = /^http:\/\/pac-dns-(ENOMEM|EAI_MEMORY|EAI_AGAIN|ENOTFOUND)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
+      const socketFailure = /^http:\/\/pac-socket-(EMFILE|EADDRNOTAVAIL|ECONNREFUSED)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
       const prelude = gate ? 'Atomics.wait(new Int32Array(workerData.gate), 0, 0);' : wasmFailure ? [
         'const fs = require("node:fs");',
         'const read = fs.readFileSync;',
@@ -64,6 +65,9 @@ vi.mock('worker_threads', async (importOriginal) => {
       ].join('\n') : dnsFailure ? [
         'const dns = require("node:dns");',
         'dns.lookup = (...args) => { const callback = args.at(-1); process.nextTick(() => callback(Object.assign(new Error("mock DNS failure"), { code: ' + JSON.stringify(dnsFailure) + ' }))); };'
+      ].join('\n') : socketFailure ? [
+        'const net = require("node:net");',
+        'net.Socket.prototype.connect = function () { process.nextTick(() => this.destroy(Object.assign(new Error("mock socket failure"), { code: ' + JSON.stringify(socketFailure) + ' }))); return this; };'
       ].join('\n') : '';
       super(prelude ? 'const { workerData } = require("worker_threads");' + prelude + 'require(workerData.filename);' : filename,
         prelude ? { ...options, eval: true, workerData: { ...options?.workerData, gate, filename: String(filename) } } : options);
@@ -1268,6 +1272,23 @@ describe('proxy routing using the shared requests package', () => {
         await expect(pending).resolves.toEqual({ kind: 'direct' });
       } else if (code === 'EAI_AGAIN') {
         await expect(pending).rejects.toMatchObject({ code });
+      } else {
+        await expect(pending).rejects.toMatchObject({ code: 'EBUSY' });
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 10000);
+
+  it.each(['EMFILE', 'EADDRNOTAVAIL', 'ECONNREFUSED'])('distinguishes resource errors in PAC myIpAddress from ordinary socket failure (%s)', async (code) => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-socket-'));
+    try {
+      const file = join(directory, 'proxy.pac');
+      await writeFile(file, 'function FindProxyForURL(url, host) { myIpAddress(); return "DIRECT"; }');
+      const pending = resolveProxyRoute(new URL('http://pac-socket-' + code.toLowerCase() + '.test'), 'system', undefined,
+        { pac_url: pathToFileURL(file).href });
+      if (code === 'ECONNREFUSED') {
+        await expect(pending).resolves.toEqual({ kind: 'direct' });
       } else {
         await expect(pending).rejects.toMatchObject({ code: 'EBUSY' });
       }

@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import type { FileHandle } from 'fs/promises';
-import { withLocalReadSlot } from '../ipc/network/request-lifecycle';
+import { withLocalReadSlot, withStreamingReadSlot } from '../ipc/network/request-lifecycle';
 
 export interface MultipartField {
   name: string;
@@ -106,6 +106,7 @@ const filePart = (filePath: string): FilePart => {
   let file: FileHandle | undefined;
   let closing: Promise<void> | undefined;
   let size = 0;
+  const readController = new AbortController();
   const closeFile = async () => {
     if (file && !closing) {
       closing = file.close().finally(() => { openParts--; });
@@ -156,12 +157,12 @@ const filePart = (filePath: string): FilePart => {
   async function* chunks() {
     try {
       if (!file) {
-        await prepare(new AbortController().signal);
+        await prepare(readController.signal);
       }
       const handle = file!;
       for (let offset = 0; offset < size && !part.destroyed;) {
         const block = Buffer.allocUnsafe(Math.min(64 * 1024, size - offset));
-        const { bytesRead } = await withLocalReadSlot(() => handle.read(block, 0, block.length, offset));
+        const { bytesRead } = await withStreamingReadSlot(() => handle.read(block, 0, block.length, offset), readController.signal);
         if (!bytesRead) {
           throw new Error('Multipart file was truncated during upload');
         }
@@ -175,6 +176,15 @@ const filePart = (filePath: string): FilePart => {
   const part: FilePart = Object.assign(Readable.from(chunks(), { objectMode: false, highWaterMark: 1 }), {
     path: filePath, fd: null, prepare, closeFile
   });
+
+  // Readable.from waits for the generator to settle during destruction.
+  // Cancel a queued slot immediately rather than waiting for its close event.
+  const destroy = part.destroy.bind(part);
+  part.destroy = (error?: Error) => {
+    readController.abort(error);
+
+    return destroy(error);
+  };
 
   return part;
 };

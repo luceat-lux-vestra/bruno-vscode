@@ -3,15 +3,17 @@
 // or interrupt another request.
 const { parentPort, workerData } = require('worker_threads');
 const dns = require('dns');
+const net = require('net');
+const { errorMonitor } = require('events');
 const { isPacResourceError } = require('./pac-resource-error.js');
 
 // The pinned PAC helpers intentionally swallow DNS lookup failures. Observe
 // the native callback before the helper consumes it. This worker owns one
 // evaluation only; never modify DNS behavior on the extension host.
-let dnsResourceCode;
-const recordDnsFailure = (error) => {
+let resourceCode;
+const recordResourceFailure = (error) => {
   if (isPacResourceError(error) || error?.code === 'EAI_AGAIN') {
-    dnsResourceCode ??= error.code;
+    resourceCode ??= error.code;
   }
 };
 const lookup = dns.lookup;
@@ -19,14 +21,27 @@ dns.lookup = function (...args) {
   const callback = args[args.length - 1];
   if (typeof callback === 'function') {
     args[args.length - 1] = function (error, ...results) {
-      recordDnsFailure(error);
+      recordResourceFailure(error);
       return Reflect.apply(callback, this, [error, ...results]);
     };
   }
   try {
     return Reflect.apply(lookup, this, args);
   } catch (error) {
-    recordDnsFailure(error);
+    recordResourceFailure(error);
+    throw error;
+  }
+};
+// myIpAddress() also catches socket errors and substitutes a local address.
+// Observe connection failures without changing the helper's error handling.
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+  this.once(errorMonitor, recordResourceFailure);
+  try {
+    return Reflect.apply(connect, this, args);
+  } catch (error) {
+    this.removeListener(errorMonitor, recordResourceFailure);
+    recordResourceFailure(error);
     throw error;
   }
 };
@@ -67,16 +82,19 @@ async function resolve() {
   try {
     const directives = await resolver.resolve(requestUrl);
     // Return only the selected directive, without constructing a proxy agent.
-    if (dnsResourceCode) {
-      parentPort.postMessage({ kind: 'resolution-failed', code: dnsResourceCode });
+    if (resourceCode) {
+      parentPort.postMessage({ kind: 'resolution-failed', code: resourceCode });
 
       return;
     }
     parentPort.postMessage({ kind: 'directive', directive: directives?.[0] || null });
   } catch (error) {
     // Per-URL resolution failure keeps the initialized script in the cache.
-    parentPort.postMessage({ kind: 'resolution-failed', code: dnsResourceCode || failureCode(error) });
+    parentPort.postMessage({ kind: 'resolution-failed', code: resourceCode || failureCode(error) });
   }
 }
 
-void resolve().finally(() => { dns.lookup = lookup; });
+void resolve().finally(() => {
+  dns.lookup = lookup;
+  net.Socket.prototype.connect = connect;
+});

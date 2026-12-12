@@ -143,6 +143,10 @@ export const waitForProxyResolution = <T>(
 // I/O settles. Do not queue more work behind a stalled filesystem.
 const MAX_PENDING_LOCAL_READS = 2;
 let pendingLocalReads = 0;
+// Only admitted streaming parts may wait for capacity; preparation remains
+// fail-fast. Bound the queue independently of the libuv reservation count.
+const MAX_WAITING_STREAM_READS = 64;
+const waitingStreamReads = new Set<() => void>();
 export const reserveLocalReadSlot = (): (() => void) => {
   if (pendingLocalReads >= MAX_PENDING_LOCAL_READS) {
     throw Object.assign(new Error('Local file reads are busy, retry the request'), { code: 'EBUSY' });
@@ -154,6 +158,7 @@ export const reserveLocalReadSlot = (): (() => void) => {
     if (!released) {
       released = true;
       pendingLocalReads--;
+      waitingStreamReads.values().next().value?.();
     }
   };
 };
@@ -161,6 +166,44 @@ export const reserveLocalReadSlot = (): (() => void) => {
 export const withLocalReadSlot = async <T>(read: () => Promise<T>): Promise<T> => {
   const release = reserveLocalReadSlot();
   try {
+    return await read();
+  } finally {
+    release();
+  }
+};
+
+/** Wait only for an admitted stream's next native read, never for network I/O. */
+export const withStreamingReadSlot = async <T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> => {
+  signal.throwIfAborted();
+  const release = pendingLocalReads < MAX_PENDING_LOCAL_READS
+    ? reserveLocalReadSlot()
+    : await new Promise<() => void>((resolve, reject) => {
+        if (waitingStreamReads.size >= MAX_WAITING_STREAM_READS) {
+          reject(Object.assign(new Error('Streaming file reads are busy, retry the request'), { code: 'EBUSY' }));
+
+          return;
+        }
+        const cleanup = () => {
+          waitingStreamReads.delete(admit);
+          signal.removeEventListener('abort', abort);
+        };
+        const abort = () => {
+          cleanup();
+          reject(signal.reason);
+        };
+        const admit = () => {
+          cleanup();
+          resolve(reserveLocalReadSlot());
+        };
+        waitingStreamReads.add(admit);
+        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) {
+          abort();
+        }
+      });
+  try {
+    signal.throwIfAborted();
+
     return await read();
   } finally {
     release();
