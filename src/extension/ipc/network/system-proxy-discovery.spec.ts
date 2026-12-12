@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { matchesSystemBypass } from './system-proxy-bypass';
-import { confirmSystemProxyReplacement, discoverWindowsProxy as discoverNativeWindowsProxy, discoverSystemProxy } from './system-proxy-discovery';
+import { confirmSystemProxyReplacement, discoverWindowsProxy as discoverNativeWindowsProxy, discoverSystemProxy, parseLinuxFallback } from './system-proxy-discovery';
 
 // Existing provider tests assume the default per-user policy. Keep their
 // registry/netsh mocks focused on discovery, and exercise policy separately.
@@ -327,9 +327,25 @@ describe('confirmed PAC removal', () => {
     const read = async (command: string, args: string[]) =>
       command === 'gsettings' ? "'none'" : args.at(-1) === 'ProxyType' ? mode : '';
     const transient = { source: 'linux-system', http_proxy: 'http://disabled.test:3128' };
-    await expect(confirmSystemProxyReplacement('linux', candidate, async () => transient, read)).resolves.toBeNull();
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => transient, read, async () => null)).resolves.toBeNull();
     const environment = { source: 'environment', http_proxy: 'http://env.test:3128' };
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => environment, read)).resolves.toBe(environment);
+  });
+
+  it('verifies environment-file and systemd fallback routes without trusting a transient desktop endpoint', async () => {
+    const read = async (command: string) => command === 'gsettings' ? "'none'" : '0';
+    const environment = parseLinuxFallback('export HTTP_PROXY="fallback.test:3128"\nNO_PROXY=localhost;printer');
+    const systemd = parseLinuxFallback('[Manager]\nDefaultEnvironment=ALL_PROXY="fallback.test:3128" NO_PROXY="localhost;printer"');
+    expect(environment).toEqual({ source: 'linux-system', http_proxy: 'http://fallback.test:3128',
+      https_proxy: null, no_proxy: 'localhost,printer' });
+    expect(systemd).toEqual({ ...environment, https_proxy: 'http://fallback.test:3128' });
+    for (const fallback of [environment!, systemd!]) {
+      await expect(confirmSystemProxyReplacement('linux', candidate, async () => fallback, read, async () => fallback))
+        .resolves.toBe(fallback);
+      await expect(confirmSystemProxyReplacement('linux', candidate,
+        async () => ({ ...fallback, http_proxy: 'http://stale.test:8080' }), read, async () => fallback))
+        .resolves.toBeNull();
+    }
   });
 
   it('keeps the PAC when KDE enables it during rediscovery', async () => {

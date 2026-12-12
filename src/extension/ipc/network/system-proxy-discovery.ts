@@ -1,5 +1,8 @@
 import { isIPv6 } from 'net';
 import { execFile } from 'child_process';
+import { readFile, readdir } from 'fs/promises';
+import { join } from 'path';
+import { withLocalReadSlot } from './request-lifecycle';
 import type { SystemProxyConfig } from './proxy-utils';
 
 // Isolate the OS discovery boundary so route/cache tests can use a controlled
@@ -272,9 +275,74 @@ const readKdeReplacementMode = async (read: ReadSetting): Promise<string | undef
   return undefined;
 };
 
+// The shared Linux resolver uses the same source label for desktop settings,
+// /etc/environment and systemd drop-ins. Independently read only the
+// non-desktop providers when confirming a replacement after PAC removal.
+export const parseLinuxFallback = (content: string): SystemProxyConfig | null => {
+  const variables: Record<string, string> = {};
+  const assign = (key: string, value: string) => {
+    const name = key.toLowerCase();
+    if (['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'].includes(name)) {
+      variables[name] = value.trim().replace(/^["']|["']$/g, '');
+    }
+  };
+  for (const line of content.split(/\r?\n/)) {
+    const directive = line.trim().match(/^(?:Default)?Environment\s*=\s*(.+)$/i);
+    if (directive) {
+      for (const match of directive[1].matchAll(/([A-Z_]+)=(?:"([^"]*)"|'([^']*)'|(\S+))/gi)) {
+        assign(match[1], match[2] ?? match[3] ?? match[4]);
+      }
+    } else {
+      const match = line.trim().match(/^(?:export\s+)?([A-Z_]+)\s*=\s*(.+)$/i);
+      if (match) {
+        assign(match[1], match[2]);
+      }
+    }
+  }
+  const http_proxy = linuxEndpoint(variables.http_proxy || variables.all_proxy);
+  const https_proxy = linuxEndpoint(variables.https_proxy || variables.all_proxy);
+
+  return http_proxy || https_proxy ? { source: 'linux-system', http_proxy, https_proxy,
+    no_proxy: normalizeBypass(variables.no_proxy) } : null;
+};
+
+const readLinuxFallback = async (): Promise<SystemProxyConfig | null> => withLocalReadSlot(async () => {
+  const readOptional = async (path: string) => {
+    try {
+      return await readFile(path, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+      return '';
+    }
+  };
+  const environment = parseLinuxFallback(await readOptional('/etc/environment'));
+  if (environment) {
+    return environment;
+  }
+  const directory = '/etc/systemd/system.conf.d';
+  let files: string[];
+  try {
+    files = await readdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+    return null;
+  }
+  let content = '';
+  for (const file of files.filter((name) => name.endsWith('.conf'))) {
+    content += await readOptional(join(directory, file)) + '\n';
+  }
+
+  return parseLinuxFallback(content);
+});
+
 export const confirmSystemProxyReplacement = async (
   provider: PacProvider, candidate: SystemProxyConfig, rediscover: () => Promise<SystemProxyConfig>,
-  read: ReadSetting = readNativeSetting
+  read: ReadSetting = readNativeSetting,
+  readFallback: () => Promise<SystemProxyConfig | null> = readLinuxFallback
 ): Promise<SystemProxyConfig | null> => {
   if (provider === 'wininet') {
     // A successful discovery already checked AutoConfigURL in the same
@@ -323,10 +391,19 @@ export const confirmSystemProxyReplacement = async (
     };
   }
 
-  // A desktop route observed between two nonmanual mode reads is not a
-  // verified replacement. Only the manual branch above can establish it.
   if (replacement.source?.startsWith('linux-system')) {
-    return null;
+    // A nonmanual desktop cannot authenticate a desktop endpoint. Accept
+    // only a matching independently read environment-file/systemd route.
+    const fallback = await readFallback();
+    if (!fallback || linuxEndpoint(replacement.http_proxy) !== fallback.http_proxy ||
+        linuxEndpoint(replacement.https_proxy) !== fallback.https_proxy ||
+        normalizeBypass(replacement.no_proxy) !== fallback.no_proxy) {
+      return null;
+    }
+    const finalGnome = await readGnomeReplacement(read, true);
+    if (!finalGnome || finalGnome.source) {
+      return finalGnome;
+    }
   }
 
   return kdeMode && kdeMode === await readKdeReplacementMode(read) ? replacement : null;
