@@ -357,6 +357,11 @@ describe('confirmed PAC removal', () => {
       await expect(confirmSystemProxyReplacement('linux', candidate,
         async () => ({ ...effective, http_proxy: 'http://stale.test:8080' }), read, async () => systemd))
         .resolves.toBeNull();
+      // The shared resolver uses http:// for scheme-less proxy variables
+      // even for HTTPS targets. The extension overlays its route afterward.
+      vi.stubEnv('https_proxy', 'process.test:8080');
+      await expect(confirmSystemProxyReplacement('linux', candidate, async () => effective, read, async () => systemd))
+        .resolves.toBe(effective);
       vi.stubEnv('https_proxy', '');
       const bypassOnly = { ...systemd!, no_proxy: 'process.test,localhost' };
       await expect(confirmSystemProxyReplacement('linux', candidate, async () => bypassOnly, read, async () => systemd))

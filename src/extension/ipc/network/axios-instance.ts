@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, trackAdapterResponseBody, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -146,15 +146,27 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       return adapter(config);
     }
     let cancel: (() => void) | undefined;
+    const customAdapter = adapter !== axios.getAdapter('http');
+    const trackBody = (response?: AxiosResponse) => {
+      if (customAdapter && response?.data instanceof Readable) {
+        trackAdapterResponseBody(response.data, response.request, budget);
+      }
+    };
     return new Promise<AxiosResponse>((resolve, reject) => {
       transportOptions.onPendingTimeout = reject;
-      // A custom adapter can ignore transport.request. Long budgets disable
-      // Axios's timer, so retain a watchdog for this individual dispatch.
-      if (budget.timeout > MAX_TIMER_DELAY_MS) {
+      // A custom adapter may ignore the transport even for a short budget.
+      // Native dispatches retain their existing socket-owned timeout.
+      if (customAdapter || budget.timeout > MAX_TIMER_DELAY_MS) {
         remainingRequestTime(budget);
         cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
       }
-      void adapter(config).then(resolve, reject);
+      void adapter(config).then((response) => {
+        trackBody(response);
+        resolve(response);
+      }, (error) => {
+        trackBody((error as AxiosError)?.response);
+        reject(error);
+      }).catch(reject);
     }).finally(() => {
       cancel?.();
       delete transportOptions.onPendingTimeout;

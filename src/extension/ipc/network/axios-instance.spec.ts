@@ -945,6 +945,62 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each([200, 400])('retains the custom adapter deadline through a %i response body', async (status) => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const instance = createAxiosInstance({ timeout: 100 });
+    const stream = new PassThrough();
+    try {
+      const pending = instance.get(baseUrl, { adapter: createStubAdapter([{ status, data: stream }]) });
+      const response = status === 400
+        ? await pending.catch((error: AxiosError) => error.response!)
+        : await pending;
+      await vi.advanceTimersByTimeAsync(99);
+      expect(stream.destroyed).toBe(false);
+      const body = readResponseBody(response.data, response.request);
+      const assertion = expect(body).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+      expect(stream.destroyed).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stream.destroy();
+      instance.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('expires a custom adapter body before a consumer starts reading it', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const instance = createAxiosInstance({ timeout: 100 });
+    const stream = new PassThrough();
+    try {
+      const response = await instance.get(baseUrl, { adapter: createStubAdapter([{ data: stream }]) });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(stream.destroyed).toBe(true);
+      await expect(readResponseBody(response.data, response.request)).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+    } finally {
+      stream.destroy();
+      instance.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears the custom adapter deadline when its body completes', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const instance = createAxiosInstance({ timeout: 100 });
+    const stream = new PassThrough();
+    try {
+      const response = await instance.get(baseUrl, { adapter: createStubAdapter([{ data: stream }]) });
+      stream.end('complete');
+      await expect(readResponseBody(response.data, response.request)).resolves.toEqual(Buffer.from('complete'));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stream.destroy();
+      instance.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it('retains a Node-safe adapter timeout for a caller-owned transport', async () => {
     const instance = createAxiosInstance({ timeout: MAX_TIMER_DELAY_MS + 100 });
     const transport = { request: vi.fn() };

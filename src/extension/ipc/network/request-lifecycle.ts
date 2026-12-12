@@ -229,17 +229,55 @@ export const getRequestDeadlineFailure = (request: ClientRequest, observedAt?: n
   return undefined;
 };
 
+// Adapters that bypass the managed transport can still return streaming
+// responses. Keep their original budget even between headers and consumption.
+type AdapterBodyState = { deadline: RequestDeadline; settledAt?: number; timeout?: AxiosError };
+const adapterBodies = new WeakMap<Readable, AdapterBodyState>();
+export const trackAdapterResponseBody = (stream: Readable, request: unknown, deadline: RequestDeadline): void => {
+  if ((request instanceof ClientRequest && outgoingDeadlines.has(request)) || adapterBodies.has(stream)) {
+    return;
+  }
+  const state: AdapterBodyState = { deadline };
+  adapterBodies.set(stream, state);
+  let cancel: (() => void) | undefined;
+  const settle = () => {
+    state.settledAt ??= monotonicNow();
+    cancel?.();
+    stream.off('end', settle);
+    stream.off('error', settle);
+    stream.off('close', settle);
+  };
+  if (stream.readableEnded || stream.destroyed) {
+    settle();
+    return;
+  }
+  // Observe an error even if the caller has not started consuming the body.
+  stream.prependOnceListener('end', settle);
+  stream.prependOnceListener('error', settle);
+  stream.once('close', settle);
+  cancel = scheduleRequestDeadline(deadline, () => {
+    if (state.settledAt === undefined) {
+      state.timeout = requestTimeoutError(deadline.timeout, deadline.policy);
+      stream.destroy(state.timeout);
+    }
+  });
+};
+
 /** Consume a complete body, retaining the actual timeout on transport teardown. */
 export const readResponseBody = async (stream: Readable, request: unknown, signal?: RequestSignal, retainBody = true): Promise<Buffer> => {
   const chunks: Buffer[] = [];
   const cancellation = new CanceledError();
-  const deadline = request instanceof ClientRequest ? outgoingDeadlines.get(request) : undefined;
+  const adapterBody = adapterBodies.get(stream);
+  if (adapterBody?.timeout) {
+    throw adapterBody.timeout;
+  }
+  const deadline = adapterBody?.deadline ?? (request instanceof ClientRequest ? outgoingDeadlines.get(request) : undefined);
   let timeout: AxiosError | undefined;
   let clearDecodedDeadline: (() => void) | undefined;
   let canceled = false;
   let rejectRead!: (error: Error) => void;
   const interrupted = new Promise<never>((_, reject) => { rejectRead = reject; });
-  let decodedAt: number | undefined = stream.readableEnded ? monotonicNow() : undefined;
+  let decodedAt: number | undefined = adapterBody?.settledAt ?? (stream.readableEnded ? monotonicNow() : undefined);
   const abort = () => {
     if (decodedAt !== undefined || stream.readableEnded) {
       return;
