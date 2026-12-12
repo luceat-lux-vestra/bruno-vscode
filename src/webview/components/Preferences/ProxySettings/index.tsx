@@ -22,7 +22,7 @@ const ProxySettings = ({
 }: any) => {
   const preferences = useSelector((state) => state.app.preferences);
   const systemProxyEnvVariables = useSelector((state) => state.app.systemProxyEnvVariables);
-  const { http_proxy, https_proxy, no_proxy, pacConfigured, discoveryError } = systemProxyEnvVariables || {};
+  const { http_proxy, https_proxy, no_proxy } = systemProxyEnvVariables || {};
   const dispatch = useDispatch();
 
   const proxySchema = Yup.object({
@@ -178,16 +178,7 @@ const ProxySettings = ({
               Below values are discovered from your operating system proxy settings and environment variables and cannot be directly updated in Bruno.<br />
               Please refer to your OS documentation to change these settings.
             </small>
-            {discoveryError ? (
-              <div role="alert" className="pt-2 discovery-alert">OS proxy discovery could not be confirmed. Available environment settings are shown below. Reopen settings to retry.</div>
-            ) : null}
             <div className="flex flex-col justify-start items-start pt-2">
-              {pacConfigured ? (
-                <div className="mb-1 flex items-center">
-                  <span className="settings-label">PAC</span>
-                  <div className="opacity-80">Configured — PAC controls routing</div>
-                </div>
-              ) : null}
               <div className="mb-1 flex items-center">
                 <label className="settings-label" htmlFor="http_proxy">
                   http_proxy
