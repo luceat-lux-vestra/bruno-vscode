@@ -151,6 +151,17 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, provide
     if (!entry) {
       return false;
     }
+    // KIO accepts a URL in NoProxyFor and matches the literal authority
+    // against the target host (or host:port), independently of the scheme.
+    if (provider === 'kde' && /^[a-z][a-z0-9+.-]*:\/\//i.test(entry)) {
+      const authority = entry.slice(entry.indexOf('://') + 3);
+      if (!authority || /[/@?#%\\*]/.test(authority)) {
+        return false;
+      }
+      const parsed = splitHostPort(authority);
+
+      return !!parsed && (parsed.port === undefined || parsed.port === port) && normalizeHost(parsed.host) === host;
+    }
     if (windowsBypass) {
       const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(entry);
       if (scheme) {

@@ -35,6 +35,7 @@ export const toSystemProxyDisplay = (config: SystemProxyConfig): SystemProxyEnvV
   https_proxy: displayEndpoint(config.https_proxy),
   no_proxy: displayBypass(config),
   pacConfigured: Boolean(config.pac_url?.trim()),
+  ...(config.autoDetect && { autoDetect: true }),
   ...(config.kdeBypass === 'only' && { reversedBypass: true }),
   // Environment-only results are ambiguous, not confirmed lookup failures.
   ...(config.discoveryError && { discoveryError: true })

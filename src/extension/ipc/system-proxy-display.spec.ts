@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { toSystemProxyDisplay } from './system-proxy-display';
 
 describe('system proxy display payload', () => {
+  it('reports automatic discovery separately from a configured PAC URL', () => {
+    expect(toSystemProxyDisplay({ autoDetect: true })).toMatchObject({ autoDetect: true, pacConfigured: false });
+  });
+
   it.each(['wininet', 'winhttp'] as const)('shows only safe scheme-qualified patterns from %s', (windowsBypass) => {
     const no_proxy = 'https://printer*,localhost,http://[::1]:8080';
     expect(toSystemProxyDisplay({ windowsBypass, no_proxy }).no_proxy).toBe(no_proxy);

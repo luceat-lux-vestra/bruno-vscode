@@ -217,9 +217,11 @@ const General = () => {
               ? 'OS proxy lookup failed. Available fallback settings are shown.'
               : systemProxy?.pacConfigured === undefined
                 ? 'Checking system proxy settings…'
-                : systemProxy.pacConfigured
-                  ? 'A PAC configuration was detected.'
-                  : 'No PAC configuration was reported. Environment-only results may not represent all OS settings.'}
+                : systemProxy.autoDetect
+                  ? 'VS Code handles automatic proxy discovery.'
+                  : systemProxy.pacConfigured
+                    ? 'A PAC configuration was detected.'
+                    : 'No PAC configuration was reported. Environment-only results may not represent all OS settings.'}
           </div>
           {systemProxy?.http_proxy ? <div className="setting-description">HTTP: {systemProxy.http_proxy}</div> : null}
           {systemProxy?.https_proxy ? <div className="setting-description">HTTPS: {systemProxy.https_proxy}</div> : null}

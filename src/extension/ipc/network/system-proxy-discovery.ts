@@ -216,8 +216,8 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
     // fallback when both are enabled. Retain the configured PAC for display
     // and policy tracking, but do not evaluate it ahead of auto-detection.
     const pac = registryValue(registry, 'AutoConfigURL');
-    return { source: 'windows-system', windowsAutoDetect: true, winInetVerified: true,
-      ...(pac && { pac_url: pac, pacProvider: 'wininet' as const }) };
+    return { source: 'windows-system', autoDetect: true, winInetVerified: true, pacProvider: 'wininet',
+      ...(pac && { pac_url: pac }) };
   }
   const { provider, config, winHttpFailed, environmentFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   // WinHTTP failures affect display and cache freshness, but a valid
@@ -276,13 +276,14 @@ const readGnomeSettings = async (
   }
   if (mode === "'auto'") {
     const url = (await get('autoconfig-url'))?.trim();
-    if (!url || !url.startsWith("'") || !url.endsWith("'") || (await get('mode'))?.trim() !== mode ||
+    if (!url || url.length < 2 || !url.startsWith("'") || !url.endsWith("'") || (await get('mode'))?.trim() !== mode ||
         (await get('autoconfig-url'))?.trim() !== url) {
       return null;
     }
     const pac_url = url.slice(1, -1).trim();
     if (!pac_url) {
-      return { inactive: true };
+      // GNOME automatic mode without an explicit URL asks the host for WPAD.
+      return { source: 'linux-system', autoDetect: true, pacProvider: 'linux' };
     }
 
     return allowPac ? { source: 'linux-system', pac_url, pacProvider: 'linux' } : null;
@@ -475,7 +476,7 @@ const readLowerPrioritySettings = async (
   read: ReadSetting, readFallback: () => Promise<SystemProxyConfig | null>, confirmation?: LinuxConfirmation
 ): Promise<SystemProxyConfig | null> => {
   const kde = await readKdeSettings(read);
-  if (!kde.mode || !['absent', '0', '1', '2', '3', '4'].includes(kde.mode) || (confirmation && kde.mode === '3')) {
+  if (!kde.mode || !['absent', '0', '1', '2', '3', '4'].includes(kde.mode)) {
     return null;
   }
   const pac = kde.mode === '2' ? (await kde.get('Proxy Config Script'))?.trim() : '';
@@ -499,6 +500,7 @@ const readLowerPrioritySettings = async (
   };
   const override = linuxEnvironment();
   const replacement: SystemProxyConfig = pac ? { source: 'linux-system', pac_url: pac, pacProvider: 'linux' }
+    : kde.mode === '3' ? { source: 'linux-system', autoDetect: true, pacProvider: 'linux' }
     : manual ? { source: 'linux-system' }
     : confirmation ? await confirmation.rediscover() : await readFallback() || { source: 'environment' };
   if (replacement.pac_url && !pac) {
@@ -509,7 +511,7 @@ const readLowerPrioritySettings = async (
   if (!after || after.source) {
     return after;
   }
-  if (confirmation && !manual && replacement.source?.startsWith('linux-system')) {
+  if (confirmation && !manual && !replacement.autoDetect && replacement.source?.startsWith('linux-system')) {
     // A nonmanual desktop cannot authenticate a desktop endpoint. Accept
     // only a matching independently read environment-file/systemd route.
     const fallback = await readFallback();

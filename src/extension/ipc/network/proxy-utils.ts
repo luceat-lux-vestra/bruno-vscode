@@ -32,7 +32,7 @@ export interface SystemProxyConfig {
   winInetVerified?: boolean;
   winHttpVerified?: boolean;
   confirmedNoProxy?: boolean;
-  windowsAutoDetect?: boolean;
+  autoDetect?: boolean;
 }
 
 type SharedAgents = { httpAgent?: http.Agent; httpsAgent?: http.Agent };
@@ -57,7 +57,7 @@ const { getHttpHttpsAgents } = require('@usebruno/requests') as {
 const SYSTEM_PROXY_TTL_MS = 30_000;
 type SystemProxyEntry = { key: string; expiresAt: number; result: Promise<SystemProxyConfig>; snapshot?: SystemProxyConfig };
 let discovery: SystemProxyEntry | undefined;
-let knownPac: { url: string; provider: PacProvider } | undefined;
+let knownPacProvider: PacProvider | undefined;
 let snapshotListener: ((snapshot: SystemProxyConfig) => void) | undefined;
 
 export const setSystemProxySnapshotListener = (listener?: (snapshot: SystemProxyConfig) => void): void => {
@@ -109,9 +109,9 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
       result: discoverSystemProxy().then(async (system) => {
         // Select the verified replacement, including any preferred provider
         // that recovered after provisional discovery.
-        const prior = knownPac;
-        if (!system.pac_url && prior) {
-          const replacement = await confirmSystemProxyReplacement(prior.provider, system, discoverSystemProxy);
+        const prior = knownPacProvider;
+        if (!system.pac_url && !system.autoDetect && prior) {
+          const replacement = await confirmSystemProxyReplacement(prior, system, discoverSystemProxy);
           if (!replacement) {
             throw new Error('System proxy discovery failed; retry to refresh PAC configuration');
           }
@@ -140,7 +140,7 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
         // An environment-only fallback is retryable, even without a known PAC.
         entry.expiresAt = system.discoveryError || (system.source === 'environment' && !system.confirmedNoProxy) ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
         entry.snapshot = snapshot;
-        knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
+        knownPacProvider = system.pac_url || system.autoDetect ? system.pacProvider || 'unknown' : undefined;
         publishSystemProxySnapshot(snapshot);
 
         return snapshot;
@@ -430,7 +430,7 @@ export const resolveProxyRoute = async (
   if (mode === 'off') {
     return { kind: 'direct' };
   }
-  if (mode === 'system' && system?.windowsAutoDetect) {
+  if (mode === 'system' && system?.autoDetect) {
     // Only the host can perform WPAD. Never synthesize a DIRECT decision
     // from the absence of a static proxy or an explicit PAC URL.
     return { kind: 'vscode-managed' };

@@ -85,6 +85,7 @@ export interface SystemProxyEnvVariables {
   no_proxy?: string;
   reversedBypass?: boolean;
   pacConfigured?: boolean;
+  autoDetect?: boolean;
   discoveryError?: boolean;
 }
 

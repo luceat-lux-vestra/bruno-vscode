@@ -2536,13 +2536,19 @@ export const browseFiles = (filters: any, properties: any) => (_dispatch: any, _
   });
 };
 
+class ProxyValidationError extends Error {
+  constructor(message: string, readonly toastId: string) {
+    super(message);
+  }
+}
+
 export const saveCollectionSettings = (collectionUid: any, brunoConfig: Record<string, unknown> | null = null, silent = false) => (dispatch: any, getState: any) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
 
-  return new Promise((resolve, reject) => {
+  const save = async () => {
     if (!collection) {
-      return reject(new Error('Collection not found'));
+      throw new Error('Collection not found');
     }
 
     const collectionCopy = safeCloneCollection(collection);
@@ -2553,48 +2559,44 @@ export const saveCollectionSettings = (collectionUid: any, brunoConfig: Record<s
     const brunoConfigToSave = brunoConfig || (collectionCopy.draft && collectionCopy.draft.brunoConfig);
     const proxy = get(brunoConfigToSave, 'proxy');
     if (proxy?.inherit === false && !proxy.disabled && !isValidProxyHostname(proxy.config?.hostname)) {
-      const message = 'Specify a valid proxy hostname';
-      toast.error(message, { id: 'invalid-collection-proxy-hostname' });
-
-      return reject(new Error(message));
+      throw new ProxyValidationError('Specify a valid proxy hostname', 'invalid-collection-proxy-hostname');
     }
     if (!isCollectionProxyPortValid(proxy)) {
-      toast.error('Specify port between 1 and 65535', { id: 'invalid-collection-proxy-port' });
-
-      return reject(new Error('Specify port between 1 and 65535'));
+      throw new ProxyValidationError('Specify port between 1 and 65535', 'invalid-collection-proxy-port');
     }
 
-    const save = async () => {
-      if (isYmlCollection(collectionCopy)) {
-        await ipcRenderer.invoke(
-          'renderer:save-collection-root',
-          collectionCopy.pathname,
-          collectionRootToSave,
-          brunoConfigToSave || collectionCopy.brunoConfig
-        );
-        return;
-      }
-
+    if (isYmlCollection(collectionCopy)) {
+      await ipcRenderer.invoke(
+        'renderer:save-collection-root',
+        collectionCopy.pathname,
+        collectionRootToSave,
+        brunoConfigToSave || collectionCopy.brunoConfig
+      );
+    } else {
       await ipcRenderer.invoke('renderer:save-collection-root', collectionCopy.pathname, collectionRootToSave, collectionCopy.brunoConfig);
 
       if (brunoConfigToSave) {
         await ipcRenderer.invoke('renderer:update-bruno-config', brunoConfigToSave, collectionCopy.pathname, collectionRootToSave);
       }
-    };
+    }
+    if (!silent) {
+      toast.success('Collection Settings saved successfully');
+    }
+    dispatch(saveCollectionDraft({ collectionUid }));
+  };
 
-    save()
-      .then(() => {
-        if (!silent) {
-          toast.success('Collection Settings saved successfully');
-        }
-        dispatch(saveCollectionDraft({ collectionUid }));
-      })
-      .then(resolve)
-      .catch((err) => {
-        toast.error('Failed to save collection settings!');
-        reject(err);
-      });
+  // Save buttons may ignore the dispatch result. Report failures once here
+  // and return the original promise so awaiting callers still see rejection.
+  const pending = save();
+  void pending.catch((error) => {
+    if (error instanceof ProxyValidationError) {
+      toast.error(error.message, { id: error.toastId });
+    } else {
+      toast.error('Failed to save collection settings!');
+    }
   });
+
+  return pending;
 };
 
 export const updateBrunoConfig = (brunoConfig: any, collectionUid: any) => (dispatch: any, getState: any) => {

@@ -234,18 +234,18 @@ describe('confirmed PAC removal', () => {
     const read = vi.fn(async (command: string) => command === 'reg' ? registry : 'reset proxy');
     const discover = () => discoverWindowsProxy(read);
     const automatic = await discover();
-    expect(automatic).toMatchObject({ windowsAutoDetect: true, winInetVerified: true });
+    expect(automatic).toMatchObject({ autoDetect: true, winInetVerified: true });
     await expect(confirmSystemProxyReplacement('wininet', automatic, discover)).resolves.toBe(automatic);
     const explicit = await discoverWindowsProxy(async () => registry + '\n    AutoConfigURL    REG_SZ    https://pac.test/proxy.pac');
     expect(explicit).toMatchObject({ pac_url: 'https://pac.test/proxy.pac', pacProvider: 'wininet',
-      windowsAutoDetect: true, winInetVerified: true });
+      autoDetect: true, winInetVerified: true });
   });
 
   it('recognizes effective connection auto-detect when the root value is missing', async () => {
     const native = header + '    AutoConfigURL    REG_SZ    https://pac.test/proxy.pac';
     const read = vi.fn(async (command: string) => command === 'powershell.exe' ? 'user:1' : native);
     await expect(discoverNativeWindowsProxy(read)).resolves.toMatchObject({
-      windowsAutoDetect: true, winInetVerified: true, pac_url: 'https://pac.test/proxy.pac'
+      autoDetect: true, winInetVerified: true, pac_url: 'https://pac.test/proxy.pac'
     });
   });
 
@@ -698,9 +698,25 @@ describe('confirmed PAC removal', () => {
     }
   });
 
+  it.each(['gnome', 'kde'])('preserves automatic discovery on cold lookup and PAC replacement for %s', async (desktop) => {
+    const fallback = vi.fn(async () => candidate);
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return desktop === 'gnome' ? (args[2] === 'mode' ? "'auto'" : "''") : "'none'";
+      }
+      expect(desktop).toBe('kde');
+
+      return '3';
+    };
+    const automatic = { source: 'linux-system', autoDetect: true, pacProvider: 'linux' };
+    await expect(discoverSystemProxy(undefined, 'linux', read)).resolves.toMatchObject({ autoDetect: true, pacProvider: 'linux' });
+    await expect(confirmSystemProxyReplacement('linux', candidate, fallback, read)).resolves.toMatchObject(automatic);
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
   it('checks KDE when GNOME is absent or supplies no route', async () => {
     const discover = async () => candidate;
-    for (const gnome of [null, "'none'", "'manual'", "'auto'"]) {
+    for (const gnome of [null, "'none'", "'manual'"]) {
       const read = (kde: string) => async (command: string, args: string[]) => {
         if (command === 'gsettings') {
           return gnome === null || args[2] === 'mode' ? gnome : "''";

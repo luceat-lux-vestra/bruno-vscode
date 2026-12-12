@@ -223,6 +223,27 @@ describe('system proxy discovery', () => {
     }
   });
 
+  it('keeps tracking the Linux provider after an explicit PAC switches to automatic discovery', async () => {
+    const discover = vi.mocked(discoverSystemProxy);
+    const confirm = vi.mocked(confirmSystemProxyReplacement);
+    try {
+      vi.stubEnv('http_proxy', 'http://first.test:8080');
+      discover.mockResolvedValueOnce({ source: 'linux-system', pac_url: 'https://proxy.test/script', pacProvider: 'linux' });
+      await getSystemProxyConfig();
+      vi.stubEnv('http_proxy', 'http://second.test:8080');
+      discover.mockResolvedValueOnce({ source: 'linux-system', autoDetect: true, pacProvider: 'linux' });
+      await expect(getSystemProxyConfig()).resolves.toMatchObject({ autoDetect: true });
+      expect(confirm).not.toHaveBeenCalled();
+      vi.stubEnv('http_proxy', 'http://third.test:8080');
+      discover.mockResolvedValueOnce({ source: 'environment' });
+      confirm.mockResolvedValueOnce(null);
+      await expect(getSystemProxyConfig()).rejects.toThrow('discovery failed');
+      expect(confirm).toHaveBeenCalledWith('linux', { source: 'environment' }, discoverSystemProxy);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('publishes discovery failure and recovery without exposing a stale error', async () => {
     const listener = vi.fn();
     const discover = vi.mocked(discoverSystemProxy);
@@ -355,7 +376,7 @@ describe('proxy routing using the shared requests package', () => {
   });
 
   it.each([undefined, 'https://pac.test/proxy.pac'])('delegates WPAD to the host before static bypass or explicit PAC (%s)', async (pac_url) => {
-    const automatic = { windowsAutoDetect: true, winInetVerified: false, no_proxy: '*', pac_url };
+    const automatic = { autoDetect: true, winInetVerified: false, no_proxy: '*', pac_url };
     await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, automatic))
       .resolves.toEqual({ kind: 'vscode-managed' });
   });
@@ -635,12 +656,13 @@ describe('proxy routing using the shared requests package', () => {
   });
 
   it.each(['only', 'exclude'] as const)('matches KDE exception domains at label boundaries in %s mode', async (kdeBypass) => {
-    const system = { http_proxy: 'http://proxy.test:3128', no_proxy: 'internal.test,port.test:8080,<local>,192.0.2.1', kdeBypass };
+    const system = { http_proxy: 'http://proxy.test:3128',
+      no_proxy: 'internal.test,port.test:8080,<local>,192.0.2.1,https://url.test,http://service.test:8181,http://invalid.test/path', kdeBypass };
     const route = (host: string) => resolveProxyRoute(new URL('http://' + host), 'system', undefined, system, {});
-    for (const host of ['internal.test', 'api.internal.test', 'sub.port.test:8080', 'printer', '192.0.2.1']) {
+    for (const host of ['internal.test', 'api.internal.test', 'sub.port.test:8080', 'printer', '192.0.2.1', 'url.test', 'service.test:8181']) {
       await expect(route(host)).resolves.toMatchObject({ kind: kdeBypass === 'only' ? 'proxy' : 'direct' });
     }
-    for (const host of ['notinternal.test', 'external.test', 'sub.port.test', '192.0.2.11']) {
+    for (const host of ['notinternal.test', 'external.test', 'sub.port.test', '192.0.2.11', 'sub.url.test', 'service.test', 'invalid.test']) {
       await expect(route(host)).resolves.toMatchObject({ kind: kdeBypass === 'only' ? 'direct' : 'proxy' });
     }
     await expect(resolveProxyRoute(new URL('http://api.internal.test'), 'system', undefined,
