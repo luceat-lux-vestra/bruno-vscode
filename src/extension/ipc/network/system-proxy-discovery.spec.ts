@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { matchesSystemBypass } from './system-proxy-bypass';
 import { confirmSystemProxyReplacement, discoverWindowsProxy, discoverSystemProxy } from './system-proxy-discovery';
 
 describe('system proxy discovery environment boundary', () => {
@@ -16,6 +17,7 @@ describe('system proxy discovery environment boundary', () => {
       const result = discoverSystemProxy(async () => {
         expect(process.env.http_proxy).toBe('');
         expect(process.env.no_proxy).toBe('');
+
         return { http_proxy: 'http://os-proxy.test:8080' };
       }, 'linux');
       expect(process.env.http_proxy).toBe('  ');
@@ -189,7 +191,9 @@ describe('confirmed PAC removal', () => {
   it.each(['::1', '[::1]'])('confirms the complete GNOME endpoint and brackets %s once', async (host) => {
     let first = true;
     const read = async (_command: string, args: string[]) => {
-      if (args[2] === 'mode') return "'manual'";
+      if (args[2] === 'mode') {
+        return "'manual'";
+      }
       if (args[2] === 'host' && args[1].endsWith('.http')) {
         const observed = first ? 'old.test' : host;
         first = false;
@@ -202,6 +206,57 @@ describe('confirmed PAC removal', () => {
     const confirm = () => confirmSystemProxyReplacement('linux', candidate, async () => candidate, read);
     await expect(confirm()).resolves.toBeNull();
     await expect(confirm()).resolves.toMatchObject({ http_proxy: 'http://[::1]:3128' });
+  });
+
+  it('preserves a port-qualified IPv6 bypass from the GNOME settings array', async () => {
+    const read = async (_command: string, args: string[]) => {
+      if (args[2] === 'mode') {
+        return "'manual'";
+      }
+      if (args[2] === 'ignore-hosts') {
+        return "@as ['[2001:db8::1]:8080', 'printer']";
+      }
+
+      return args[2] === 'port' ? '3128' : "'proxy.test'";
+    };
+    const config = await confirmSystemProxyReplacement('linux', candidate, async () => candidate, read);
+    expect(config?.no_proxy).toBe('[2001:db8::1]:8080,printer');
+    expect(matchesSystemBypass(new URL('http://[2001:db8::1]:8080'), config?.no_proxy)).toBe(true);
+    expect(matchesSystemBypass(new URL('http://[2001:db8::1]:8081'), config?.no_proxy)).toBe(false);
+  });
+
+  it.each(['httpProxy', 'httpsProxy', 'NoProxyFor'])('requires a successful KDE manual read of %s', async (key) => {
+    const read = (result?: string) => async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return '1';
+      }
+
+      return args.at(-1) === key ? result : '';
+    };
+    const incomplete = async () => ({ source: 'linux-system', http_proxy: null, https_proxy: null, no_proxy: null });
+    await expect(confirmSystemProxyReplacement('linux', candidate, incomplete, read())).resolves.toBeNull();
+    await expect(confirmSystemProxyReplacement('linux', candidate, incomplete, read(''))).resolves.toEqual(await incomplete());
+  });
+
+  it('does not combine an old KDE proxy with a changed bypass list', async () => {
+    let reads = 0;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return '1';
+      }
+      if (args.at(-1) === 'NoProxyFor') {
+        return ++reads === 1 ? 'old.test' : 'new.test';
+      }
+
+      return 'proxy.test:8080';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
   });
 
   it('keeps the PAC when KDE enables it during rediscovery', async () => {
@@ -238,35 +293,46 @@ describe('confirmed PAC removal', () => {
     await expect(confirmSystemProxyReplacement('linux', candidate, discover, async () => undefined)).resolves.toBeNull();
   });
 
+  const kdeValue = (key: string, mode: string, config: { source: string; http_proxy?: string | null; https_proxy?: string | null; no_proxy?: string | null }) => {
+    if (key === 'ProxyType') {
+      return mode;
+    }
+    const settings: Record<string, string | null | undefined> = {
+      httpProxy: config.http_proxy, httpsProxy: config.https_proxy, NoProxyFor: config.no_proxy
+    };
+
+    return settings[key] ?? '';
+  };
+
   it.each([
     { mode: '0', current: candidate },
-    { mode: '1', current: { source: 'linux-system', http_proxy: 'http://kde.test:8080' } },
-    { mode: '1', current: { source: 'linux-system', https_proxy: 'http://new.test:8080', no_proxy: 'local' } }
+    { mode: '1', current: { source: 'linux-system', http_proxy: 'http://kde.test:8080', https_proxy: null, no_proxy: null } },
+    { mode: '1', current: { source: 'linux-system', http_proxy: null, https_proxy: 'http://new.test:8080', no_proxy: 'local' } }
   ])('refreshes the KDE endpoint after checking proxy mode $mode ($current)', async ({ mode, current }) => {
     const manual = { source: 'linux-system', http_proxy: 'http://kde.test:8080' };
     let checked = false;
-    const read = async (command: string) => {
+    const read = async (command: string, args: string[]) => {
       if (command === 'gsettings') {
         return "'none'";
       }
       checked = true;
 
-      return mode;
+      return kdeValue(args.at(-1)!, mode, current);
     };
     const discover = async () => checked ? current : manual;
     await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(current);
   });
 
   it('discovers a newly enabled KDE manual proxy even when the provisional route is empty', async () => {
-    const manual = { source: 'linux-system', http_proxy: 'http://new.test:3128', no_proxy: 'local' };
+    const manual = { source: 'linux-system', http_proxy: 'http://new.test:3128', https_proxy: null, no_proxy: 'local' };
     let enabled = false;
-    const read = async (command: string) => {
+    const read = async (command: string, args: string[]) => {
       if (command === 'gsettings') {
         return "'none'";
       }
       enabled = true;
 
-      return '1';
+      return kdeValue(args.at(-1)!, '1', manual);
     };
     const discover = async () => enabled ? manual : candidate;
     await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual(manual);

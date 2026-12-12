@@ -195,6 +195,7 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
         }
         cursor = found + part.length;
       }
+
       return true;
     }
     const suffix = parsed.host.startsWith('*') || parsed.host.startsWith('.');

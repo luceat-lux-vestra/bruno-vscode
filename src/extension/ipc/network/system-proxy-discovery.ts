@@ -50,9 +50,15 @@ const nativeProxyConfig = (server: string, bypass?: string): SystemProxyConfig =
   if (server.includes('=')) {
     for (const entry of server.split(';')) {
       const [protocol, proxy] = entry.split('=');
-      if (!proxy) continue;
-      if (protocol === 'http') httpProxy = normalizeProxyUrl(proxy);
-      if (protocol === 'https') httpsProxy = normalizeProxyUrl(proxy);
+      if (!proxy) {
+        continue;
+      }
+      if (protocol === 'http') {
+        httpProxy = normalizeProxyUrl(proxy);
+      }
+      if (protocol === 'https') {
+        httpsProxy = normalizeProxyUrl(proxy);
+      }
     }
   } else {
     httpProxy = httpsProxy = normalizeProxyUrl(server);
@@ -97,7 +103,9 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
   ];
   for (const [provider, path] of environmentProviders) {
     const registry = await read('reg', ['query', path]);
-    if (!registry) continue;
+    if (!registry) {
+      continue;
+    }
     const httpProxy = normalizeProxyUrl(registryValue(registry, 'HTTP_PROXY'));
     const httpsProxy = normalizeProxyUrl(registryValue(registry, 'HTTPS_PROXY'));
     if (httpProxy || httpsProxy) {
@@ -141,6 +149,18 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
   };
 };
 
+// Neither desktop exposes an atomic multi-key read here. Confirm the
+// complete manual route, including its bypass list, before retiring a PAC.
+const confirmManualSettings = async (read: () => Promise<Array<string | null | undefined>>): Promise<string[] | null> => {
+  const initial = await read();
+  if (!initial.every((value): value is string => typeof value === 'string')) {
+    return null;
+  }
+  const confirmed = await read();
+
+  return initial.every((value, index) => value === confirmed[index]) ? initial : null;
+};
+
 // null means a PAC is still configured or its removal could not be verified.
 // An empty config allows the next provider to participate.
 const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfig | null> => {
@@ -168,16 +188,11 @@ const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfi
     return null;
   }
   // Read the replacement itself. An earlier linux-system result may be from KDE.
-  // GSettings reads host and port separately. Confirm the entire tuple
-  // before using it so a change under manual mode cannot mix endpoints.
-  const settings = () => Promise.all([
+  const confirmed = await confirmManualSettings(() => Promise.all([
     get('host', schema + '.http'), get('port', schema + '.http'),
     get('host', schema + '.https'), get('port', schema + '.https'), get('ignore-hosts')
-  ]);
-  const initial = await settings();
-  const confirmed = await settings();
-  if (!confirmed.every((value): value is string => typeof value === 'string') ||
-      confirmed.some((value, index) => value !== initial[index]) || (await get('mode'))?.trim() !== mode) {
+  ]));
+  if (!confirmed || (await get('mode'))?.trim() !== mode) {
     return null;
   }
   const [httpHost, httpPort, httpsHost, httpsPort, bypass] = confirmed;
@@ -189,8 +204,12 @@ const readGnomeReplacement = async (read: ReadSetting): Promise<SystemProxyConfi
   const http_proxy = endpoint(httpHost, httpPort);
   const https_proxy = endpoint(httpsHost, httpsPort);
 
+  // Strip only the outer GSettings array. IPv6 entries use brackets to
+  // distinguish a port suffix from the last part of the address.
+  const entries = bypass.trim().replace(/^@as\s+/, '').replace(/^\[|\]$/g, '').replace(/'/g, '');
+
   return http_proxy || https_proxy
-    ? { http_proxy, https_proxy, no_proxy: normalizeBypass(bypass.replace(/^@as\s+/, '').replace(/[\[\]']/g, '')), source: 'linux-system' }
+    ? { http_proxy, https_proxy, no_proxy: normalizeBypass(entries), source: 'linux-system' }
     : {};
 };
 
@@ -198,14 +217,18 @@ const readKdeReplacementMode = async (read: ReadSetting): Promise<string | undef
   const args = ['--group', 'Proxy Settings', '--key'];
   const getMode = () => read('kreadconfig5', ['--default', '0', ...args, 'ProxyType']);
   const mode = await getMode();
-  if (mode === null) return 'absent';
+  if (mode === null) {
+    return 'absent';
+  }
   if (mode && ['0', '1', '4'].includes(mode.trim())) {
     return mode.trim();
   }
   if (mode?.trim() === '2') {
     const url = await read('kreadconfig5', [...args, 'Proxy Config Script']);
 
-    if (typeof url === 'string' && url.trim() === '' && (await getMode())?.trim() === '2') return '2';
+    if (typeof url === 'string' && url.trim() === '' && (await getMode())?.trim() === '2') {
+      return '2';
+    }
   }
 
   return undefined;
@@ -233,9 +256,27 @@ export const confirmSystemProxyReplacement = async (
   // Read the replacement after the mode check, including when a formerly
   // empty KDE configuration has just switched to manual.
   const kdeMode = await readKdeReplacementMode(read);
-  const replacement = await rediscover();
-  if (replacement.pac_url) {
-    return replacement;
+  let replacement: SystemProxyConfig;
+  if (kdeMode === '1') {
+    // The shared resolver collapses a failed key read into an empty value.
+    // Use the verified keys themselves when retiring a known PAC.
+    const get = (key: string) => read('kreadconfig5', ['--default', '', '--group', 'Proxy Settings', '--key', key]);
+    const values = await confirmManualSettings(() => Promise.all([get('httpProxy'), get('httpsProxy'), get('NoProxyFor')]));
+    if (!values) {
+      return null;
+    }
+    const [http, https, bypass] = values;
+    replacement = {
+      source: 'linux-system',
+      http_proxy: normalizeProxyUrl(http.trim()),
+      https_proxy: normalizeProxyUrl(https.trim()),
+      no_proxy: normalizeBypass(bypass)
+    };
+  } else {
+    replacement = await rediscover();
+    if (replacement.pac_url) {
+      return replacement;
+    }
   }
   if (!kdeMode || kdeMode !== await readKdeReplacementMode(read)) {
     return null;
