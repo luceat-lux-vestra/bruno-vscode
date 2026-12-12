@@ -234,12 +234,16 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   let timeout: AxiosError | undefined;
   let clearDecodedDeadline: (() => void) | undefined;
   let canceled = false;
+  let rejectRead!: (error: Error) => void;
+  const interrupted = new Promise<never>((_, reject) => { rejectRead = reject; });
   let decodedAt: number | undefined = stream.readableEnded ? monotonicNow() : undefined;
   const abort = () => {
     if (decodedAt !== undefined || stream.readableEnded) {
       return;
     }
     canceled = true;
+    chunks.length = 0;
+    rejectRead(cancellation);
     stream.destroy(cancellation);
     if (request instanceof ClientRequest && !request.destroyed) {
       request.destroy(cancellation);
@@ -255,7 +259,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   // Attach the iterator before destruction so its error handler owns abort.
   const reading = (async () => {
     for await (const chunk of stream) {
-      if (retainBody) {
+      if (retainBody && !timeout && !canceled) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       }
     }
@@ -271,13 +275,17 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
           return;
         }
         timeout = requestTimeoutError(deadline.timeout, deadline.policy);
+        chunks.length = 0;
+        rejectRead(timeout);
         stream.destroy(timeout);
         if (request instanceof ClientRequest && !request.destroyed && !request.writableFinished) {
           request.destroy(timeout);
         }
       });
     }
-    await reading;
+    // The iterator still owns stream errors during asynchronous destruction,
+    // but slow decoder cleanup must not extend the caller's deadline.
+    await Promise.race([reading, interrupted]);
     if (timeout) {
       throw timeout;
     }

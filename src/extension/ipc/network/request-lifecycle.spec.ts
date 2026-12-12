@@ -226,6 +226,33 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
+  it('rejects at the deadline while decoder destruction is still pending', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    let releaseDestroy: (() => void) | undefined;
+    const stream = new PassThrough({ destroy(error, callback) {
+      releaseDestroy = () => callback(error);
+    } });
+    try {
+      const { request } = pendingRequest();
+      const deadline = createRequestDeadline(100);
+      observeOutgoingRequest(request, deadline);
+      request.emit('finish');
+      recordResponseCompletion(request, deadline);
+      const result = readResponseBody(stream, request);
+      let settled = false;
+      const assertion = expect(result).rejects.toMatchObject({ code: AxiosError.ECONNABORTED })
+        .then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(releaseDestroy).toBeDefined();
+      expect(settled).toBe(true);
+      await assertion;
+    } finally {
+      releaseDestroy?.();
+      stream.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([true, false])('records an in-budget decoded end before unrelated work (listener already attached=%s)', async (earlier) => {
     const { request } = pendingRequest();
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);

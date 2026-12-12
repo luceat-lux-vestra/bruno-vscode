@@ -162,8 +162,8 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
     if (entry === '*') {
       return true;
     }
-    // Windows/OS simple-hostname exclusion: do not bypass IP literals or FQDNs.
-    if (entry.toLowerCase() === '<local>') {
+    // Native Windows simple-hostname exclusion; NO_PROXY has no such token.
+    if (windowsBypass && entry.toLowerCase() === '<local>') {
       return !net.isIP(host) && !target.hostname.includes('.');
     }
     // Invalid CIDR entries must not fall through to hostname matching.

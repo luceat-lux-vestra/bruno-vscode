@@ -467,8 +467,8 @@ describe('proxy routing using the shared requests package', () => {
 
   it('preserves system fully qualified hostnames, IDNs, wildcards and ports without changing the requested URL', async () => {
     const cases: Array<[string, string, boolean]> = [
-      ['http://printer/', '<local>', true],
-      ['https://PRINTER:8443/', 'other.example;<LOCAL>', true],
+      ['http://printer/', '<local>', false],
+      ['https://PRINTER:8443/', 'other.example;<LOCAL>', false],
       ['http://printer.example/', '<local>', false],
       ['http://printer./', '<local>', false],
       ['http://192.0.2.1/', '<local>', false],
@@ -535,6 +535,17 @@ describe('proxy routing using the shared requests package', () => {
         expect(route.url.hostname).toBe('proxy.example.com');
       }
       expect(target.href).toBe(before);
+    }
+  });
+
+  it.each(['wininet', 'winhttp'] as const)('honors native %s simple-host exclusions', async (windowsBypass) => {
+    const system = { http_proxy: 'http://proxy.example.com:8080', https_proxy: 'http://proxy.example.com:8080',
+      no_proxy: 'other.example;<LOCAL>', windowsBypass };
+    for (const target of ['http://printer/', 'https://PRINTER:8443/']) {
+      expect((await resolveProxyRoute(new URL(target), 'system', undefined, system)).kind).toBe('direct');
+    }
+    for (const target of ['http://printer.example/', 'http://printer./', 'http://192.0.2.1/', 'http://[2001:db8::1]/']) {
+      expect((await resolveProxyRoute(new URL(target), 'system', undefined, system)).kind).toBe('proxy');
     }
   });
 

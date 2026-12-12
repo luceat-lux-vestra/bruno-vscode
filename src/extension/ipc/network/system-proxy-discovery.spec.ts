@@ -105,6 +105,11 @@ describe('Windows bypass provenance', () => {
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: undefined
       });
       expect(fallback).toHaveBeenCalledTimes(3);
+      const registryLocal = await discoverWindowsProxy(async (command, args) =>
+        command === 'netsh' ? 'Direct access (no proxy server)' :
+          args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    <local>,allowed.test' : direct);
+      expect(matchesSystemBypass(new URL('http://printer/'), registryLocal.no_proxy, registryLocal.windowsBypass)).toBe(false);
+      expect(matchesSystemBypass(new URL('http://allowed.test/'), registryLocal.no_proxy, registryLocal.windowsBypass)).toBe(true);
     } finally {
       vi.unstubAllEnvs();
     }
