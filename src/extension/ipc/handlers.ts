@@ -58,18 +58,6 @@ export function sendToWebview(channel: string, ...args: unknown[]): void {
   }
 }
 
-/** Capture a targeted sender synchronously before an IPC handler awaits. */
-export function captureWebviewSender(): MessageSender {
-  const target = currentWebview;
-  const sender = webviewSender;
-
-  return (channel, ...args) => {
-    if (target && sender) {
-      sender(target, channel, ...args);
-    }
-  };
-}
-
 /**
  * Broadcast message to ALL webviews (use for global events like collection changes)
  */

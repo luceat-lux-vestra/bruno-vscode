@@ -10,7 +10,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { cloneDeep, get, filter, forOwn } from 'lodash';
 import { utils as brunoUtilsRaw } from '@usebruno/common';
 import type { NetworkLogEntry, RequestSent, ResponseTimeline, ScriptErrorContext, ScriptMetadata } from '@bruno-types';
-import { registerHandler, sendToWebview, broadcastToAllWebviews, captureWebviewSender } from '../handlers';
+import { registerHandler, sendToWebview, broadcastToAllWebviews, getCurrentWebview } from '../handlers';
 import type { OAuth2CredentialsUpdate } from '@bruno-types/common/auth';
 import { prepareRequest, setAuthHeaders, applyWsseHeader, BrunoRequest as PrepareRequestType } from './prepare-request';
 import { interpolateVars } from './interpolate-vars';
@@ -21,7 +21,6 @@ import { cookiesStore } from '../../store/cookies';
 import { getCookieStringForUrl, saveCookies } from '../../utils/cookies';
 import { createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { readFileBody, getSelectedFileBodyEntry, DEFAULT_FILE_BODY_CONTENT_TYPE } from '../../utils/file-body';
-import { getStoredOauth2Credentials } from '../../utils/oauth2';
 import { safeStringifyJSON } from '../../utils/common';
 import { getPreferences, preferencesUtil } from '../../store/preferences';
 import { getProcessEnvVars } from '../../store/process-env';
@@ -44,7 +43,7 @@ import {
 import { getCollectionFormat } from '../../utils/filesystem';
 import { doesItExist, readText } from '../../utils/file';
 import { parseRequest, parseFolder } from '../../utils/parse';
-import { registerOAuth2Handlers, applyOAuth2ToRequest } from './oauth2-handlers';
+import { registerOAuth2Handlers, applyOAuth2ToRequest, publishOAuth2Update } from './oauth2-handlers';
 import {
   runPreRequestScript,
   runPostResponseVars,
@@ -983,7 +982,7 @@ const notifyScriptExecution = (
 const registerNetworkIpc = (): void => {
   // Main HTTP request handler - called by webview
   registerHandler('send-http-request', async (args) => {
-    const sendToOrigin = captureWebviewSender();
+    const origin = getCurrentWebview();
     const [item, collection, environment] = args as [unknown, unknown, unknown, Record<string, string>];
 
     const _collection = collection as Record<string, unknown>;
@@ -1275,24 +1274,7 @@ const registerNetworkIpc = (): void => {
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
       const oauth2Credentials = scriptRequest.oauth2Credentials;
       if (oauth2Credentials?.debugInfo || oauth2Credentials?.error) {
-        // The API request can finish long after a failed fallback. Do not
-        // publish a stale clear if the user has since acquired a new token.
-        const replaced = oauth2Credentials.credentialsRetained === false &&
-          Boolean(getStoredOauth2Credentials(oauth2Credentials));
-        const credentialsRetained = replaced || (oauth2Credentials.credentialsRetained ?? !oauth2Credentials.credentials);
-        const payload: OAuth2CredentialsUpdate = {
-          collectionUid,
-          itemUid,
-          folderUid: oauth2Credentials.folderUid ?? null,
-          url: oauth2Credentials.url,
-          credentialsId: oauth2Credentials.credentialsId,
-          // Only an explicit invalidation or a new credential changes the entry.
-          ...(!credentialsRetained && { credentials: oauth2Credentials.credentials }),
-          credentialsRetained,
-          error: oauth2Credentials.error,
-          debugInfo: oauth2Credentials.debugInfo
-        };
-        sendToOrigin('main:credentials-update', payload);
+        publishOAuth2Update(origin, { ...oauth2Credentials, collectionUid, itemUid });
       }
 
       await handleNetworkFailure(result, scriptRequest, scriptContext);

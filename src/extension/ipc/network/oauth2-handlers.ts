@@ -1,3 +1,5 @@
+import type { Webview } from 'vscode';
+import { stateManager } from '../../webview/state-manager';
 import { registerHandler } from '../handlers';
 import {
   getOAuth2TokenUsingClientCredentials,
@@ -46,6 +48,28 @@ const resolveCertsAndProxyConfigFromPayload = (
   collectionPath: (collection as { pathname?: string }).pathname || '',
   globalEnvironmentVariables: (request.globalEnvironmentVariables as Record<string, unknown>) || {}
 });
+
+// A request can finish after a manual fetch or clear. Publish the current
+// stored state to this collection, keeping exchange details on the origin.
+export const publishOAuth2Update = (origin: Webview | null, update: OAuth2CredentialsUpdate): void => {
+  const { collectionUid, itemUid, folderUid, url, credentialsId, error, debugInfo } = update;
+  const key = { collectionUid, url, credentialsId };
+  const changed = update.credentialsRetained === false || (update.credentials && !update.credentialsRetained);
+  const current = changed ? getStoredOauth2Credentials(key) : null;
+  // A missing record alone cannot prove revocation, e.g. on a failed store read.
+  const credentialsRetained = !current && update.credentialsRetained !== false;
+  for (const view of stateManager.collectionWebviews(collectionUid)) {
+    if (view !== origin && credentialsRetained) {
+      continue;
+    }
+    const payload: OAuth2CredentialsUpdate = {
+      ...key, itemUid, folderUid: folderUid ?? null, credentialsRetained,
+      ...(!credentialsRetained && { credentials: current }),
+      ...(view === origin && { error, debugInfo })
+    };
+    stateManager.sendTo(view, 'main:credentials-update', payload);
+  }
+};
 
 export function registerOAuth2Handlers(): void {
   // Fetch credentials (all grant types)
