@@ -360,14 +360,12 @@ const resolveStoredCredentials = async ({
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
         if (!refreshed.credentials && autoFetchToken) {
-          // A separate refresh URL may invalidate only its own storage entry.
           const invalidated = refreshed.url === url && refreshed.credentialsRetained === false ? storedCredentials : undefined;
 
           return { shouldFetch: true, invalidated, debugInfo: refreshed.debugInfo };
         }
 
-        return { shouldFetch: false, result: { ...refreshed, url, credentialsId,
-          ...(!refreshed.credentials && refreshed.url !== url && { credentialsRetained: true }) } };
+        return { shouldFetch: false, result: refreshed };
       } catch {
         if (autoFetchToken) {
           return { shouldFetch: true };
@@ -739,7 +737,9 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
 }): Promise<OAuth2TokenResult> => {
   const oAuth = (requestCopy.oauth2 || {}) as OAuth2;
   const { clientId, clientSecret, credentialsId = 'default', credentialsPlacement, additionalParameters } = oAuth;
-  const url = oAuth.refreshTokenUrl || oAuth.accessTokenUrl;
+  // The token viewer and the original grant use the access-token URL as
+  // the credential key. A separate refresh URL only changes the HTTP target.
+  const url = oAuth.accessTokenUrl || oAuth.refreshTokenUrl;
 
   if (!url) {
     return { collectionUid, url: '', credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: true, error: 'Token URL is required for OAuth2 refresh' };
@@ -752,7 +752,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: false };
   }
 
-  const requestConfig = buildBaseRequestConfig(url);
+  const requestConfig = buildBaseRequestConfig(oAuth.refreshTokenUrl || url);
   if (credentialsPlacement === 'basic_auth_header' && clientId) {
     applyBasicAuthHeader(requestConfig.headers, clientId, clientSecret);
   }
@@ -787,8 +787,11 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
       error: tokenError(newCredentials?.error, 'OAuth2 token refresh failed'), debugInfo };
   }
 
-  persistOauth2Credentials({ collectionUid, url, credentials: newCredentials, credentialsId: credentialsId || 'default' });
-  return { collectionUid, url, credentials: newCredentials, credentialsId: credentialsId || 'default', debugInfo };
+  // A refresh response need not rotate the refresh token. Keep it on the
+  // same grant so the next expiry can use it again.
+  const refreshed = { ...newCredentials, refresh_token: newCredentials.refresh_token || credentials.refresh_token };
+  persistOauth2Credentials({ collectionUid, url, credentials: refreshed, credentialsId: credentialsId || 'default' });
+  return { collectionUid, url, credentials: refreshed, credentialsId: credentialsId || 'default', debugInfo };
 };
 
 

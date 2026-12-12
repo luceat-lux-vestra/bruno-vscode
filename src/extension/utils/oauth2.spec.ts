@@ -948,7 +948,34 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
-  test.each([false, true])('tracks refresh invalidation by the actual storage URL (separate=%s)', async (separate) => {
+  test('uses the original grant for refresh storage and publication when the exchange URL differs', async () => {
+    const accessTokenUrl = 'https://auth.example.com/token';
+    const refreshTokenUrl = 'https://auth.example.com/refresh';
+    const previous = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+    const originalAdapter = axios.defaults.adapter;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(({ url }) => url === accessTokenUrl ? previous : null);
+    const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue(undefined);
+    const { adapter, getCapturedConfig } = createMockAdapter({ access_token: 'updated' });
+    try {
+      axios.defaults.adapter = adapter;
+      const result = await getOAuth2TokenUsingClientCredentials({
+        collectionUid: 'refresh-url-test',
+        request: { oauth2: { accessTokenUrl, refreshTokenUrl, clientId: 'id', autoRefreshToken: true } }
+      });
+      expect(getCapturedConfig().url).toBe(refreshTokenUrl);
+      expect(result).toMatchObject({ url: accessTokenUrl, credentials: { access_token: 'updated', refresh_token: 'refresh' } });
+      expect(update).toHaveBeenCalledOnce();
+      expect(update).toHaveBeenCalledWith(expect.objectContaining({
+        url: result.url, credentialsId: result.credentialsId, credentials: expect.objectContaining(result.credentials!)
+      }));
+    } finally {
+      axios.defaults.adapter = originalAdapter;
+      read.mockRestore();
+      update.mockRestore();
+    }
+  });
+
+  test.each([false, true])('invalidates the original grant on invalid_grant (separate refresh endpoint=%s)', async (separate) => {
     const accessTokenUrl = 'https://auth.example.com/token';
     const refreshTokenUrl = separate ? 'https://auth.example.com/refresh' : accessTokenUrl;
     const previous = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
@@ -973,8 +1000,8 @@ describe('OAuth2 refresh credential lifecycle', () => {
       expect(adapter).toHaveBeenCalledTimes(2);
       expect(adapter.mock.calls[0][0].url).toBe(refreshTokenUrl);
       expect(adapter.mock.calls[1][0].url).toBe(accessTokenUrl);
-      expect(clear).toHaveBeenCalledWith(expect.objectContaining({ url: refreshTokenUrl }));
-      expect(result).toMatchObject({ url: accessTokenUrl, credentials: null, credentialsRetained: separate, error: 'invalid_request' });
+      expect(clear).toHaveBeenCalledWith(expect.objectContaining({ url: accessTokenUrl }));
+      expect(result).toMatchObject({ url: accessTokenUrl, credentials: null, credentialsRetained: false, error: 'invalid_request' });
       expect(update).not.toHaveBeenCalled();
     } finally {
       axios.defaults.adapter = originalAdapter;

@@ -6,11 +6,13 @@ const MAX_RETRIES = 3;
 /** Keep only paths while waiting for recovery capacity. A retry rereads the file. */
 export const createRequestChanges = (
   read: (pathname: string, current: () => boolean) => Promise<void>,
-  afterPending: () => Promise<void>
+  afterPending: () => Promise<void>,
+  reportSaturation: () => void
 ) => {
   const active = new Map<string, symbol>();
   const waiting = new Map<string, number>();
   let draining = false;
+  let reported = false;
   let disposed = false;
 
   const invalidate = (pathname: string) => {
@@ -28,11 +30,16 @@ export const createRequestChanges = (
       if (!current()) {
         return;
       }
-      if (isTimeoutProbeBusy(error) && attempts < MAX_RETRIES && waiting.size < MAX_RETRY_PATHS) {
+      if (!isTimeoutProbeBusy(error)) {
+        console.error('Error handling request file change:', error);
+      } else if (attempts < MAX_RETRIES && waiting.size < MAX_RETRY_PATHS) {
         waiting.set(pathname, attempts + 1);
         void drain();
-      } else {
-        console.error('Error handling request file change:', error);
+      } else if (!reported) {
+        // Report once per burst. Do not retain another unbounded list of
+        // paths or replace a good draft with a failed parse.
+        reported = true;
+        reportSaturation();
       }
     } finally {
       if (current()) {
@@ -58,6 +65,7 @@ export const createRequestChanges = (
       }
     } finally {
       draining = false;
+      reported = false;
     }
   };
 

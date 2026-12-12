@@ -220,6 +220,15 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
       ...(pac && { pac_url: pac }) };
   }
   const { provider, config, winHttpFailed, environmentFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
+  if (validRegistry && provider !== 'wininet') {
+    // A lower-priority read can take seconds. Invalidate this candidate
+    // if either the active hive or its proxy policy changed during the wait.
+    const current = await read('reg', ['query', location.path]);
+    const finalScope = await readWindowsScope(read);
+    if (current !== registry || finalScope?.scope !== scope.scope || finalScope.autoDetect !== scope.autoDetect) {
+      return { ...environment, source: 'environment', discoveryError: true, winInetVerified: false };
+    }
+  }
   // WinHTTP failures affect display and cache freshness, but a valid
   // WinINet read still proves removal of its AutoConfigURL.
   const status = !validRegistry ? { discoveryError: true, winInetVerified: false }
@@ -342,6 +351,47 @@ const readKdeSettings = async (read: ReadSetting) => {
   };
 };
 
+// Split whole systemd assignments before looking at names. Text such as
+// HTTP_PROXY=... inside a quoted description is part of that value.
+const systemdAssignments = (input: string): string[] => {
+  const items: string[] = [];
+  let token = '';
+  let quote = '';
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
+    if (char === '\\') {
+      if (++i === input.length) {
+        return [];
+      }
+      const escaped = input[i];
+      token += escaped === 's' ? ' ' : escaped;
+    } else if (quote) {
+      if (char === quote) {
+        quote = '';
+      } else {
+        token += char;
+      }
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (/\s/.test(char)) {
+      if (token) {
+        items.push(token);
+        token = '';
+      }
+    } else {
+      token += char;
+    }
+  }
+  if (quote) {
+    return [];
+  }
+  if (token) {
+    items.push(token);
+  }
+
+  return items;
+};
+
 // Match the pinned resolver's environment-file and systemd precedence.
 export const parseLinuxFallback = (content: string): SystemProxyConfig | null => {
   const variables: Record<string, string> = {};
@@ -351,11 +401,29 @@ export const parseLinuxFallback = (content: string): SystemProxyConfig | null =>
       variables[name] = value.trim().replace(/^["']|["']$/g, '');
     }
   };
-  for (const line of content.split(/\r?\n/)) {
-    const directive = line.trim().match(/^(?:Default)?Environment\s*=\s*(.+)$/i);
+  let continued = '';
+  for (const physical of content.split(/\r?\n/)) {
+    if (/^\s*[#;]/.test(physical)) {
+      continue;
+    }
+    const line = continued + physical;
+    continued = '';
+    if (line.endsWith('\\')) {
+      continued = line.slice(0, -1) + ' ';
+      continue;
+    }
+    const directive = line.trim().match(/^(?:Default)?Environment\s*=\s*(.*)$/i);
     if (directive) {
-      for (const match of directive[1].matchAll(/([A-Z_]+)=(?:"([^"]*)"|'([^']*)'|(\S+))/gi)) {
-        assign(match[1], match[2] ?? match[3] ?? match[4]);
+      if (!directive[1]) {
+        for (const key of Object.keys(variables)) {
+          delete variables[key];
+        }
+      }
+      for (const item of systemdAssignments(directive[1])) {
+        const separator = item.indexOf('=');
+        if (separator > 0) {
+          assign(item.slice(0, separator), item.slice(separator + 1));
+        }
       }
     } else {
       const match = line.trim().match(/^(?:export\s+)?([A-Z_]+)\s*=\s*(.+)$/i);

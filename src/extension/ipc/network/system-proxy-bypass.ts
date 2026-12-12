@@ -154,6 +154,10 @@ export const matchesSystemBypass = (
     if (!entry) {
       return false;
     }
+    if (provider === 'kde' && entry.includes('*')) {
+      // KIO compares its exception list literally, with no wildcard syntax.
+      return false;
+    }
     // KIO accepts a URL in NoProxyFor and matches the literal authority
     // against the target host (or host:port), independently of the scheme.
     if (provider === 'kde' && /^[a-z][a-z0-9+.-]*:\/\//i.test(entry)) {

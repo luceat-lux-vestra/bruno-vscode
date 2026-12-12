@@ -233,9 +233,11 @@ describe('PAC download cache', () => {
       expect(await getPacScript('http://redirect-missing.example.test/proxy.pac', {})).toBeUndefined();
       expect(get).toHaveBeenCalledTimes(1);
       get.mockClear();
+      const open = vi.mocked(fsPromises.open).mockClear();
       get.mockResolvedValue({ status: 302, headers: { location: 'file:///etc/passwd' }, data: Readable.from([]) });
       expect(await getPacScript('http://redirect-protocol.example.test/proxy.pac', {})).toBeUndefined();
       expect(get).toHaveBeenCalledTimes(1);
+      expect(open).not.toHaveBeenCalled();
     } finally {
       get.mockRestore();
     }

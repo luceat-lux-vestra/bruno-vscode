@@ -155,6 +155,10 @@ export async function transformBrunoConfigAfterRead(brunoConfig: BrunoConfig, co
       }
 
       brunoConfig.proxy = newProxy;
+    } else if (typeof brunoConfig.proxy === 'object' && 'config' in brunoConfig.proxy && brunoConfig.proxy.config?.port === 0) {
+      // The previous editor persisted numeric zero for an unset port even
+      // in the current shape. Only loaded configurations get this migration.
+      brunoConfig.proxy.config.port = null;
     }
   }
 

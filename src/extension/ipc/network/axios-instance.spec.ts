@@ -867,6 +867,23 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each(['http:/service.test:80/next', 'http:service.test:80/next', 'http://service.test:80/next'])(
+    'retains a written default port in a cross-scheme redirect to %s', async (location) => {
+      const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({
+        http_proxy: 'http://proxy.test:3128', no_proxy: 'service.test:80', kdeBypass: 'only'
+      });
+      const instance = createAxiosInstance({ proxyMode: 'system' });
+      const adapter = vi.fn(createStubAdapter([{ status: 302, headers: { location } }, { status: 200 }]));
+      try {
+        await instance.get('https://initial.test/', { adapter });
+        expect(adapter.mock.calls[1][0].url).toBe('http://service.test:80/next');
+        expect(adapter.mock.calls[1][0].httpAgent.proxy.hostname).toBe('proxy.test');
+      } finally {
+        instance.dispose();
+        discovery.mockRestore();
+      }
+    });
+
   it('restores the host transport and default agent when a redirect has no system route', async () => {
     const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue({ http_proxy: 'http://proxy.test:8080' });
     const instance = createAxiosInstance({ proxyMode: 'system' });

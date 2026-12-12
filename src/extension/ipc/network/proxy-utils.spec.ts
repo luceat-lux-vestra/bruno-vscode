@@ -195,7 +195,12 @@ describe('system proxy discovery', () => {
       vi.stubEnv(httpsKey, '   ');
       system = await getSystemProxyConfig();
       expect(system.http_proxy).toBe('http://fallback.example:8888');
-      expect(system.https_proxy).toBe('https://fallback.example:8888');
+      expect(system.https_proxy).toBe('http://fallback.example:8888');
+
+      vi.stubEnv(allKey, 'https://fallback.example:8443');
+      system = await getSystemProxyConfig();
+      expect(system.http_proxy).toBe('https://fallback.example:8443');
+      expect(system.https_proxy).toBe('https://fallback.example:8443');
 
       vi.stubEnv(allKey, 'socks5h://fallback.example:1080');
       system = await getSystemProxyConfig();
@@ -667,6 +672,44 @@ describe('proxy routing using the shared requests package', () => {
     }
     await expect(resolveProxyRoute(new URL('http://api.internal.test'), 'system', undefined,
       { ...system, kdeBypass: undefined }, {})).resolves.toMatchObject({ kind: 'proxy' });
+  });
+
+  it.each(['*', '*:8080', '*.test', 'host*'])('treats KDE %s literally without changing environment wildcard matching', async (no_proxy) => {
+    const target = new URL('http://host.test:8080');
+    const system = { http_proxy: 'http://proxy.test:3128', no_proxy };
+    await expect(resolveProxyRoute(target, 'system', undefined, { ...system, kdeBypass: 'exclude' })).resolves.toMatchObject({ kind: 'proxy' });
+    await expect(resolveProxyRoute(target, 'system', undefined, { ...system, kdeBypass: 'only' })).resolves.toMatchObject({ kind: 'direct' });
+    if (no_proxy !== 'host*') {
+      await expect(resolveProxyRoute(target, 'system', undefined, system)).resolves.toMatchObject({ kind: 'direct' });
+    }
+  });
+
+  it.each(['http:', 'https:'])('stops before dialing a secure proxy if its context consumes the %s deadline', async (protocol) => {
+    const agent = createRequestAgent(new URL(protocol + '//target.test'), new URL('https://proxy.test:8443'), {}) as HttpsProxyAgent<string>;
+    const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+    const context = tls.createSecureContext();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const connect = vi.spyOn(tls, 'connect').mockImplementation(() => { throw new Error('Unexpected TLS connection'); });
+    const construct = vi.spyOn(http, 'ClientRequest').mockImplementation(function () { throw new Error('Unexpected CONNECT'); } as never);
+    const prepare = vi.spyOn(tls, 'createSecureContext').mockImplementation(() => {
+      clock.mockReturnValue(101);
+
+      return context;
+    });
+    try {
+      pendingProxyConnections.set(request, { signal: new AbortController().signal, deadline: createRequestDeadline(100), onStart: vi.fn() });
+      await expect(agent.connect(request, { host: 'target.test', port: protocol === 'http:' ? 80 : 443,
+        secureEndpoint: protocol === 'https:', secureContext: context })).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(construct).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+      construct.mockRestore();
+      connect.mockRestore();
+      clock.mockRestore();
+      agent.destroy();
+    }
   });
 
   it('does not start CONNECT when TLS preparation consumes the deadline', async () => {

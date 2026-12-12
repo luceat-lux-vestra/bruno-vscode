@@ -259,6 +259,11 @@ describe('logConnection', () => {
       req.resume();
       res.end('ok');
     });
+    const sockets = new Set<net.Socket>();
+    proxy.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
     let agent: http.Agent | undefined;
     try {
       proxy.listen(0, '127.0.0.1');
@@ -303,7 +308,11 @@ describe('logConnection', () => {
     } finally {
       agent?.destroy();
       proxy.closeAllConnections?.();
-      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      const closed = new Promise<void>((resolve) => proxy.close(() => resolve()));
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await closed;
     }
   });
 

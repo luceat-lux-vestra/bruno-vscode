@@ -2,7 +2,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as tls from 'tls';
-import { get } from 'lodash';
+import { cloneDeep, get } from 'lodash';
 import { preferencesUtil } from '../../store/preferences';
 import { getBrunoConfig } from '../../store/bruno-config';
 import { interpolateString, InterpolationOptions } from './interpolate-string';
@@ -212,6 +212,12 @@ const getCertsAndProxyConfig = async ({
 }: CertsAndProxyConfigParams): Promise<CertsAndProxyConfigResult> => {
   signal?.throwIfAborted();
   const httpsAgentRequestFields: HttpsAgentFields = { keepAlive: true };
+  // Capture the route and its trust policy in the same turn. Both stores
+  // can be updated while certificate files are loading.
+  const brunoConfig = getBrunoConfig(collectionUid);
+  const collectionProxy = cloneDeep(get(brunoConfig, 'proxy', {}));
+  const globalProxy = cloneDeep(preferencesUtil.getGlobalProxyConfig());
+  const clientCertificates = cloneDeep(get(brunoConfig, 'clientCertificates.certs', []));
 
   if (preferencesUtil.shouldVerifyTls()) {
     // CAs only matter when verifying, so a stale custom CA path can't break requests with verification off.
@@ -234,7 +240,6 @@ const getCertsAndProxyConfig = async ({
   const folderVariables = request.folderVariables || {};
   const requestVariables = request.requestVariables || {};
 
-  const brunoConfig = getBrunoConfig(collectionUid);
   const interpolationOptions: InterpolationOptions = {
     globalEnvironmentVariables,
     collectionVariables,
@@ -246,7 +251,7 @@ const getCertsAndProxyConfig = async ({
     processEnvVars
   };
 
-  const clientCertConfig = get(brunoConfig, 'clientCertificates.certs', []) as Array<{
+  const clientCertConfig = clientCertificates as Array<{
     domain?: string;
     type?: string;
     certFilePath?: string;
@@ -307,7 +312,6 @@ const getCertsAndProxyConfig = async ({
   let proxyMode: 'off' | 'on' | 'system' = 'off';
   let proxyConfig: ProxyConfig = {};
 
-  const collectionProxy = get(brunoConfig, 'proxy', {});
   // The shared legacy converter calls proxy.hasOwnProperty('enabled').
   // Forward only supported own fields so arbitrary JSON properties cannot
   // shadow that method. Keep legacy enabled separate from modern disabled.
@@ -331,7 +335,6 @@ const getCertsAndProxyConfig = async ({
     proxyMode = 'on';
   } else if (!collectionProxyDisabled && collectionProxyInherit) {
     // Inherit from global preferences
-    const globalProxy = preferencesUtil.getGlobalProxyConfig();
     const globalDisabled = get(globalProxy, 'disabled', false);
     const globalInherit = get(globalProxy, 'inherit', false);
     const globalProxyConfigData = get(globalProxy, 'config', globalProxy);

@@ -47,6 +47,15 @@ describe('getCertsAndProxyConfig TLS settings', () => {
     preferences.globalProxy = { disabled: true };
   });
 
+  it('retains the proxy selection captured with TLS policy during certificate reads', async () => {
+    preferences.globalProxy = { disabled: false, inherit: true };
+    const pending = certsAndProxyConfig();
+    preferences.globalProxy.disabled = true;
+    preferences.collectionProxy = { disabled: true };
+    await expect(pending).resolves.toMatchObject({ proxyMode: 'system' });
+    await expect(certsAndProxyConfig()).resolves.toMatchObject({ proxyMode: 'off' });
+  });
+
   it.each(['cert', 'key', 'pfx', 'custom', 'extra'])('interrupts a pending %s read at the request deadline', async (field) => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     const controller = new AbortController();

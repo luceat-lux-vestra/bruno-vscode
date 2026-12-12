@@ -1502,7 +1502,12 @@ class CollectionWatcher {
     );
     const changes = createRequestChanges(
       (pathname, current) => this.handleRequestFileChange(pathname, collectionUid, watchPath, current),
-      afterPendingTimeoutProbes
+      afterPendingTimeoutProbes,
+      () => {
+        void vscode.window.showWarningMessage(
+          `Bruno could not refresh all edited requests in ${path.basename(watchPath)} because the parser was busy. Reopen the collection to load the latest files.`
+        );
+      }
     );
     requestWatcher.onDidCreate((uri) => {
       changes.invalidate(uri.fsPath);

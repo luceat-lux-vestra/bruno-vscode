@@ -36,7 +36,7 @@ const redirectResponseCodes = [301, 302, 303, 307, 308];
 
 // WHATWG URL removes a written default port, but KDE exception rules
 // distinguish an omitted port from :80 or :443. Look only at the authority.
-const writtenAuthority = (value: string): string | undefined => {
+const writtenAuthority = (value: string, baseProtocol?: string): string | undefined => {
   // Match URL preprocessing. Non-ASCII whitespace belongs to the path,
   // even if it is immediately followed by two slashes.
   let start = 0;
@@ -49,7 +49,11 @@ const writtenAuthority = (value: string): string | undefined => {
   }
   const input = value.slice(start, end).replace(/[\r\n\t]/g, '');
 
-  return /^(?:https?:)?[\\/]{2,}([^\\/?#]*)/i.exec(input)?.[1];
+  // Special URLs with a new scheme can introduce an authority even
+  // without two slashes. A same-scheme reference like https:next cannot.
+  const [, scheme, slashes, authority] = /^(https?:)?([\\/]*)([^\\/?#]*)/i.exec(input)!;
+
+  return slashes.length >= 2 || (scheme && scheme.toLowerCase() !== baseProtocol) ? authority : undefined;
 };
 
 const hasPort = (authority?: string): boolean => !!authority && /:\d+$/.test(authority);
@@ -61,8 +65,9 @@ const resolveRelativeRedirect = (location: string, base?: string): string => {
   }
   // A network-path reference (//host/path) supplies its own authority,
   // even if its normalized origin happens to match the original one.
-  const authority = writtenAuthority(location) ??
-    (base && new URL(base).origin === resolved.origin ? writtenAuthority(base) : undefined);
+  const original = base ? new URL(base) : undefined;
+  const authority = writtenAuthority(location, original?.protocol) ??
+    (base && original?.origin === resolved.origin ? writtenAuthority(base) : undefined);
   if (!hasPort(authority)) {
     return resolved.href;
   }

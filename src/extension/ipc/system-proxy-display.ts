@@ -16,11 +16,12 @@ const displayEndpoint = (value?: string | null): string | undefined => {
   return url.protocol + '//' + url.host;
 };
 
-const displayBypass = ({ no_proxy, windowsBypass }: SystemProxyConfig): string | undefined => {
-  // Windows can qualify a host pattern with a scheme. Accept that syntax
+const displayBypass = ({ no_proxy, windowsBypass, kdeBypass }: SystemProxyConfig): string | undefined => {
+  // Windows and KDE can qualify hosts with a scheme. Accept that syntax
   // only on native lists and never disclose userinfo, paths or queries.
   const unsafe = no_proxy?.split(/[,;\s]+/).some((entry) => {
-    if (windowsBypass && /^https?:\/\/(?:[a-z0-9_.*-]+|\[[0-9a-f:.]+\])(?::\d+)?$/i.test(entry)) {
+    if ((windowsBypass || (kdeBypass && !entry.includes('*'))) &&
+        /^https?:\/\/(?:[a-z0-9_.*-]+|\[[0-9a-f:.]+\])(?::\d+)?$/i.test(entry)) {
       return false;
     }
 

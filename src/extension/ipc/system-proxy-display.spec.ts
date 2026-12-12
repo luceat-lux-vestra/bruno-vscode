@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { toSystemProxyDisplay } from './system-proxy-display';
 
 describe('system proxy display payload', () => {
+  it.each(['only', 'exclude'] as const)('shows safe KDE URL entries in %s mode', (kdeBypass) => {
+    const no_proxy = 'https://url.test,internal.test,http://[::1]:8080';
+    expect(toSystemProxyDisplay({ kdeBypass, no_proxy }).no_proxy).toBe(no_proxy);
+    for (const entry of ['user:password@host', 'host/123', 'host?key', 'host#part', 'user%40host']) {
+      expect(toSystemProxyDisplay({ kdeBypass, no_proxy: no_proxy + ',https://' + entry }).no_proxy).toBeUndefined();
+    }
+  });
+
   it('reports automatic discovery separately from a configured PAC URL', () => {
     expect(toSystemProxyDisplay({ autoDetect: true })).toMatchObject({ autoDetect: true, pacConfigured: false });
   });

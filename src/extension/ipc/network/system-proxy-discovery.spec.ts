@@ -181,7 +181,7 @@ describe('Windows bypass provenance', () => {
       await expect(discoverWindowsProxy(fallback)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: undefined
       });
-      expect(fallback).toHaveBeenCalledTimes(3);
+      expect(fallback).toHaveBeenCalledTimes(4);
       const registryLocal = await discoverWindowsProxy(async (command, args) =>
         command === 'netsh' ? 'reset proxy' :
           args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    <local>,allowed.test' : direct);
@@ -192,7 +192,7 @@ describe('Windows bypass provenance', () => {
     }
   });
 
-  it('does not re-read native settings after selecting a registry environment provider', async () => {
+  it('keeps a failed native lookup unverified after selecting a registry environment provider', async () => {
     clearProxyEnvironment();
     try {
       const read = vi.fn<(command: string, args: string[]) => Promise<string | undefined>>()
@@ -274,6 +274,23 @@ describe('confirmed PAC removal', () => {
     const result = await discoverWindowsProxy(read);
     expect(result).toMatchObject({ discoveryError: true, winInetVerified: true });
     expect(result).not.toHaveProperty('confirmedNoProxy');
+  });
+
+  it('rejects WinHTTP if the WinINet PAC reappears during the fallback lookup', async () => {
+    let restored = false;
+    const read = async (command: string) => {
+      if (command === 'netsh') {
+        restored = true;
+
+        return 'set proxy proxy-server="fallback.test:8080"';
+      }
+
+      return restored ? header + '    AutoConfigURL    REG_SZ    https://proxy.test/script' : header;
+    };
+    const provisional = await discoverWindowsProxy(read);
+    expect(provisional).toMatchObject({ winInetVerified: false, discoveryError: true });
+    await expect(confirmSystemProxyReplacement('wininet', provisional, () => discoverWindowsProxy(read)))
+      .resolves.toMatchObject({ pac_url: 'https://proxy.test/script', pacProvider: 'wininet' });
   });
 
   it('uses the recovered WinINet route instead of caching the provisional WinHTTP fallback', async () => {
@@ -396,6 +413,24 @@ describe('confirmed PAC removal', () => {
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => transient, read, async () => null)).resolves.toBeNull();
     const environment = { source: 'environment', http_proxy: 'http://env.test:3128' };
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => environment, read)).resolves.toBe(environment);
+  });
+
+  it.each([
+    '"DESCRIPTION=notes HTTP_PROXY=other.test:3128"',
+    "'DESCRIPTION=notes HTTP_PROXY=other.test:3128'",
+    'DESCRIPTION="notes HTTP_PROXY=other.test:3128"',
+    'DESCRIPTION=notes\\ HTTP_PROXY=other.test:3128',
+    'OTHER_HTTP_PROXY=other.test:3128'
+  ])('ignores proxy-looking text inside a systemd item %s', (extra) => {
+    const line = 'DefaultEnvironment=HTTP_PROXY=proxy.test:8080 ' + extra + ' "NO_PROXY=foo.test bar.test"';
+    expect(parseLinuxFallback(line)).toMatchObject({ http_proxy: 'http://proxy.test:8080', no_proxy: 'foo.test,bar.test' });
+  });
+
+  it('keeps complete quoted systemd assignments across continuations and resets empty directives', () => {
+    const input = 'DefaultEnvironment="HTTP_PROXY=http://a=b@proxy.test:8080" \\\n# ignored\n  HTTPS_PROXY=secure.test:3128';
+    expect(parseLinuxFallback(input)).toMatchObject({ http_proxy: 'http://a=b@proxy.test:8080', https_proxy: 'http://secure.test:3128' });
+    expect(parseLinuxFallback(input + '\nDefaultEnvironment=')).toBeNull();
+    expect(parseLinuxFallback('DefaultEnvironment="DESCRIPTION=notes HTTP_PROXY=other.test:3128')).toBeNull();
   });
 
   it('verifies environment-file and systemd fallback routes without trusting a transient desktop endpoint', async () => {

@@ -17,7 +17,8 @@ describe('request watcher backpressure', () => {
         updates.push(value);
       }
     });
-    const changes = createRequestChanges(read, queue.afterPending);
+    const report = vi.fn();
+    const changes = createRequestChanges(read, queue.afterPending, report);
     try {
       await changes.change('keep.bru');
       await changes.change('delete.bru');
@@ -30,6 +31,7 @@ describe('request watcher backpressure', () => {
       await probe;
       await vi.waitFor(() => expect(updates).toEqual(['latest']));
       expect(read).toHaveBeenCalledTimes(3);
+      expect(report).not.toHaveBeenCalled();
     } finally {
       release();
       changes.dispose();
@@ -50,7 +52,7 @@ describe('request watcher backpressure', () => {
       if (current()) {
         updates.push(snapshot);
       }
-    }, async () => {});
+    }, async () => {}, vi.fn());
     const older = changes.change('request.bru');
     try {
       if (action === 'edit') {
@@ -69,21 +71,42 @@ describe('request watcher backpressure', () => {
     expect(updates).toEqual(action === 'edit' ? ['new'] : []);
   });
 
-  it('bounds repeated saturation and allows a later change to succeed', async () => {
+  it('reports a burst exceeding the path bound once, then processes retained and later edits', async () => {
     const busy = Object.assign(new Error('busy'), { code: 'BRUNO_TIMEOUT_PROBE_BUSY' });
     const read = vi.fn<() => Promise<void>>().mockRejectedValue(busy);
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const changes = createRequestChanges(read, async () => {});
+    const report = vi.fn();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const changes = createRequestChanges(read, () => held, report);
+    try {
+      await Promise.all(Array.from({ length: 40 }, (_, index) => changes.change(index + '.bru')));
+      expect(report).toHaveBeenCalledOnce();
+      read.mockResolvedValue(undefined);
+      release();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(40 + 32));
+      await changes.change('39.bru');
+      expect(read).toHaveBeenCalledTimes(40 + 32 + 1);
+      expect(report).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      changes.dispose();
+    }
+  });
+
+  it('reports repeated saturation and allows a later change to succeed', async () => {
+    const busy = Object.assign(new Error('busy'), { code: 'BRUNO_TIMEOUT_PROBE_BUSY' });
+    const read = vi.fn<() => Promise<void>>().mockRejectedValue(busy);
+    const report = vi.fn();
+    const changes = createRequestChanges(read, async () => {}, report);
     try {
       await changes.change('request.bru');
-      await vi.waitFor(() => expect(log).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(report).toHaveBeenCalledOnce());
       expect(read).toHaveBeenCalledTimes(4);
       read.mockResolvedValue(undefined);
       await changes.change('request.bru');
       expect(read).toHaveBeenCalledTimes(5);
     } finally {
       changes.dispose();
-      log.mockRestore();
     }
   });
 });
