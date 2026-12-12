@@ -9,6 +9,8 @@ import { Readable } from 'stream';
 import axios, { AxiosError } from 'axios';
 import http from 'http';
 import net from 'net';
+import tls from 'tls';
+import type { HttpsProxyAgent } from 'https-proxy-agent';
 import { once } from 'events';
 import type { AddressInfo } from 'net';
 import { SocksClient } from 'socks';
@@ -494,6 +496,35 @@ describe('proxy routing using the shared requests package', () => {
       expect((await resolveProxyUrl(new URL(target), 'system', undefined, system))?.hostname).toBe('proxy.example.com');
     }
     expect(await resolveProxyUrl(new URL('http://10.20.1.2'), 'system', undefined, { ...system, no_proxy: '0x0a.024.0.0/16' })).toBeUndefined();
+  });
+
+  it('does not start CONNECT when TLS preparation consumes the deadline', async () => {
+    const agent = createRequestAgent(new URL('https://target.test'), new URL('http://proxy.test:8080'), {}) as HttpsProxyAgent<string>;
+    const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+    const context = tls.createSecureContext();
+    const construct = vi.spyOn(http, 'ClientRequest').mockImplementation(function () {
+      throw new Error('unexpected CONNECT');
+    } as never);
+    vi.useFakeTimers({ toFake: ['performance'] });
+    const prepare = vi.spyOn(tls, 'createSecureContext').mockImplementation(() => {
+      vi.advanceTimersByTime(101);
+
+      return context;
+    });
+    try {
+      pendingProxyConnections.set(request, {
+        signal: new AbortController().signal, deadline: createRequestDeadline(100), onStart: vi.fn()
+      });
+      const pending = agent.connect(request, { host: 'target.test', port: 443, secureEndpoint: true });
+      await expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(construct).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      prepare.mockRestore();
+      construct.mockRestore();
+      agent.destroy();
+    }
   });
 
   it('stops before SOCKS negotiation if TCP connects after the deadline but before abort', async () => {

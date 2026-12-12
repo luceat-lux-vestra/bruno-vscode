@@ -182,7 +182,9 @@ const responseCompletionTimeouts = new WeakMap<ClientRequest, AxiosError>();
 export const recordResponseCompletion = (request: ClientRequest, deadline?: RequestDeadline): void => {
   // An unlimited exchange stays unlimited until the peer finishes its
   // response. Only cleanup of a remaining upload uses the fallback grace.
-  if (outgoingDeadlines.get(request) === null) outgoingDeadlines.delete(request);
+  if (outgoingDeadlines.get(request) === null) {
+    outgoingDeadlines.delete(request);
+  }
   if (deadline && requestTimeLeft(deadline) <= 0) {
     responseCompletionTimeouts.set(request, requestTimeoutError(deadline.timeout, deadline.policy));
   }
@@ -413,12 +415,18 @@ export const waitForOutgoingRequest = async (
  */
 export const RESPONSE_UPLOAD_GRACE_MS = 5000;
 
+// An authentication retry requires a successful upload. Ordinary responses
+// retain their status and body and record any upload failure in the timeline.
+export const finishResponseUpload = (request: unknown, signal: RequestSignal): Promise<void> => {
+  const grace = request instanceof ClientRequest && !outgoingDeadlines.has(request)
+    ? createRequestDeadline(RESPONSE_UPLOAD_GRACE_MS) : undefined;
+
+  return waitForOutgoingRequest(request, signal, grace);
+};
+
 export const waitForResponseUpload = async (request: unknown, signal: RequestSignal, timeline?: NetworkLogEntry[]): Promise<void> => {
   try {
-    // Use grace only for transports with no recorded timeout policy.
-    const grace = request instanceof ClientRequest && !outgoingDeadlines.has(request)
-      ? createRequestDeadline(RESPONSE_UPLOAD_GRACE_MS) : undefined;
-    await waitForOutgoingRequest(request, signal, grace);
+    await finishResponseUpload(request, signal);
   } catch (error) {
     const failure = error as AxiosError;
     const cancelled = failure?.name === 'AbortError' || failure?.name === 'CanceledError' || failure?.code === AxiosError.ERR_CANCELED;

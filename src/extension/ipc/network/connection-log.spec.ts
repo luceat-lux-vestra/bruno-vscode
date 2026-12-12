@@ -536,6 +536,7 @@ describe('logConnection', () => {
     const stalled = createClientRequest({}, { reusedSocket: true, destroy: vi.fn() });
     const construct = vi.spyOn(http, 'ClientRequest').mockImplementation(function () {
       vi.advanceTimersByTime(101);
+
       return stalled;
     } as never);
     try {

@@ -11,7 +11,8 @@ import tls from 'tls';
 import { format } from 'util';
 import { once } from 'events';
 import { proxyTestTls, destinationTestTls } from './proxy-test-tls.fixture';
-import type { Readable } from 'stream';
+import { PassThrough, type Readable } from 'stream';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import type { NetworkLogEntry } from '@bruno-types';
 import { createAxiosInstance } from './axios-instance';
 import { MAX_TIMER_DELAY_MS, readResponseBody, waitForOutgoingRequest, waitForResponseUpload } from './request-lifecycle';
@@ -238,7 +239,9 @@ describe('axios-instance network log', () => {
       clearTimeout(timer);
       instance.dispose();
       sockets.forEach((socket) => socket.destroy());
-      if (local.listening) await new Promise<void>((resolve) => local.close(() => resolve()));
+      if (local.listening) {
+        await new Promise<void>((resolve) => local.close(() => resolve()));
+      }
     }
   }, 8000);
 
@@ -261,7 +264,9 @@ describe('axios-instance network log', () => {
     } finally {
       instance.dispose();
       local.closeAllConnections?.();
-      if (local.listening) await new Promise<void>((resolve) => local.close(() => resolve()));
+      if (local.listening) {
+        await new Promise<void>((resolve) => local.close(() => resolve()));
+      }
     }
   });
 
@@ -1148,6 +1153,29 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it('enforces the request deadline while a caller-owned proxy agent waits for CONNECT', async () => {
+    const received = vi.fn();
+    const sockets = new Set<net.Socket>();
+    const proxy = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('data', received);
+    });
+    const instance = createAxiosInstance({ proxyMode: 'off' });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const agent = new HttpsProxyAgent('http://127.0.0.1:' + (proxy.address() as net.AddressInfo).port);
+    try {
+      await expect(instance.get('http://target.test', { httpAgent: agent, timeout: 500 }))
+        .rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(received).toHaveBeenCalled();
+    } finally {
+      instance.dispose();
+      agent.destroy();
+      sockets.forEach((socket) => socket.destroy());
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+  });
+
   it('rejects mismatched destination TLS credentials before opening a CONNECT socket', async () => {
     const sockets = new Set<net.Socket>();
     const proxy = net.createServer((socket) => {
@@ -1228,7 +1256,11 @@ describe('axios-instance connection log', () => {
         Promise.all([
           failure,
           peerClosed,
-          connectReceived.then(() => { if (mode === 'cancel') controller.abort(); })
+          connectReceived.then(() => {
+            if (mode === 'cancel') {
+              controller.abort();
+            }
+          })
         ]),
         guard
       ]);
@@ -1284,7 +1316,9 @@ describe('axios-instance connection log', () => {
       controller.abort();
       instance?.dispose();
       sockets.forEach((socket) => socket.destroy());
-      if (proxy.listening) await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      if (proxy.listening) {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      }
     }
   }, 6000);
 
@@ -1340,7 +1374,9 @@ describe('axios-instance connection log', () => {
     } finally {
       instance?.dispose();
       sockets.forEach((socket) => socket.destroy());
-      if (proxy.listening) await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      if (proxy.listening) {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      }
     }
   }, 6000);
 
@@ -1631,6 +1667,32 @@ describe('axios-instance connection log', () => {
     expect(adapter).not.toHaveBeenCalled();
   });
 
+  it('ends a stalled untimed upload after a complete NTLM challenge without retrying', async () => {
+    const body = new PassThrough();
+    const received = vi.fn();
+    const server = http.createServer((_req, res) => {
+      received();
+      res.writeHead(401, { 'WWW-Authenticate': 'NTLM', 'Content-Length': 0 });
+      res.end();
+    });
+    // The fixture must not close the connection while waiting for the upload.
+    server.keepAliveTimeout = 0;
+    const instance = createAxiosInstance({ proxyMode: 'off', ntlmConfig: { username: 'user', password: 'pass' } });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      body.write('incomplete');
+      const pending = instance.post('http://127.0.0.1:' + (server.address() as net.AddressInfo).port, body, { timeout: 0 });
+      await expect(pending).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(received).toHaveBeenCalledOnce();
+    } finally {
+      body.destroy();
+      instance.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 10000);
+
   it('negotiates NTLM after a same-origin redirect before the first challenge', async () => {
     const local = http.createServer((req, res) => {
       if (req.url === '/') {
@@ -1787,7 +1849,9 @@ describe('axios-instance connection log', () => {
     } finally {
       instance.dispose();
       sockets.forEach((socket) => socket.destroy());
-      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     }
   }, 5000);
 

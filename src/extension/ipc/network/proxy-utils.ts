@@ -83,6 +83,7 @@ const environmentBypass = (...values: Array<string | undefined>): string | undef
 
 export const getEnvironmentProxyConfig = (): SystemProxyConfig => {
   const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
+
   return {
     http_proxy: environmentProxy([http_proxy, HTTP_PROXY, all_proxy, ALL_PROXY], 'http'),
     https_proxy: environmentProxy([https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY], 'https'),
@@ -150,6 +151,7 @@ export const refreshSystemProxySnapshot = (): SystemProxyConfig | undefined => {
   const entry = discovery;
   if (entry?.result === result && entry.snapshot) {
     publishSystemProxySnapshot(entry.snapshot);
+
     return undefined;
   }
 
@@ -316,6 +318,7 @@ const resolvePacProxy = async (
       } catch (error) {
         if (isWorkerResourceError(error)) {
           reject(pacWorkerBusyError());
+
           return;
         }
         resolve({ kind: 'resolution-failed' });

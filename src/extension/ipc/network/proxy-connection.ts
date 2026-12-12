@@ -57,7 +57,9 @@ const connectSocks = async (
       : host;
     signal.throwIfAborted();
 
-    if (deadline) remainingRequestTime(deadline);
+    if (deadline) {
+      remainingRequestTime(deadline);
+    }
     const handshakeTimeout = agent.timeout || DEFAULT_SOCKS_TIMEOUT;
     const handshakeStart = monotonicNow();
     socket = net.connect({ ...agent.socketOptions, host: agent.proxy.host, port: agent.proxy.port });
@@ -65,7 +67,9 @@ const connectSocks = async (
     handshakeTimer = setTimeout(() => socket?.destroy(new Error('SOCKS proxy connection timed out')), handshakeTimeout);
     await once(socket, 'connect', { signal });
     signal.throwIfAborted();
-    if (deadline) remainingRequestTime(deadline);
+    if (deadline) {
+      remainingRequestTime(deadline);
+    }
     try {
       await SocksClient.createConnection({
         proxy: agent.proxy,
@@ -147,10 +151,12 @@ const readFinalConnectResponse = async (
       const existingEnd = head.indexOf('\r\n\r\n');
       if (existingEnd >= 0 && existingEnd + 4 <= http.maxHeaderSize) {
         resolve(head);
+
         return;
       }
       if (head.length >= http.maxHeaderSize) {
         reject(Object.assign(new Error('Oversized proxy CONNECT response headers'), { code: 'HPE_HEADER_OVERFLOW' }));
+
         return;
       }
       const buffered = Buffer.allocUnsafe(http.maxHeaderSize);
@@ -176,10 +182,12 @@ const readFinalConnectResponse = async (
           if (end >= 0 && end + 4 <= http.maxHeaderSize) {
             cleanup();
             resolve(buffered.subarray(0, length));
+
             return;
           }
           if (length >= http.maxHeaderSize) {
             fail(Object.assign(new Error('Oversized proxy CONNECT response headers'), { code: 'HPE_HEADER_OVERFLOW' }));
+
             return;
           }
           const available = Math.min(socket.readableLength, http.maxHeaderSize - length);
@@ -188,6 +196,7 @@ const readFinalConnectResponse = async (
             if (socket.destroyed || socket.readableEnded) {
               closed();
             }
+
             return;
           }
           searchFrom = Math.max(0, length - 3);
@@ -232,6 +241,7 @@ const readFinalConnectResponse = async (
     response = { statusCode: Number(status[1]), statusMessage: status[2] || '', headers };
     head = block.subarray(end + 4);
   }
+
   return { response, head };
 };
 
@@ -279,6 +289,10 @@ const connectHttpTunnel = async (
     const initial = await new Promise<{
       response: http.IncomingMessage; socket: net.Socket; head: Buffer;
     }>((resolve, reject) => {
+      signal.throwIfAborted();
+      if (deadline) {
+        remainingRequestTime(deadline);
+      }
       // Direct construction preserves the explicit route even in VS Code.
       connectRequest = new http.ClientRequest({
         protocol: proxy.protocol,
@@ -371,11 +385,17 @@ const connectHttpTunnel = async (
   }
 };
 
+// Only agents configured here observe the request-scoped connection signal.
+const cancellableAgents = new WeakSet<http.Agent>();
+export const supportsProxyCancellation = (agent: http.RequestOptions['agent']): boolean =>
+  typeof agent === 'object' && agent !== null && cancellableAgents.has(agent);
+
 export const enablePendingProxyCancellation = (
   agent: HttpProxyAgent<string> | HttpsProxyAgent<string> | SocksProxyAgent,
   proxy: URL,
   proxyOptions: ProxyConnectionOptions
 ): void => {
+  cancellableAgents.add(agent);
   // The shared agent keeps the pool; only its connection attempts get independent signals.
   if (agent instanceof SocksProxyAgent) {
     agent.connect = (request, options) => {
@@ -400,6 +420,7 @@ export const enablePendingProxyCancellation = (
         ? { ...destinationOptions, servername: '', checkServerIdentity: (_host: string, cert: tls.PeerCertificate) =>
             (destinationOptions.checkServerIdentity || tls.checkServerIdentity)(destination, cert) }
         : destinationOptions;
+
       return connectHttpTunnel(agent, proxy, proxyOptions, request, verify, signal || new AbortController().signal, pending?.deadline);
     };
   } else {

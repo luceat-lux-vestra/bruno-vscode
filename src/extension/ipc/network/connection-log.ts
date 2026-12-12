@@ -1,9 +1,7 @@
 import http from 'http';
 import https from 'https';
 import { CanceledError, type AxiosRequestConfig } from 'axios';
-import { HttpProxyAgent } from 'http-proxy-agent';
-import { HttpsProxyAgent } from 'https-proxy-agent';
-import { SocksProxyAgent } from 'socks-proxy-agent';
+import { supportsProxyCancellation } from './proxy-connection';
 import { createRequestDeadline, observeOutgoingRequest, recordResponseCompletion, recordResponseTeardownTimeout, preserveOutgoingBackpressure, pendingProxyConnections, remainingRequestTime, requestTimeLeft, requestTimeoutError, scheduleRequestDeadline, type RequestDeadline, type TimeoutPolicy } from './request-lifecycle';
 import type { ClientRequest, RequestOptions } from 'http';
 import type { PeerCertificate, TLSSocket } from 'tls';
@@ -197,7 +195,18 @@ const armRequestTimeout = (
     if (pendingConnection && pendingProxyConnections.has(request)) {
       pendingConnection.abort(error);
     } else {
+      // Node defers the destroy error until the agent supplies a socket.
+      // Notify the adapter's timeout listener even if the agent never does.
+      // Avoid emitting a second error if the connection later settles.
+      const awaitingSocket = !request.socket && !request.destroyed;
       request.destroy(error);
+      if (awaitingSocket) {
+        process.nextTick(() => {
+          if (!request.closed && !request.socket) {
+            request.emit('timeout');
+          }
+        });
+      }
     }
   };
   // Construction may have consumed the budget. Deliver the error through
@@ -284,10 +293,8 @@ export const createConnectionLoggingTransport = (options: ConnectionLogOptions) 
         ? { ...sendOptions, _defaultAgent: https.globalAgent } : sendOptions, onResponse)
       : transport.request(sendOptions, onResponse);
     observeOutgoingRequest(request, deadline ?? (options.timeout === 0 ? null : undefined));
-    // Every explicit proxy agent can hold a socket before ClientRequest owns it.
-    const pendingConnection = options.useExplicitAgent && !request.reusedSocket && (
-      sendOptions.agent instanceof HttpProxyAgent || sendOptions.agent instanceof HttpsProxyAgent || sendOptions.agent instanceof SocksProxyAgent
-    ) ? new AbortController() : undefined;
+    const pendingConnection = options.useExplicitAgent && !request.reusedSocket &&
+      supportsProxyCancellation(sendOptions.agent) ? new AbortController() : undefined;
     if (pendingConnection) {
       pendingProxyConnections.set(request, {
         signal: pendingConnection.signal,

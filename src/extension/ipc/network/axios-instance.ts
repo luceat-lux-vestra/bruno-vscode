@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, waitForOutgoingRequest, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getRequestDeadlineFailure, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -589,7 +589,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
             throw failure || challenge.error;
           }
           await readResponseBody(challenge.stream, challenge.response.request, config.signal, false);
-          await waitForOutgoingRequest(challenge.response.request, config.signal);
+          await finishResponseUpload(challenge.response.request, config.signal);
         } finally {
           challenge.stream.off('error', challenge.observeError);
           challenge.response.data = challenge.stream;
@@ -665,7 +665,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
             challenge.stream.once('close', () => challenge.stream.off('error', challenge.observeError));
             challenge.stream.destroy();
             const request = challenge.response.request as http.ClientRequest | undefined;
-            if (request && !request.destroyed) request.destroy();
+            if (request && !request.destroyed) {
+              request.destroy();
+            }
           } else {
             challenge.stream.off('error', challenge.observeError);
           }
