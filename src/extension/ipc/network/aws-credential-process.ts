@@ -1,5 +1,5 @@
 import childProcess from 'child_process';
-import { join } from 'path';
+import { isAbsolute, join } from 'path';
 import type { AwsV4Config } from './awsv4auth-helper';
 
 type ProfileCredentials = Pick<AwsV4Config, 'accessKeyId' | 'secretAccessKey' | 'sessionToken'>;
@@ -13,12 +13,33 @@ const TASKKILL_TIMEOUT_MS = 5000;
 
 const workerFailure = () => Object.assign(new Error('AWS profile worker failed'), { code: 'EAWSPROFILE' });
 
+const activeWorkers = new Set<() => void>();
+let acceptingLookups = true;
+
+export const activateAwsProfileWorkers = (): void => {
+  acceptingLookups = true;
+};
+
+export const disposeAwsProfileWorkers = (): void => {
+  acceptingLookups = false;
+  for (const stop of activeWorkers) {
+    stop();
+  }
+};
+
 export const lookupAwsProfile = (
   options: { profile: string; ignoreCache: true }, onTimeout: () => void
 ): Promise<ProfileCredentials> =>
   new Promise((resolve, reject) => {
     const expiresAt = performance.now() + PROFILE_TIMEOUT_MS;
     const windows = process.platform === 'win32';
+    const systemRoot = process.env.SystemRoot;
+    // Never start a worker if its process tree cannot be stopped safely.
+    if (!acceptingLookups || (windows && (!systemRoot || !isAbsolute(systemRoot)))) {
+      reject(workerFailure());
+
+      return;
+    }
     let child: childProcess.ChildProcess;
     try {
       child = childProcess.fork(join(__dirname, 'aws-profile.js'), [], {
@@ -44,8 +65,8 @@ export const lookupAwsProfile = (
       }
       // The SDK runs inside the process we own, so a shell exiting before
       // its helper does not make us lose the root of the lookup.
-      if (windows && process.env.SystemRoot) {
-        const taskkill = join(process.env.SystemRoot, 'System32', 'taskkill.exe');
+      if (windows && systemRoot) {
+        const taskkill = join(systemRoot, 'System32', 'taskkill.exe');
         stopping = new Promise<void>((done) => {
           const finish = (error: unknown) => {
             // Retry a failed tree stop once, after the same cleanup interval.
@@ -71,6 +92,18 @@ export const lookupAwsProfile = (
         }
       }
     };
+    let stopRequested = false;
+    const requestStop = () => {
+      if (!stopRequested) {
+        stopRequested = true;
+        stop(true);
+      }
+    };
+    const dispose = () => {
+      failed = true;
+      requestStop();
+    };
+    activeWorkers.add(dispose);
     let timedOut = false;
     const expire = () => {
       if (!timedOut) {
@@ -81,7 +114,7 @@ export const lookupAwsProfile = (
     };
     const timer = setTimeout(() => {
       expire();
-      stop(true);
+      requestStop();
     }, Math.max(0, Math.ceil(expiresAt - performance.now())));
     child.once('message', (result: ProfileCredentials | 'provider-error') => { credentials = result; });
     child.on('error', () => { failed = true; });
@@ -93,6 +126,7 @@ export const lookupAwsProfile = (
       clearTimeout(retry);
       clearTimeout(timer);
       await stopping;
+      activeWorkers.delete(dispose);
       if (failed || code !== 0 || !credentials) {
         reject(workerFailure());
       } else if (credentials === 'provider-error') {
@@ -105,6 +139,6 @@ export const lookupAwsProfile = (
       child.send(options);
     } catch {
       failed = true;
-      stop(true);
+      requestStop();
     }
   });

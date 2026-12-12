@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { resolveAwsV4Credentials } from './awsv4auth-helper';
+import { activateAwsProfileWorkers, disposeAwsProfileWorkers } from './aws-credential-process';
 
 const timeoutError = { code: 'ETIMEDOUT', message: 'AWS profile lookup timed out' };
 
@@ -40,6 +41,82 @@ const helperStopped = async (pid: number) => {
 };
 
 describe('AWS credential_process', () => {
+  it('rejects Windows lookup before forking when SystemRoot is missing', async () => {
+    const fork = vi.spyOn(childProcess, 'fork');
+    vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }));
+    vi.stubEnv('SystemRoot', undefined);
+    try {
+      await expect(resolveAwsV4Credentials({ awsv4config: { profileName: 'no-root' } }))
+        .rejects.toMatchObject({ code: 'EAWSPROFILE' });
+      expect(fork).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      fork.mockRestore();
+    }
+  });
+
+  it('stops active workers once at deactivation and rejects new lookups until activation', async () => {
+    const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, send: vi.fn() });
+    const fork = vi.spyOn(childProcess, 'fork').mockReturnValue(child as unknown as childProcess.ChildProcess);
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }));
+    try {
+      const pending = expect(resolveAwsV4Credentials({ awsv4config: { profileName: 'shutdown' } }))
+        .rejects.toMatchObject({ code: 'EAWSPROFILE' });
+      disposeAwsProfileWorkers();
+      disposeAwsProfileWorkers();
+      expect(kill).toHaveBeenCalledExactlyOnceWith(-123, 'SIGKILL');
+      await expect(resolveAwsV4Credentials({ awsv4config: { profileName: 'after-shutdown' } }))
+        .rejects.toMatchObject({ code: 'EAWSPROFILE' });
+      expect(fork).toHaveBeenCalledOnce();
+      child.emit('close', 1);
+      await pending;
+    } finally {
+      child.emit('close', 1);
+      activateAwsProfileWorkers();
+      vi.unstubAllGlobals();
+      kill.mockRestore();
+      fork.mockRestore();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('stops a live credential command when the worker loses IPC', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-aws-disconnect-'));
+    const config = join(directory, 'config');
+    const helper = join(directory, 'helper.cjs');
+    const marker = join(directory, 'started');
+    let worker: childProcess.ChildProcess | undefined;
+    try {
+      await writeFile(config, '[profile disconnect]\ncredential_process = "' + process.execPath + '" "' + helper + '"\n');
+      await writeFile(helper, [
+        'require("fs").writeFileSync(' + JSON.stringify(marker) + ', String(process.pid));',
+        'setTimeout(() => process.exit(1), 10000);'
+      ].join('\n'));
+      worker = childProcess.fork(join(__dirname, 'aws-profile.js'), [], {
+        detached: true, execArgv: [],
+        env: { ...process.env, AWS_CONFIG_FILE: config, AWS_SHARED_CREDENTIALS_FILE: join(directory, 'credentials') },
+        stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+      });
+      const closed = new Promise<void>((resolve) => worker!.once('close', () => resolve()));
+      worker.send({ profile: 'disconnect', ignoreCache: true });
+      const pid = await vi.waitFor(async () => {
+        const value = Number(await readFile(marker, 'utf8'));
+        expect(value).toBeGreaterThan(0);
+
+        return value;
+      }, { timeout: 3000 });
+      worker.disconnect();
+      await vi.waitFor(async () => expect(await helperStopped(pid)).toBe(true), { timeout: 3000 });
+      await closed;
+    } finally {
+      if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
+        try { process.kill(-worker.pid, 'SIGKILL'); } catch { /* already stopped */ }
+      }
+      await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }, 10000);
+
   it('reloads a static profile with the public SDK without changing another profile', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-aws-'));
     const file = join(directory, 'credentials');
