@@ -29,6 +29,8 @@ export interface SystemProxyConfig {
   pacProvider?: PacProvider;
   discoveryError?: boolean;
   winInetVerified?: boolean;
+  winHttpVerified?: boolean;
+  confirmedNoProxy?: boolean;
   windowsAutoDetect?: boolean;
 }
 
@@ -134,7 +136,7 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
           windowsBypass: environment.no_proxy ? undefined : system.windowsBypass
         };
         // An environment-only fallback is retryable, even without a known PAC.
-        entry.expiresAt = system.discoveryError || system.source === 'environment' ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
+        entry.expiresAt = system.discoveryError || (system.source === 'environment' && !system.confirmedNoProxy) ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
         entry.snapshot = snapshot;
         knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
         publishSystemProxySnapshot(snapshot);
@@ -430,6 +432,9 @@ export const resolveProxyRoute = async (
     // A failed registry read can hide an AutoConfigURL even on first use.
     // Neither a WinHTTP result nor a bypass can establish its absence.
     throw Object.assign(new Error('WinINet proxy discovery failed, retry the request'), { code: 'EAGAIN' });
+  }
+  if (mode === 'system' && system?.winHttpVerified === false) {
+    throw Object.assign(new Error('WinHTTP proxy discovery failed, retry the request'), { code: 'EAGAIN' });
   }
   if (mode === 'system' && system?.pac_url) {
     const proxy = await resolvePacProxy(target, system.pac_url, tlsOptions, signal, deadline);

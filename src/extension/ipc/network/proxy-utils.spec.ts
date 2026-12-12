@@ -344,6 +344,12 @@ describe('proxy routing using the shared requests package', () => {
       .resolves.toEqual({ kind: 'vscode-managed' });
   });
 
+  it('rejects an unverified WinHTTP discovery before considering bypass or host fallback', async () => {
+    await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, {
+      winInetVerified: true, winHttpVerified: false, discoveryError: true, no_proxy: '*'
+    })).rejects.toMatchObject({ code: 'EAGAIN' });
+  });
+
   it('rejects an unverified WinINet discovery before considering bypass or the host fallback', async () => {
     const target = new URL('http://internal.test');
     for (const no_proxy of [null, '*']) {

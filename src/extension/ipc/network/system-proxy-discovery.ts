@@ -33,16 +33,26 @@ const registryScopes = {
 // A missing policy is normal; reg.exe uses the same exit code for missing
 // values and other lookup failures. Read the policy with the Windows registry
 // API so an access failure cannot silently select the inactive user settings.
-const readWindowsScope = async (read: ReadSetting): Promise<keyof typeof registryScopes | undefined> => {
+type WindowsScope = { scope: keyof typeof registryScopes; autoDetect: boolean };
+const readWindowsScope = async (read: ReadSetting): Promise<WindowsScope | undefined> => {
+  // Read the effective policy and the connection flags from its matching hive.
+  // A missing blob is allowed (the root AutoDetect value is checked separately).
   const script = "$ErrorActionPreference = 'Stop'; " +
+    "$scope = 'user'; " +
     "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'); " +
-    "if ($null -eq $key) { 'user' } else { try { " +
-    "$value = $key.GetValue('ProxySettingsPerUser'); " +
-    "if ($null -eq $value -or $value -eq 1) { 'user' } elseif ($value -eq 0) { 'machine' } " +
-    "} finally { $key.Dispose() } }";
-  const scope = (await read('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]))?.trim();
+    "if ($null -ne $key) { try { $value = $key.GetValue('ProxySettingsPerUser'); " +
+    "if ($value -eq 0 -and $null -ne $value) { $scope = 'machine' } elseif ($null -ne $value -and $value -ne 1) { throw 'Unknown proxy policy' } " +
+    "} finally { $key.Dispose() } }; " +
+    "$hive = if ($scope -eq 'machine') { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }; " +
+    "$connection = $hive.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections'); " +
+    "$auto = 0; if ($null -ne $connection) { try { $blob = $connection.GetValue('DefaultConnectionSettings'); " +
+    "if ($null -ne $blob) { if ($blob -isnot [byte[]] -or $blob.Length -lt 12) { throw 'Invalid proxy connection flags' }; " +
+    "if (([BitConverter]::ToUInt32($blob, 8) -band 8) -ne 0) { $auto = 1 } } } finally { $connection.Dispose() } }; " +
+    "'{0}:{1}' -f $scope, $auto";
+  const token = (await read('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]))?.trim();
+  const match = token?.match(/^(user|machine):([01])$/);
 
-  return scope === 'user' || scope === 'machine' ? scope : undefined;
+  return match ? { scope: match[1] as keyof typeof registryScopes, autoDetect: match[2] === '1' } : undefined;
 };
 const registryValue = (output: string, name: string): string | undefined => {
   const pattern = new RegExp('^[ \\t]*' + name + '[ \\t]+REG_\\w+(?:[ \\t]+([^\\r\\n]*))?$', 'i');
@@ -106,18 +116,19 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
       return { provider: 'wininet', config: { ...config, pac_url: pac || null } };
     }
   }
-  const winHttp = await read('netsh', ['winhttp', 'show', 'proxy']);
-  const direct = winHttp?.split(/\r?\n/).some((line) => /^Direct access \(no proxy server\)\.?$/i.test(line.trim()));
-  if (winHttp && !direct) {
-    const server = winHttp.match(/^[ \t]*Proxy Server\(s\)[ \t]*:[ \t]*([^\r\n]+)/im)?.[1]?.trim();
-    if (server) {
-      const bypass = winHttp.match(/^[ \t]*Bypass List[ \t]*:[ \t]*([^\r\n]+)/im)?.[1]?.trim();
-
-      return { provider: 'winhttp', config: nativeProxyConfig(server, bypass) };
-    }
+  // dump emits replayable command syntax, unlike localized show labels.
+  // Interpret only a complete, recognized proxy command; never execute it.
+  const dump = await read('netsh', ['winhttp', 'dump']);
+  const commands = dump?.split(/\r?\n/).map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#') && !/^(?:pushd winhttp|popd)$/i.test(line)) || [];
+  const command = commands.at(-1);
+  const direct = commands.length === 1 && /^reset proxy$/i.test(command || '');
+  const proxy = command?.match(/^set proxy\s+(?:proxy-server\s*=\s*)?(?:"([^"]+)"|([^\s"]+))(?:\s+(?:bypass-list\s*=\s*)?(?:"([^"]*)"|([^\s"]+)))?$/i);
+  if (proxy && commands.slice(0, -1).every((line) => /^reset proxy$/i.test(line))) {
+    return { provider: 'winhttp', config: nativeProxyConfig(proxy[1] || proxy[2], proxy[3] ?? proxy[4]) };
   }
-  // netsh localizes its output. A successful command with an unknown
-  // format cannot confirm direct mode. Keep the normal fallback visible.
+  // Unknown or failed reads cannot establish direct access. The router
+  // will fail visibly rather than use an unrelated host-managed route.
   const winHttpFailed = !direct;
   const environmentProviders: Array<[WindowsProxyProvider, string]> = [
     ['machine-environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'],
@@ -151,28 +162,28 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
   if (!scope) {
     return { ...environment, source: 'environment', discoveryError: true, winInetVerified: false };
   }
-  const location = registryScopes[scope];
+  const location = registryScopes[scope.scope];
   const registry = await read('reg', ['query', location.path]);
   const confirmedScope = await readWindowsScope(read);
-  if (scope !== confirmedScope) {
+  if (!confirmedScope || scope.scope !== confirmedScope.scope || scope.autoDetect !== confirmedScope.autoDetect) {
     return { ...environment, source: 'environment', discoveryError: true, winInetVerified: false };
   }
   const validRegistry = registry && registry.split(/\r?\n/).some((line) => line.trim().toLowerCase() === location.header.toLowerCase());
-  if (validRegistry && /^(?:0x0*1|1)$/i.test(registryValue(registry, 'AutoDetect') || '')) {
+  if (validRegistry && (scope.autoDetect || /^(?:0x0*1|1)$/i.test(registryValue(registry, 'AutoDetect') || ''))) {
     // Only the host can preserve WPAD precedence and the explicit PAC
     // fallback when both are enabled. Retain the configured PAC for display
     // and policy tracking, but do not evaluate it ahead of auto-detection.
     const pac = registryValue(registry, 'AutoConfigURL');
-    return { source: 'windows-system', windowsAutoDetect: true, discoveryError: true, winInetVerified: false,
+    return { source: 'windows-system', windowsAutoDetect: true, winInetVerified: true,
       ...(pac && { pac_url: pac, pacProvider: 'wininet' as const }) };
   }
   const { provider, config, winHttpFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   // WinHTTP failures affect display and cache freshness, but a valid
   // WinINet read still proves removal of its AutoConfigURL.
   const status = !validRegistry ? { discoveryError: true, winInetVerified: false }
-    : winHttpFailed ? { discoveryError: true, winInetVerified: true } : {};
+    : winHttpFailed ? { discoveryError: true, winInetVerified: true, winHttpVerified: false } : {};
   if (!config) {
-    return { ...environment, ...status, source: 'environment' };
+    return { ...environment, ...status, source: 'environment', ...(validRegistry && !winHttpFailed && { confirmedNoProxy: true }) };
   }
   const native = provider === 'wininet' || provider === 'winhttp';
 
@@ -388,6 +399,10 @@ export const confirmSystemProxyReplacement = async (
     if (!manual.every((value, index) => typeof value === 'string' && value === confirmed[index]) ||
         await readKdeReplacementMode(read) !== '1') {
       return null;
+    }
+    const finalGnome = await readGnomeReplacement(read, true);
+    if (!finalGnome || finalGnome.source) {
+      return finalGnome;
     }
     const [http, https, bypass] = manual;
 

@@ -5,7 +5,7 @@ import { confirmSystemProxyReplacement, discoverWindowsProxy as discoverNativeWi
 // Existing provider tests assume the default per-user policy. Keep their
 // registry/netsh mocks focused on discovery, and exercise policy separately.
 const discoverWindowsProxy = (read: NonNullable<Parameters<typeof discoverNativeWindowsProxy>[0]>) =>
-  discoverNativeWindowsProxy((command, args) => command === 'powershell.exe' ? Promise.resolve('user') : read(command, args));
+  discoverNativeWindowsProxy((command, args) => command === 'powershell.exe' ? Promise.resolve('user:0') : read(command, args));
 
 describe('system proxy discovery environment boundary', () => {
   it('keeps macOS fallback endpoints while distinguishing a failed scutil lookup from no PAC', async () => {
@@ -53,7 +53,7 @@ describe('Windows effective policy scope', () => {
     try {
       const read = vi.fn(async (command: string, args: string[]) => {
         if (command === 'powershell.exe') {
-          return 'machine';
+          return 'machine:0';
         }
         if (args[1].startsWith('HKLM')) {
           return machineHeader + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    machine.test:3128';
@@ -75,14 +75,14 @@ describe('Windows effective policy scope', () => {
     const unknown = vi.fn(async () => undefined);
     await expect(discoverNativeWindowsProxy(unknown)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
     expect(unknown).toHaveBeenCalledOnce();
-    const changed = vi.fn().mockResolvedValueOnce('machine').mockResolvedValueOnce(machineHeader).mockResolvedValueOnce('user');
+    const changed = vi.fn().mockResolvedValueOnce('machine:0').mockResolvedValueOnce(machineHeader).mockResolvedValueOnce('user:0');
     await expect(discoverNativeWindowsProxy(changed)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
     expect(changed).toHaveBeenCalledTimes(3);
   });
 
   it('does not accept a user registry header for machine scope', async () => {
-    const read = async (command: string) => command === 'powershell.exe' ? 'machine' :
-      command === 'netsh' ? 'Direct access (no proxy server)' : header;
+    const read = async (command: string) => command === 'powershell.exe' ? 'machine:0' :
+      command === 'netsh' ? 'reset proxy' : header;
     await expect(discoverNativeWindowsProxy(read)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
   });
 });
@@ -112,7 +112,7 @@ describe('Windows bypass provenance', () => {
       const failed = await discover();
       expect(failed).toMatchObject({ source: 'environment', discoveryError: true });
       await expect(confirmSystemProxyReplacement('wininet', failed, vi.fn())).resolves.toBe(failed);
-      expect(await discover('Direct access (no proxy server)')).not.toHaveProperty('discoveryError');
+      expect(await discover('reset proxy')).not.toHaveProperty('discoveryError');
       const fallback = await discoverWindowsProxy(async (command, args) =>
         command === 'netsh' ? undefined : args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080' : header);
       expect(fallback).toMatchObject({ http_proxy: 'http://proxy:8080', discoveryError: true });
@@ -140,20 +140,20 @@ describe('Windows bypass provenance', () => {
     try {
       const direct = header + '    ProxyEnable    REG_DWORD    0x0';
       const read = vi.fn(async (command: string) => command === 'reg' ? direct :
-        '    Proxy Server(s) : proxy:8080\n    Bypass List : printer*');
+        'set proxy proxy-server="proxy:8080" bypass-list="printer*"');
       await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: 'winhttp'
       });
       await expect(discoverWindowsProxy(async () => undefined)).resolves.toMatchObject({ source: 'environment', discoveryError: true, winInetVerified: false });
       const fallback = vi.fn(async (command: string, args: string[]) =>
-        command === 'netsh' ? 'Direct access (no proxy server)' :
+        command === 'netsh' ? 'reset proxy' :
         args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    printer*' : direct);
       await expect(discoverWindowsProxy(fallback)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: undefined
       });
       expect(fallback).toHaveBeenCalledTimes(3);
       const registryLocal = await discoverWindowsProxy(async (command, args) =>
-        command === 'netsh' ? 'Direct access (no proxy server)' :
+        command === 'netsh' ? 'reset proxy' :
           args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    <local>,allowed.test' : direct);
       expect(matchesSystemBypass(new URL('http://printer/'), registryLocal.no_proxy, registryLocal.windowsBypass)).toBe(false);
       expect(matchesSystemBypass(new URL('http://allowed.test/'), registryLocal.no_proxy, registryLocal.windowsBypass)).toBe(true);
@@ -167,7 +167,7 @@ describe('Windows bypass provenance', () => {
     try {
       const read = vi.fn<(command: string, args: string[]) => Promise<string | undefined>>()
         .mockResolvedValueOnce(undefined)
-        .mockResolvedValueOnce('Direct access (no proxy server)')
+        .mockResolvedValueOnce('reset proxy')
         .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce('    HTTPS_PROXY    REG_SZ    secure:8443\n    NO_PROXY    REG_SZ    printer*')
         .mockResolvedValue('    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    secure:8443\n    ProxyOverride    REG_SZ    printer*');
@@ -199,21 +199,43 @@ describe('Windows bypass provenance', () => {
 describe('confirmed PAC removal', () => {
   const candidate = { source: 'environment' };
 
-  it('does not confirm PAC removal from a WinHTTP fallback while auto-detection is enabled', async () => {
+  it('confirms the transition from explicit PAC to verified WPAD', async () => {
     const registry = header + '    AutoDetect    REG_DWORD    0x1';
-    const read = vi.fn(async (command: string) => command === 'reg' ? registry : 'Direct access (no proxy server).');
+    const read = vi.fn(async (command: string) => command === 'reg' ? registry : 'reset proxy');
     const discover = () => discoverWindowsProxy(read);
     const automatic = await discover();
-    expect(automatic).toMatchObject({ discoveryError: true, winInetVerified: false });
-    await expect(confirmSystemProxyReplacement('wininet', automatic, discover)).resolves.toBeNull();
+    expect(automatic).toMatchObject({ windowsAutoDetect: true, winInetVerified: true });
+    await expect(confirmSystemProxyReplacement('wininet', automatic, discover)).resolves.toBe(automatic);
     const explicit = await discoverWindowsProxy(async () => registry + '\n    AutoConfigURL    REG_SZ    https://pac.test/proxy.pac');
     expect(explicit).toMatchObject({ pac_url: 'https://pac.test/proxy.pac', pacProvider: 'wininet',
-      windowsAutoDetect: true, discoveryError: true, winInetVerified: false });
+      windowsAutoDetect: true, winInetVerified: true });
+  });
+
+  it('recognizes effective connection auto-detect when the root value is missing', async () => {
+    const native = header + '    AutoConfigURL    REG_SZ    https://pac.test/proxy.pac';
+    const read = vi.fn(async (command: string) => command === 'powershell.exe' ? 'user:1' : native);
+    await expect(discoverNativeWindowsProxy(read)).resolves.toMatchObject({
+      windowsAutoDetect: true, winInetVerified: true, pac_url: 'https://pac.test/proxy.pac'
+    });
+  });
+
+  it('accepts locale-independent WinHTTP dump syntax and caches verified absence', async () => {
+    clearProxyEnvironment();
+    try {
+      const discover = (output: string) => discoverWindowsProxy(async (command) => command === 'reg' ? header : output);
+      await expect(discover('# Konfiguration\r\npushd winhttp\r\nset proxy proxy-server="proxy.test:3128" bypass-list="<local>;printer*"\r\npopd'))
+        .resolves.toMatchObject({ http_proxy: 'http://proxy.test:3128', no_proxy: '<local>,printer*', windowsBypass: 'winhttp' });
+      await expect(discover('# 설정\r\npushd winhttp\r\nreset proxy\r\npopd'))
+        .resolves.toMatchObject({ confirmedNoProxy: true, source: 'environment' });
+      await expect(discover('unknown')).resolves.toMatchObject({ winHttpVerified: false, discoveryError: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('uses the recovered WinINet route instead of caching the provisional WinHTTP fallback', async () => {
     const registry = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    recovered.test:8080';
-    const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('Proxy Server(s) : fallback.test:8080')
+    const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('set proxy proxy-server="fallback.test:8080"')
       .mockResolvedValueOnce(registry);
     clearProxyEnvironment();
     try {
@@ -222,7 +244,7 @@ describe('confirmed PAC removal', () => {
       const current = await confirmSystemProxyReplacement('wininet', provisional, () => discoverWindowsProxy(read));
       expect(current).toMatchObject({ http_proxy: 'http://recovered.test:8080', windowsBypass: 'wininet' });
       expect(current).not.toHaveProperty('discoveryError');
-      const direct = await discoverWindowsProxy(async (command) => command === 'reg' ? header : 'Direct access (no proxy server).');
+      const direct = await discoverWindowsProxy(async (command) => command === 'reg' ? header : 'reset proxy');
       expect(direct).not.toHaveProperty('discoveryError');
       await expect(confirmSystemProxyReplacement('wininet', provisional, () => discoverWindowsProxy(async () => 'invalid')))
         .resolves.toBeNull();
@@ -424,6 +446,23 @@ describe('confirmed PAC removal', () => {
       }
 
       return args.at(-1) === key && checks > 1 ? 'new.test:3128' : 'old.test:3128';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+  });
+
+  it('rechecks GNOME after the final KDE read before accepting the route', async () => {
+    let kdeReads = 0;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        return args[2] === 'mode' ? (kdeReads >= 2 ? "'auto'" : "'none'") : "'https://new.test/pac'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        kdeReads++;
+
+        return '1';
+      }
+
+      return 'proxy.test 3128';
     };
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
   });
