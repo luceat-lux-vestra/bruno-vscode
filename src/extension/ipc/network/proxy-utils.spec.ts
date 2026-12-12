@@ -294,6 +294,18 @@ describe('system proxy discovery', () => {
   });
 
 
+  it('does not apply native <local> to an environment override', async () => {
+    try {
+      vi.stubEnv('http_proxy', 'http://proxy.test:8080');
+      vi.stubEnv('no_proxy', '<LOCAL>,allowed.test');
+      const snapshot = await getSystemProxyConfig();
+      expect((await resolveProxyRoute(new URL('http://printer'), 'system', undefined, snapshot)).kind).toBe('proxy');
+      expect((await resolveProxyRoute(new URL('http://allowed.test'), 'system', undefined, snapshot)).kind).toBe('direct');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('uses the current discovery when a superseded lookup finds a PAC', async () => {
     const discover = vi.mocked(discoverSystemProxy);
     try {
@@ -324,6 +336,12 @@ describe('proxy routing using the shared requests package', () => {
     expect((await route(8080, ':8080')).kind).toBe('direct');
     expect((await route(8000, ':8080')).kind).toBe('proxy');
     expect((await route(8000, '')).kind).toBe('direct');
+  });
+
+  it('delegates WPAD to the host before considering static Windows bypass rules', async () => {
+    const automatic = { windowsAutoDetect: true, winInetVerified: false, no_proxy: '*' };
+    await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, automatic))
+      .resolves.toEqual({ kind: 'vscode-managed' });
   });
 
   it('rejects an unverified WinINet discovery before considering bypass or the host fallback', async () => {
@@ -609,6 +627,30 @@ describe('proxy routing using the shared requests package', () => {
       prepare.mockRestore();
       construct.mockRestore();
       agent.destroy();
+    }
+  });
+
+  it('keeps separate Set-Cookie headers after an informational CONNECT response', async () => {
+    const proxy = http.createServer();
+    proxy.on('connect', (_request, socket) => socket.end([
+      'HTTP/1.1 103 Early Hints', '', 'HTTP/1.1 407 Proxy Authentication Required',
+      'Set-Cookie: first=1', 'set-cookie: second=2', '', ''
+    ].join('\r\n')));
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const target = new URL('https://target.test');
+    const url = new URL('http://127.0.0.1:' + (proxy.address() as AddressInfo).port);
+    const agent = createRequestAgent(target, url, {}) as HttpsProxyAgent<string>;
+    try {
+      const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+      const observed = vi.fn();
+      agent.once('proxyConnect', observed);
+      await expect(agent.connect(request, { host: target.hostname, port: 443, secureEndpoint: true }))
+        .rejects.toMatchObject({ code: 'EPROXYCONNECT', status: 407 });
+      expect(observed.mock.calls[0][0].headers['set-cookie']).toEqual(['first=1', 'second=2']);
+    } finally {
+      agent.destroy();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
     }
   });
 
@@ -985,6 +1027,27 @@ describe('proxy routing using the shared requests package', () => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 10000);
+
+  it('keeps PAC evaluation memory failures retryable without evicting the initialized script', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-memory-'));
+    try {
+      const file = join(directory, 'proxy.pac');
+      await writeFile(file, [
+        'function FindProxyForURL(url, host) {',
+        '  if (host === "retry.test") { return "PROXY proxy.example.com:8080"; }',
+        '  var error = new Error("out of memory"); error.name = "InternalError"; throw error;',
+        '}'
+      ].join('\n'));
+      const system = { pac_url: pathToFileURL(file).href };
+      await expect(resolveProxyRoute(new URL('http://memory.test'), 'system', undefined, system))
+        .rejects.toMatchObject({ code: 'EBUSY' });
+      await rm(file);
+      await expect(resolveProxyRoute(new URL('http://retry.test'), 'system', undefined, system))
+        .resolves.toMatchObject({ kind: 'proxy' });
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
 
   it('does not select DIRECT when worker creation fails from resource exhaustion', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-worker-startup-'));

@@ -129,6 +129,12 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
   };
   const registry = await read('reg', ['query', registryPath]);
   const validRegistry = registry && registry.split(/\r?\n/).some((line) => registryHeader.test(line.trim()));
+  if (validRegistry && /^(?:0x0*1|1)$/i.test(registryValue(registry, 'AutoDetect') || '') &&
+      !registryValue(registry, 'AutoConfigURL')) {
+    // netsh reports static settings, not the per-URL result of WPAD.
+    // Leave auto-discovery to the host and retain any previously known PAC.
+    return { source: 'windows-system', windowsAutoDetect: true, discoveryError: true, winInetVerified: false };
+  }
   const { provider, config, winHttpFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   // WinHTTP failures affect display and cache freshness, but a valid
   // WinINet read still proves removal of its AutoConfigURL.

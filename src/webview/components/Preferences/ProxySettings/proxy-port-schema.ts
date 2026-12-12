@@ -8,7 +8,15 @@ export const proxyPortSchema = Yup.number()
   .integer()
   .typeError('Specify port between 1 and 65535')
   .nullable()
-  .transform((value, originalValue) => originalValue === '' || originalValue === null ? null : value);
+  .transform((value, originalValue) => {
+    if (originalValue === '' || originalValue === null) {
+      return null;
+    }
+
+    // Configuration saves the original input, so accept the same decimal
+    // strings as the transport even when Yup could coerce other formats.
+    return typeof originalValue === 'string' && !/^\d+$/.test(originalValue) ? NaN : value;
+  });
 
 /** Inactive manual fields cannot prevent saving Off/System mode. */
 export const normalizeInactiveProxyPort = <T extends { disabled?: boolean; inherit?: boolean; config?: { port?: unknown } }>(

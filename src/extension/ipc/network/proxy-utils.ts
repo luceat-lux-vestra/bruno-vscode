@@ -29,6 +29,7 @@ export interface SystemProxyConfig {
   pacProvider?: PacProvider;
   discoveryError?: boolean;
   winInetVerified?: boolean;
+  windowsAutoDetect?: boolean;
 }
 
 type SharedAgents = { httpAgent?: http.Agent; httpsAgent?: http.Agent };
@@ -126,7 +127,10 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
           ...system,
           http_proxy: environment.http_proxy || system.http_proxy,
           https_proxy: environment.https_proxy || system.https_proxy,
-          no_proxy: environment.no_proxy || system.no_proxy?.trim(),
+          // The WinINet <local> token has no special meaning in NO_PROXY.
+          no_proxy: environment.no_proxy
+            ? environment.no_proxy.split(',').filter((entry) => entry.toLowerCase() !== '<local>').join(',')
+            : system.no_proxy?.trim(),
           windowsBypass: environment.no_proxy ? undefined : system.windowsBypass
         };
         // An environment-only fallback is retryable, even without a known PAC.
@@ -285,7 +289,7 @@ const pacWorkerBusyError = (): Error => Object.assign(new Error('PAC evaluator i
 type PacWorkerResult =
   | { kind: 'directive'; directive: string | null }
   | { kind: 'initialization-failed'; code?: string }
-  | { kind: 'resolution-failed' };
+  | { kind: 'resolution-failed'; code?: string };
 
 /** PAC uses Bruno's public resolver, but runs in a request-owned worker. */
 const resolvePacProxy = async (
@@ -335,15 +339,13 @@ const resolvePacProxy = async (
       worker.once('message', (message: PacWorkerResult) => {
         // A reported initialization failure is independent of caller cancellation
         // during cleanup; only the exact failed cache entry may be evicted.
-        if (message.kind === 'initialization-failed') {
-          if (isPacResourceError(message)) {
-            reject(pacWorkerBusyError());
+        if (message.kind !== 'directive' && isPacResourceError(message)) {
+          reject(pacWorkerBusyError());
 
-            return;
-          }
-          if (scriptEntry) {
-            invalidatePacScript(scriptEntry);
-          }
+          return;
+        }
+        if (message.kind === 'initialization-failed' && scriptEntry) {
+          invalidatePacScript(scriptEntry);
         }
         resolve(message);
       });
@@ -418,6 +420,11 @@ export const resolveProxyRoute = async (
 ): Promise<ProxyRoute> => {
   if (mode === 'off') {
     return { kind: 'direct' };
+  }
+  if (mode === 'system' && system?.windowsAutoDetect) {
+    // Only the host can perform WPAD. Never synthesize a DIRECT decision
+    // from the absence of a static proxy or an explicit PAC URL.
+    return { kind: 'vscode-managed' };
   }
   if (mode === 'system' && system?.winInetVerified === false) {
     // A failed registry read can hide an AutoConfigURL even on first use.

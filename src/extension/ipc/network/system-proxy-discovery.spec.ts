@@ -147,6 +147,18 @@ describe('Windows bypass provenance', () => {
 describe('confirmed PAC removal', () => {
   const candidate = { source: 'environment' };
 
+  it('does not confirm PAC removal from a WinHTTP fallback while auto-detection is enabled', async () => {
+    const registry = header + '    AutoDetect    REG_DWORD    0x1';
+    const read = vi.fn(async (command: string) => command === 'reg' ? registry : 'Direct access (no proxy server).');
+    const discover = () => discoverWindowsProxy(read);
+    const automatic = await discover();
+    expect(automatic).toMatchObject({ discoveryError: true, winInetVerified: false });
+    await expect(confirmSystemProxyReplacement('wininet', automatic, discover)).resolves.toBeNull();
+    const explicit = await discoverWindowsProxy(async () => registry + '\n    AutoConfigURL    REG_SZ    https://pac.test/proxy.pac');
+    expect(explicit.pac_url).toBe('https://pac.test/proxy.pac');
+    expect(explicit.winInetVerified).not.toBe(false);
+  });
+
   it('uses the recovered WinINet route instead of caching the provisional WinHTTP fallback', async () => {
     const registry = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    recovered.test:8080';
     const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('Proxy Server(s) : fallback.test:8080')

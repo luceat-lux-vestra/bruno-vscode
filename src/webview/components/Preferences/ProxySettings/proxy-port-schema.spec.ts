@@ -39,7 +39,7 @@ describe('collection save proxy port validation', () => {
   it.each([undefined, null, '', 8080, '3128'])('accepts valid active port %s', (port) => {
     expect(isCollectionProxyPortValid({ inherit: false, config: { port } })).toBe(true);
   });
-  it.each([0, '0', 1.5, 65536])('rejects invalid active port %s but permits inactive configurations', (port) => {
+  it.each([0, '0', 1.5, 65536, '1e3', '0x50', '80.0', ' 80', '+80'])('rejects invalid active port %s but permits inactive configurations', (port) => {
     expect(isCollectionProxyPortValid({ inherit: false, config: { port } })).toBe(false);
     expect(isCollectionProxyPortValid({ inherit: false, disabled: true, config: { port } })).toBe(true);
     expect(isCollectionProxyPortValid({ inherit: true, config: { port } })).toBe(true);

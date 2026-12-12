@@ -13,6 +13,16 @@ describe('system proxy display payload', () => {
     expect(config.https_proxy).toBe(raw);
   });
 
+  it('withholds unsafe bypass strings from the renderer without changing the routing snapshot', () => {
+    for (const raw of ['internal,user:secret@host', 'host?token=abc', 'host#private', 'http://host/path', 'host%40private']) {
+      const config = { no_proxy: raw };
+      expect(toSystemProxyDisplay(config).no_proxy).toBeUndefined();
+      expect(config.no_proxy).toBe(raw);
+    }
+    const rules = 'localhost,.internal,10.0.0.0/8,[::1]:8443,<local>';
+    expect(toSystemProxyDisplay({ no_proxy: rules }).no_proxy).toBe(rules);
+  });
+
   it('handles IPv6, SOCKS and endpoints with no scheme', () => {
     expect(toSystemProxyDisplay({
       http_proxy: 'socks5h://user:pass@[::1]:1080', https_proxy: 'user:pass@proxy.example:8443'
