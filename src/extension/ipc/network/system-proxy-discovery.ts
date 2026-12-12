@@ -129,11 +129,13 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
   };
   const registry = await read('reg', ['query', registryPath]);
   const validRegistry = registry && registry.split(/\r?\n/).some((line) => registryHeader.test(line.trim()));
-  if (validRegistry && /^(?:0x0*1|1)$/i.test(registryValue(registry, 'AutoDetect') || '') &&
-      !registryValue(registry, 'AutoConfigURL')) {
-    // netsh reports static settings, not the per-URL result of WPAD.
-    // Leave auto-discovery to the host and retain any previously known PAC.
-    return { source: 'windows-system', windowsAutoDetect: true, discoveryError: true, winInetVerified: false };
+  if (validRegistry && /^(?:0x0*1|1)$/i.test(registryValue(registry, 'AutoDetect') || '')) {
+    // Only the host can preserve WPAD precedence and the explicit PAC
+    // fallback when both are enabled. Retain the configured PAC for display
+    // and policy tracking, but do not evaluate it ahead of auto-detection.
+    const pac = registryValue(registry, 'AutoConfigURL');
+    return { source: 'windows-system', windowsAutoDetect: true, discoveryError: true, winInetVerified: false,
+      ...(pac && { pac_url: pac, pacProvider: 'wininet' as const }) };
   }
   const { provider, config, winHttpFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   // WinHTTP failures affect display and cache freshness, but a valid
@@ -293,6 +295,12 @@ export const confirmSystemProxyReplacement = async (
       https_proxy: linuxEndpoint(https),
       no_proxy: normalizeBypass(bypass)
     };
+  }
+
+  // A desktop route observed between two nonmanual mode reads is not a
+  // verified replacement. Only the manual branch above can establish it.
+  if (replacement.source?.startsWith('linux-system')) {
+    return null;
   }
 
   return kdeMode && kdeMode === await readKdeReplacementMode(read) ? replacement : null;

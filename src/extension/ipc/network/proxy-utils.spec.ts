@@ -338,8 +338,8 @@ describe('proxy routing using the shared requests package', () => {
     expect((await route(8000, '')).kind).toBe('direct');
   });
 
-  it('delegates WPAD to the host before considering static Windows bypass rules', async () => {
-    const automatic = { windowsAutoDetect: true, winInetVerified: false, no_proxy: '*' };
+  it.each([undefined, 'https://pac.test/proxy.pac'])('delegates WPAD to the host before static bypass or explicit PAC (%s)', async (pac_url) => {
+    const automatic = { windowsAutoDetect: true, winInetVerified: false, no_proxy: '*', pac_url };
     await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, automatic))
       .resolves.toEqual({ kind: 'vscode-managed' });
   });
@@ -643,27 +643,44 @@ describe('proxy routing using the shared requests package', () => {
 
   it('keeps separate Set-Cookie headers after an informational CONNECT response', async () => {
     const proxy = http.createServer();
+    const sockets = new Set<net.Socket>();
+    proxy.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
     proxy.on('connect', (_request, socket) => socket.end([
       'HTTP/1.1 103 Early Hints', '', 'HTTP/1.1 407 Proxy Authentication Required',
       'Set-Cookie: first=1', 'set-cookie: second=2', '', ''
     ].join('\r\n')));
-    proxy.listen(0, '127.0.0.1');
-    await once(proxy, 'listening');
-    const target = new URL('https://target.test');
-    const url = new URL('http://127.0.0.1:' + (proxy.address() as AddressInfo).port);
-    const agent = createRequestAgent(target, url, {}) as HttpsProxyAgent<string>;
+    let agent: HttpsProxyAgent<string> | undefined;
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
     try {
+      proxy.listen(0, '127.0.0.1');
+      await once(proxy, 'listening');
+      const target = new URL('https://target.test');
+      const url = new URL('http://127.0.0.1:' + (proxy.address() as AddressInfo).port);
+      agent = createRequestAgent(target, url, {}) as HttpsProxyAgent<string>;
       const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+      pendingProxyConnections.set(request, { signal: controller.signal, deadline: createRequestDeadline(2000), onStart: vi.fn() });
       const observed = vi.fn();
       agent.once('proxyConnect', observed);
-      await expect(agent.connect(request, { host: target.hostname, port: 443, secureEndpoint: true }))
+      const assertion = expect(agent.connect(request, { host: target.hostname, port: 443, secureEndpoint: true }))
         .rejects.toMatchObject({ code: 'EPROXYCONNECT', status: 407 });
+      await Promise.race([assertion, new Promise<never>((_, reject) => {
+        guard = setTimeout(() => reject(new Error('CONNECT fixture did not settle')), 3000);
+      })]);
       expect(observed.mock.calls[0][0].headers['set-cookie']).toEqual(['first=1', 'second=2']);
     } finally {
-      agent.destroy();
-      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      clearTimeout(guard);
+      controller.abort();
+      agent?.destroy();
+      sockets.forEach((socket) => socket.destroy());
+      if (proxy.listening) {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      }
     }
-  });
+  }, 6000);
 
   it('stops before SOCKS negotiation if TCP connects after the deadline but before abort', async () => {
     const agent = createRequestAgent(new URL('http://target.test'), new URL('socks5h://proxy.test:1080'), {}) as SocksProxyAgent;

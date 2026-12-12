@@ -160,8 +160,8 @@ describe('confirmed PAC removal', () => {
     expect(automatic).toMatchObject({ discoveryError: true, winInetVerified: false });
     await expect(confirmSystemProxyReplacement('wininet', automatic, discover)).resolves.toBeNull();
     const explicit = await discoverWindowsProxy(async () => registry + '\n    AutoConfigURL    REG_SZ    https://pac.test/proxy.pac');
-    expect(explicit.pac_url).toBe('https://pac.test/proxy.pac');
-    expect(explicit.winInetVerified).not.toBe(false);
+    expect(explicit).toMatchObject({ pac_url: 'https://pac.test/proxy.pac', pacProvider: 'wininet',
+      windowsAutoDetect: true, discoveryError: true, winInetVerified: false });
   });
 
   it('uses the recovered WinINet route instead of caching the provisional WinHTTP fallback', async () => {
@@ -274,6 +274,15 @@ describe('confirmed PAC removal', () => {
       return 'proxy.test:8080';
     };
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+  });
+
+  it.each(['0', '2', '4'])('rejects a transient KDE manual endpoint between stable mode %s reads', async (mode) => {
+    const read = async (command: string, args: string[]) =>
+      command === 'gsettings' ? "'none'" : args.at(-1) === 'ProxyType' ? mode : '';
+    const transient = { source: 'linux-system', http_proxy: 'http://disabled.test:3128' };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => transient, read)).resolves.toBeNull();
+    const environment = { source: 'environment', http_proxy: 'http://env.test:3128' };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => environment, read)).resolves.toBe(environment);
   });
 
   it('keeps the PAC when KDE enables it during rediscovery', async () => {
