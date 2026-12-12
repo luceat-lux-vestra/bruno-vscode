@@ -36,8 +36,21 @@ const redirectResponseCodes = [301, 302, 303, 307, 308];
 
 // WHATWG URL removes a written default port, but KDE exception rules
 // distinguish an omitted port from :80 or :443. Look only at the authority.
-const writtenAuthority = (value: string): string | undefined =>
-  /^(?:https?:)?[\\/]{2,}([^\\/?#]*)/i.exec(value.trim().replace(/[\r\n\t]/g, ''))?.[1];
+const writtenAuthority = (value: string): string | undefined => {
+  // Match URL preprocessing. Non-ASCII whitespace belongs to the path,
+  // even if it is immediately followed by two slashes.
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) <= 0x20) {
+    start++;
+  }
+  while (end > start && value.charCodeAt(end - 1) <= 0x20) {
+    end--;
+  }
+  const input = value.slice(start, end).replace(/[\r\n\t]/g, '');
+
+  return /^(?:https?:)?[\\/]{2,}([^\\/?#]*)/i.exec(input)?.[1];
+};
 
 const hasPort = (authority?: string): boolean => !!authority && /:\d+$/.test(authority);
 
