@@ -3,7 +3,7 @@ import FormData from 'form-data';
 import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
-import { reserveLocalReadSlot } from '../ipc/network/request-lifecycle';
+import { reserveLocalReadSlot, withLocalReadSlot } from '../ipc/network/request-lifecycle';
 
 export interface MultipartField {
   name: string;
@@ -87,14 +87,36 @@ export const formatMultipartData = (multipartData: MultipartField[], boundary: s
 };
 
 // Only track file streams opened by this module, not caller-owned streams.
-const ownedFileStreams = new WeakMap<FormData, Readable[]>();
+type FilePart = Readable & { path: string; start?: number; end?: number };
+const ownedFileStreams = new WeakMap<FormData, FilePart[]>();
+
+// form-data otherwise issues one concurrent stat per part and Axios
+// silently ignores length errors. Measure owned files sequentially before
+// dispatch and give form-data the inclusive ranges for its boundary math.
+export const measureMultipartFiles = async (form: FormData, signal: AbortSignal): Promise<number | undefined> => {
+  const parts = ownedFileStreams.get(form);
+  if (!parts?.length) {
+    return undefined;
+  }
+  for (const part of parts) {
+    signal.throwIfAborted();
+    const { size } = await withLocalReadSlot(() => fs.promises.stat(part.path));
+    signal.throwIfAborted();
+    part.start = 0;
+    part.end = size - 1;
+  }
+
+  return new Promise<number>((resolve, reject) => {
+    form.getLength((error, size) => error ? reject(error) : resolve(size));
+  });
+};
 
 // FormData consumes each part sequentially. Open only when it requests
 // data, reserve across actual file I/O, and wait for close before advancing
 // to the next part. Preserve FormData's fs.ReadStream metadata contract
 // without opening a descriptor: its length retriever checks for an own fd
 // property, then uses stat(path). Null means the file is not open.
-const lazyFilePart = (filePath: string): Readable => {
+const lazyFilePart = (filePath: string): FilePart => {
   let file: fs.ReadStream | undefined;
   async function* chunks() {
     const release = reserveLocalReadSlot();
@@ -117,6 +139,7 @@ const lazyFilePart = (filePath: string): Readable => {
   const destroy = part.destroy;
   part.destroy = function (error?: Error): Readable {
     file?.destroy();
+
     return destroy.call(this, error);
   };
 
@@ -138,7 +161,7 @@ export const releaseFormData = (data: unknown): void => {
 
 export const createFormData = (data: MultipartField[], collectionPath: string): FormData => {
   const form = new FormData();
-  const streams: Readable[] = [];
+  const streams: FilePart[] = [];
   ownedFileStreams.set(form, streams);
 
   try {

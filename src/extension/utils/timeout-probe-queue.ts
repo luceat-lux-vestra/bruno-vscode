@@ -29,5 +29,6 @@ export const createTimeoutProbeQueue = () => {
     return result;
   };
 
-  return { enqueue };
+  // Capture the current tail. Later arrivals must not starve watcher retries.
+  return { enqueue, afterPending: () => tail };
 };

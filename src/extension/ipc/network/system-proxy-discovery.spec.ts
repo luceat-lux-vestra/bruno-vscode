@@ -233,6 +233,19 @@ describe('confirmed PAC removal', () => {
     }
   });
 
+  it.each(['HKLM', 'HKCU'])('does not cache absence after a failed %s environment read', async (hive) => {
+    const read = async (command: string, args: string[]) => {
+      if (command === 'netsh') {
+        return 'reset proxy';
+      }
+
+      return args[1].startsWith(hive) && args[1].endsWith('Environment') ? undefined : header;
+    };
+    const result = await discoverWindowsProxy(read);
+    expect(result).toMatchObject({ discoveryError: true, winInetVerified: true });
+    expect(result).not.toHaveProperty('confirmedNoProxy');
+  });
+
   it('uses the recovered WinINet route instead of caching the provisional WinHTTP fallback', async () => {
     const registry = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    recovered.test:8080';
     const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('set proxy proxy-server="fallback.test:8080"')
@@ -450,7 +463,7 @@ describe('confirmed PAC removal', () => {
     await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
   });
 
-  it('rechecks GNOME after the final KDE read before accepting the route', async () => {
+  it.each(['0', '1', '4'])('rechecks GNOME after the final KDE mode %s read before accepting the route', async (mode) => {
     let kdeReads = 0;
     const read = async (command: string, args: string[]) => {
       if (command === 'gsettings') {
@@ -459,7 +472,7 @@ describe('confirmed PAC removal', () => {
       if (args.at(-1) === 'ProxyType') {
         kdeReads++;
 
-        return '1';
+        return mode;
       }
 
       return 'proxy.test 3128';

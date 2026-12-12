@@ -4,6 +4,7 @@ import http from 'http';
 import https from 'https';
 import net from 'net';
 import fs from 'fs';
+import FormData from 'form-data';
 import { mkdtemp, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -15,7 +16,7 @@ import { PassThrough, type Readable } from 'stream';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import type { NetworkLogEntry } from '@bruno-types';
 import { createAxiosInstance } from './axios-instance';
-import { MAX_TIMER_DELAY_MS, readResponseBody, waitForOutgoingRequest, waitForResponseUpload } from './request-lifecycle';
+import { MAX_TIMER_DELAY_MS, readResponseBody, reserveLocalReadSlot, waitForOutgoingRequest, waitForResponseUpload } from './request-lifecycle';
 import * as proxyUtils from './proxy-utils';
 import { discoverSystemProxy } from './system-proxy-discovery';
 
@@ -23,7 +24,7 @@ vi.mock('./system-proxy-discovery', () => ({
   discoverSystemProxy: vi.fn(async () => ({}))
 }));
 import { prepareRequest } from './prepare-request';
-import { createFormData, releaseFormData } from '../../utils/form-data';
+import { createFormData, measureMultipartFiles, releaseFormData } from '../../utils/form-data';
 import { setExtensionContext as setPreferencesContext } from '../../store/preferences';
 import { addCookieToJar, cookieJar } from '../../utils/cookies';
 
@@ -1278,21 +1279,32 @@ describe('axios-instance connection log', () => {
   });
 
   it('enforces the request deadline while a caller-owned proxy agent waits for CONNECT', async () => {
-    const received = vi.fn();
+    let received!: () => void;
+    const handshake = new Promise<void>((resolve) => { received = resolve; });
     const sockets = new Set<net.Socket>();
     const proxy = net.createServer((socket) => {
       sockets.add(socket);
-      socket.on('data', received);
+      socket.once('data', received);
+      socket.on('error', () => undefined);
     });
     const instance = createAxiosInstance({ proxyMode: 'off' });
     proxy.listen(0, '127.0.0.1');
     await once(proxy, 'listening');
     const agent = new HttpsProxyAgent('http://127.0.0.1:' + (proxy.address() as net.AddressInfo).port);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
     try {
-      await expect(instance.get('http://target.test', { httpAgent: agent, timeout: 500 }))
+      const guard = new Promise<never>((_, reject) => {
+        watchdog = setTimeout(() => reject(new Error('Caller-owned CONNECT did not settle')), 3000);
+      });
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      const failure = expect(instance.get('http://target.test', { httpAgent: agent, timeout: 500, signal: controller.signal }))
         .rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
-      expect(received).toHaveBeenCalled();
+      await Promise.race([guard, Promise.all([failure, handshake.then(() => vi.advanceTimersByTimeAsync(500))])]);
     } finally {
+      vi.useRealTimers();
+      clearTimeout(watchdog);
+      controller.abort();
       instance.dispose();
       agent.destroy();
       sockets.forEach((socket) => socket.destroy());
@@ -1356,14 +1368,18 @@ describe('axios-instance connection log', () => {
     });
     const controller = new AbortController();
     let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let instance: ReturnType<typeof createAxiosInstance> | undefined;
     try {
       proxy.listen(0, '127.0.0.1');
       await once(proxy, 'listening');
       const guard = new Promise<never>((_, reject) => {
         watchdog = setTimeout(() => reject(new Error('Proxy handshake did not settle and close')), 4000);
       });
+      if (mode === 'timeout') {
+        vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      }
       const timeline: NetworkLogEntry[] = [];
-      const instance = createAxiosInstance({
+      instance = createAxiosInstance({
         timeline,
         proxyMode: 'on',
         httpsAgentOptions: { rejectUnauthorized: false },
@@ -1380,9 +1396,11 @@ describe('axios-instance connection log', () => {
         Promise.all([
           failure,
           peerClosed,
-          connectReceived.then(() => {
+          connectReceived.then(async () => {
             if (mode === 'cancel') {
               controller.abort();
+            } else {
+              await vi.advanceTimersByTimeAsync(1000);
             }
           })
         ]),
@@ -1390,8 +1408,10 @@ describe('axios-instance connection log', () => {
       ]);
       expect(timeline.filter((entry) => entry.message?.startsWith('Trying '))).toHaveLength(1);
     } finally {
+      vi.useRealTimers();
       clearTimeout(watchdog);
       controller.abort();
+      instance?.dispose();
       sockets.forEach((socket) => socket.destroy());
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
     }
@@ -2453,15 +2473,92 @@ describe('multipart file stream lifecycle', () => {
     });
   }, 15000);
 
+  it('expires during native adapter preparation before a caller-owned form supplies its length', async () => {
+    const form = new FormData();
+    form.append('name', 'value');
+    let finish: Parameters<FormData['getLength']>[0] | undefined;
+    form.getLength = (callback) => { finish = callback; };
+    const instance = createAxiosInstance({ proxyMode: 'off' });
+    const create = vi.spyOn(http.Agent.prototype, 'createConnection');
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const guard = new Promise<never>((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error('Stalled getLength outlived its deadline')), 2000);
+    });
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const response = instance.post('http://127.0.0.1:1', form, { timeout: 100 });
+      const failure = expect(response).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(finish).toBeDefined();
+      await vi.advanceTimersByTimeAsync(100);
+      await Promise.race([guard, failure]);
+      finish!(null, form.getLengthSync());
+      finish = undefined;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      finish?.(null, form.getLengthSync());
+      vi.useRealTimers();
+      clearTimeout(watchdog);
+      create.mockRestore();
+      instance.dispose();
+    }
+  });
+
+  it.each(['cancel', 'timeout'])('retains the native stat slot after multipart %s and never dispatches late', async (mode) => {
+    const form = createFormData([{ name: 'upload', type: 'file', value: ['first.txt', 'second.txt'] }], tmpdir());
+    const instance = createAxiosInstance({ proxyMode: 'off' });
+    const controller = new AbortController();
+    const release = reserveLocalReadSlot();
+    let finish!: (stat: fs.Stats) => void;
+    const held = new Promise<fs.Stats>((resolve) => { finish = resolve; });
+    const stat = vi.spyOn(fs.promises, 'stat').mockReturnValueOnce(held);
+    const create = vi.spyOn(http.Agent.prototype, 'createConnection');
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const guard = new Promise<never>((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error('Stalled stat prevented request settlement')), 2000);
+    });
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const pending = instance.post('http://127.0.0.1:1', form, {
+        signal: controller.signal, timeout: mode === 'timeout' ? 100 : 0
+      });
+      const failure = expect(pending).rejects.toMatchObject({
+        code: mode === 'timeout' ? AxiosError.ECONNABORTED : AxiosError.ERR_CANCELED
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stat).toHaveBeenCalledOnce();
+      if (mode === 'cancel') {
+        controller.abort();
+      } else {
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      await Promise.race([guard, failure]);
+      expect(() => reserveLocalReadSlot()()).toThrow(/busy/);
+      finish({ size: 10 } as fs.Stats);
+      await vi.advanceTimersByTimeAsync(0);
+      reserveLocalReadSlot()();
+      expect(stat).toHaveBeenCalledOnce();
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      controller.abort();
+      finish({ size: 10 } as fs.Stats);
+      release();
+      vi.useRealTimers();
+      clearTimeout(watchdog);
+      create.mockRestore();
+      stat.mockRestore();
+      instance.dispose();
+    }
+  });
+
   it.each(['multipart payload', ''])('measures lazy file parts without opening them (payload=%j)', async (payload) => {
     await withFile(async (directory, file) => {
       await writeFile(file, payload);
       const open = vi.spyOn(fs, 'createReadStream');
       const form = createFormData([{ name: 'upload', type: 'file', value: [file, file, file] }], directory);
       try {
-        const length = await new Promise<number>((resolve, reject) => {
-          form.getLength((error, size) => error ? reject(error) : resolve(size));
-        });
+        const length = await measureMultipartFiles(form, new AbortController().signal);
         expect(open).not.toHaveBeenCalled();
         const chunks: Buffer[] = [];
         const complete = new Promise<void>((resolve, reject) => {

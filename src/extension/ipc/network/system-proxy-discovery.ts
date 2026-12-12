@@ -74,7 +74,12 @@ const normalizeBypass = (value?: string | null): string | null =>
   value?.split(/[,;\s]+/).filter(Boolean).join(',') || null;
 
 type WindowsProxyProvider = 'wininet' | 'winhttp' | 'machine-environment' | 'user-environment';
-type WindowsProxySnapshot = { provider?: WindowsProxyProvider; config?: SystemProxyConfig; winHttpFailed?: boolean };
+type WindowsProxySnapshot = {
+  provider?: WindowsProxyProvider;
+  config?: SystemProxyConfig;
+  winHttpFailed?: boolean;
+  environmentFailed?: boolean;
+};
 
 const nativeProxyConfig = (server: string, bypass?: string): SystemProxyConfig => {
   let httpProxy: string | null = null;
@@ -134,20 +139,22 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
     ['machine-environment', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'],
     ['user-environment', 'HKCU\\Environment']
   ];
+  let environmentFailed = false;
   for (const [provider, path] of environmentProviders) {
     const registry = await read('reg', ['query', path]);
-    if (!registry) {
+    if (!registry?.trim()) {
+      environmentFailed = true;
       continue;
     }
     const httpProxy = normalizeProxyUrl(registryValue(registry, 'HTTP_PROXY'));
     const httpsProxy = normalizeProxyUrl(registryValue(registry, 'HTTPS_PROXY'));
     if (httpProxy || httpsProxy) {
-      return { provider, winHttpFailed, config: { http_proxy: httpProxy, https_proxy: httpsProxy,
+      return { provider, winHttpFailed, environmentFailed, config: { http_proxy: httpProxy, https_proxy: httpsProxy,
         no_proxy: normalizeBypass(registryValue(registry, 'NO_PROXY')) } };
     }
   }
 
-  return { winHttpFailed };
+  return { winHttpFailed, environmentFailed };
 };
 
 export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxySetting): Promise<SystemProxyConfig> => {
@@ -177,13 +184,14 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
     return { source: 'windows-system', windowsAutoDetect: true, winInetVerified: true,
       ...(pac && { pac_url: pac, pacProvider: 'wininet' as const }) };
   }
-  const { provider, config, winHttpFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
+  const { provider, config, winHttpFailed, environmentFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   // WinHTTP failures affect display and cache freshness, but a valid
   // WinINet read still proves removal of its AutoConfigURL.
   const status = !validRegistry ? { discoveryError: true, winInetVerified: false }
-    : winHttpFailed ? { discoveryError: true, winInetVerified: true, winHttpVerified: false } : {};
+    : winHttpFailed ? { discoveryError: true, winInetVerified: true, winHttpVerified: false }
+      : environmentFailed ? { discoveryError: true, winInetVerified: true } : {};
   if (!config) {
-    return { ...environment, ...status, source: 'environment', ...(validRegistry && !winHttpFailed && { confirmedNoProxy: true }) };
+    return { ...environment, ...status, source: 'environment', ...(!status.discoveryError && { confirmedNoProxy: true }) };
   }
   const native = provider === 'wininet' || provider === 'winhttp';
 
@@ -423,13 +431,16 @@ export const confirmSystemProxyReplacement = async (
         normalizeBypass(replacement.no_proxy) !== (override.bypass || fallback.no_proxy)) {
       return null;
     }
-    const finalGnome = await readGnomeReplacement(read, true);
-    if (!finalGnome || finalGnome.source) {
-      return finalGnome;
-    }
   }
 
-  return kdeMode && kdeMode === await readKdeReplacementMode(read) ? replacement : null;
+  if (!kdeMode || kdeMode !== await readKdeReplacementMode(read)) {
+    return null;
+  }
+  // GNOME has precedence even when KDE is inactive. It may have switched
+  // to a PAC while the final KDE mode or script URL was being read.
+  const finalGnome = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
+
+  return !finalGnome || finalGnome.source ? finalGnome : replacement;
 };
 
 export const discoverSystemProxy = (resolve = getSystemProxy, platform = process.platform): Promise<SystemProxyConfig> => {

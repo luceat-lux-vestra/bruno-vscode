@@ -17,6 +17,7 @@ export interface ConnectionLogOptions {
   deadline?: RequestDeadline;
   timeoutPolicy?: TimeoutPolicy;
   onPendingTimeout?: (error: Error) => void;
+  onDispatch?: () => void;
   signal?: AxiosRequestConfig['signal'];
   caCertificatesCount?: Partial<CACertificatesCount>;
   proxyModeMessage: string;
@@ -320,6 +321,7 @@ export const createConnectionLoggingTransport = (options: ConnectionLogOptions) 
     }
     if (deadline) {
       clearRequestTimeout = armRequestTimeout(request, deadline, options, pendingConnection);
+      options.onDispatch?.();
     }
 
     logRequestHeaders(request, options.log);

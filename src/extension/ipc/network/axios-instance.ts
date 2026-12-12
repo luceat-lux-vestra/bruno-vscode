@@ -15,9 +15,9 @@ import type { NetworkLogEntry } from '@bruno-types';
 import { getCookieStringForUrl, saveCookies } from '../../utils/cookies';
 import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
-import { MultipartField, createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
+import { MultipartField, createFormData, formatMultipartData, measureMultipartFiles, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, trackAdapterResponseBody, finishResponseUpload, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, trackAdapterResponseBody, finishResponseUpload, waitForProxyResolution, waitForRequestRead, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -152,13 +152,15 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         trackAdapterResponseBody(response.data, response.request, budget);
       }
     };
+
     return new Promise<AxiosResponse>((resolve, reject) => {
       transportOptions.onPendingTimeout = reject;
-      // A custom adapter may ignore the transport even for a short budget.
-      // Native dispatches retain their existing socket-owned timeout.
-      if (customAdapter || budget.timeout > MAX_TIMER_DELAY_MS) {
-        remainingRequestTime(budget);
-        cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
+      // Native Axios can await metadata before constructing a ClientRequest.
+      // Hand the deadline to the transport only once its timer is armed.
+      remainingRequestTime(budget);
+      cancel = scheduleRequestDeadline(budget, () => reject(requestTimeoutError(budget.timeout, budget.policy)));
+      if (!customAdapter) {
+        transportOptions.onDispatch = cancel;
       }
       const rejectLateCustomResponse = (response?: AxiosResponse): boolean => {
         if (!customAdapter || monotonicNow() < budget.expiresAt) {
@@ -189,6 +191,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       }).catch(reject);
     }).finally(() => {
       cancel?.();
+      delete transportOptions.onDispatch;
       delete transportOptions.onPendingTimeout;
     });
   };
@@ -393,6 +396,14 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     }
 
     const transportOptions = managedTransports.get(requestConfig.transport?.request);
+    if (requestConfig.data instanceof FormData && !requestConfig.headers.hasContentLength()) {
+      const length = await waitForRequestRead(
+        (signal) => measureMultipartFiles(requestConfig.data, signal), requestConfig.signal, deadline
+      );
+      if (length !== undefined) {
+        requestConfig.headers.setContentLength(length);
+      }
+    }
     if (transportOptions?.deadline && !(ntlmConfig && requestConfig.adapter === instance.defaults.adapter)) {
       // The NTLM adapter dispatches multiple HTTP attempts internally. Its
       // individual attempts own their watchdogs instead of the outer call.

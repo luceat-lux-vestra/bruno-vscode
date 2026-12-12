@@ -70,6 +70,7 @@ const PROBE_WORKER_IDLE_MS = 30_000;
 let probeWorker: Worker | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 const probeQueue = createTimeoutProbeQueue();
+export const afterPendingTimeoutProbes = probeQueue.afterPending;
 let probeGeneration = 0;
 let probeDisposed = false;
 
