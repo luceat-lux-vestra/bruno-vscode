@@ -351,6 +351,55 @@ const readKdeSettings = async (read: ReadSetting) => {
   };
 };
 
+const systemdEscapes: Record<string, string> = {
+  a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v',
+  '\\': '\\', '"': '"', "'": "'", s: ' ', ' ': ' '
+};
+
+// Decode numeric escapes only after recognizing item boundaries. Hex and
+// octal escapes encode bytes, so adjacent escapes may form one UTF-8 character.
+const decodeSystemdItem = (raw: string): string | undefined => {
+  if (!raw.includes('\\')) {
+    return raw;
+  }
+  const bytes = Buffer.from(raw);
+  let written = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] !== 92) {
+      bytes[written++] = bytes[i];
+      continue;
+    }
+    const marker = String.fromCharCode(bytes[++i]);
+    const literal = systemdEscapes[marker];
+    if (literal !== undefined) {
+      bytes[written++] = literal.charCodeAt(0);
+      continue;
+    }
+    const octal = /[0-7]/.test(marker);
+    const width = octal ? 3 : marker === 'x' ? 2 : marker === 'u' ? 4 : marker === 'U' ? 8 : 0;
+    const start = octal ? i : i + 1;
+    const digits = bytes.toString('latin1', start, start + width);
+    if (!width || digits.length !== width || !(octal ? /^[0-7]+$/ : /^[0-9a-f]+$/i).test(digits)) {
+      return undefined;
+    }
+    const code = parseInt(digits, octal ? 8 : 16);
+    if (!code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) || (octal && code > 255)) {
+      return undefined;
+    }
+    if (octal || marker === 'x') {
+      bytes[written++] = code;
+    } else {
+      written += bytes.write(String.fromCodePoint(code), written);
+    }
+    i = start + width - 1;
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, written));
+  } catch {
+    return undefined;
+  }
+};
+
 // Split whole systemd assignments before looking at names. Text such as
 // HTTP_PROXY=... inside a quoted description is part of that value.
 const systemdAssignments = (input: string): string[] => {
@@ -363,8 +412,7 @@ const systemdAssignments = (input: string): string[] => {
       if (++i === input.length) {
         return [];
       }
-      const escaped = input[i];
-      token += escaped === 's' ? ' ' : escaped;
+      token += char + input[i];
     } else if (quote) {
       if (char === quote) {
         quote = '';
@@ -389,7 +437,9 @@ const systemdAssignments = (input: string): string[] => {
     items.push(token);
   }
 
-  return items;
+  const decoded = items.map(decodeSystemdItem);
+
+  return decoded.every((item): item is string => item !== undefined) ? decoded : [];
 };
 
 // Match the pinned resolver's environment-file and systemd precedence.

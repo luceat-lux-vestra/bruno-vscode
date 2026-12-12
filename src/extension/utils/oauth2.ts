@@ -313,11 +313,14 @@ type CredentialKey = Pick<OAuth2TokenResult, 'collectionUid' | 'url' | 'credenti
 
 // A refresh or fallback can overlap a manual token acquisition. A failed
 // exchange can only invalidate the version it originally attempted to use.
+const sameCredentials = (current: Record<string, unknown>, previous: Record<string, unknown>): boolean =>
+  current.created_at === previous.created_at && current.access_token === previous.access_token &&
+  current.refresh_token === previous.refresh_token;
+
 const credentialsReplaced = (key: CredentialKey, previous: Record<string, unknown>): boolean => {
   const current = getStoredOauth2Credentials(key);
 
-  return Boolean(current && (current.created_at !== previous.created_at ||
-    current.access_token !== previous.access_token || current.refresh_token !== previous.refresh_token));
+  return !!current && !sameCredentials(current, previous);
 };
 
 const resolveStoredCredentials = async ({
@@ -359,7 +362,7 @@ const resolveStoredCredentials = async ({
     if (autoRefreshToken && storedCredentials.refresh_token && requestCopy) {
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
-        if (!refreshed.credentials && autoFetchToken) {
+        if (!refreshed.credentials && autoFetchToken && !refreshed.superseded) {
           const invalidated = refreshed.url === url && refreshed.credentialsRetained === false ? storedCredentials : undefined;
 
           return { shouldFetch: true, invalidated, debugInfo: refreshed.debugInfo };
@@ -734,7 +737,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   requestCopy: Record<string, unknown>;
   collectionUid: string;
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
-}): Promise<OAuth2TokenResult> => {
+}): Promise<OAuth2TokenResult & { superseded?: boolean }> => {
   const oAuth = (requestCopy.oauth2 || {}) as OAuth2;
   const { clientId, clientSecret, credentialsId = 'default', credentialsPlacement, additionalParameters } = oAuth;
   // The token viewer and the original grant use the access-token URL as
@@ -745,7 +748,8 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     return { collectionUid, url: '', credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: true, error: 'Token URL is required for OAuth2 refresh' };
   }
 
-  const credentials = getStoredOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
+  const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
+  const credentials = getStoredOauth2Credentials(key);
   if (!credentials?.refresh_token) {
     clearOauth2Credentials({ collectionUid, url, credentialsId: credentialsId || 'default' });
 
@@ -774,11 +778,17 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig);
   debugInfo.data.push(requestDetails);
 
+  // A manual clear or a newer grant takes precedence over this exchange.
+  // Block auto-fetch too, or it could immediately recreate the cleared key.
+  const current = getStoredOauth2Credentials(key);
+  if (!current || !sameCredentials(current, credentials)) {
+    return { ...key, credentials: null, superseded: true, credentialsRetained: true,
+      error: 'OAuth2 credentials changed during refresh' };
+  }
   if (!newCredentials?.access_token || newCredentials.error) {
     // A failed exchange (including timeout) does not establish that the
     // stored refresh token is invalid. Only invalid_grant confirms that.
-    const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
-    const credentialsRetained = newCredentials?.error !== 'invalid_grant' || credentialsReplaced(key, credentials);
+    const credentialsRetained = newCredentials?.error !== 'invalid_grant';
     if (!credentialsRetained) {
       clearOauth2Credentials(key);
     }

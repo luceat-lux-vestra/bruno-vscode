@@ -913,7 +913,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   );
 
-  test.each(['refresh', 'fallback'])('a newer credential survives invalid_grant and a failed fallback during %s', async (phase) => {
+  test.each(['refresh', 'fallback'])('a newer credential survives invalid_grant during %s', async (phase) => {
     const previous = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
     const newer = { access_token: 'new', refresh_token: 'replacement', created_at: 2 };
     const originalAdapter = axios.defaults.adapter;
@@ -936,6 +936,11 @@ describe('OAuth2 refresh credential lifecycle', () => {
         request: { oauth2: { accessTokenUrl: 'https://auth.example.com/token', clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
       });
       expect(clear).toHaveBeenCalledTimes(phase === 'refresh' ? 0 : 1);
+      if (phase === 'refresh') {
+        expect(result).toMatchObject({ credentials: null, credentialsRetained: true, error: 'OAuth2 credentials changed during refresh' });
+
+        return;
+      }
       expect(result).toMatchObject({ credentials: null, credentialsRetained: true, error: 'invalid_request' });
       expect(result.debugInfo?.data).toMatchObject([
         { response: { data: { error: 'invalid_grant' } } },
@@ -947,6 +952,35 @@ describe('OAuth2 refresh credential lifecycle', () => {
       clear.mockRestore();
     }
   });
+
+  test.each([null, { access_token: 'newer', refresh_token: 'other', created_at: 2 }])(
+    'discards a late successful refresh after the stored grant changes to %j', async (current) => {
+      const previous = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+      const originalAdapter = axios.defaults.adapter;
+      const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
+      const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue(undefined);
+      const { adapter } = createMockAdapter({ access_token: 'late' });
+      const exchange = vi.fn(async (config) => {
+        read.mockReturnValue(current);
+
+        return adapter(config);
+      });
+      try {
+        axios.defaults.adapter = exchange;
+        const result = await getOAuth2TokenUsingClientCredentials({
+          collectionUid: 'overlap',
+          request: { oauth2: { accessTokenUrl: 'https://token.test', refreshTokenUrl: 'https://refresh.test',
+            clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
+        });
+        expect(result).toMatchObject({ url: 'https://token.test', credentials: null, credentialsRetained: true });
+        expect(exchange).toHaveBeenCalledOnce();
+        expect(update).not.toHaveBeenCalled();
+      } finally {
+        axios.defaults.adapter = originalAdapter;
+        read.mockRestore();
+        update.mockRestore();
+      }
+    });
 
   test('uses the original grant for refresh storage and publication when the exchange URL differs', async () => {
     const accessTokenUrl = 'https://auth.example.com/token';

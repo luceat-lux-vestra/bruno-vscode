@@ -426,6 +426,19 @@ describe('confirmed PAC removal', () => {
     expect(parseLinuxFallback(line)).toMatchObject({ http_proxy: 'http://proxy.test:8080', no_proxy: 'foo.test,bar.test' });
   });
 
+  it.each(['\\x2e', '\\056', '\\u002e', '\\U0000002e'])('decodes systemd proxy escapes %s', (dot) => {
+    const text = 'DefaultEnvironment="HTTP_PROXY=proxy' + dot + 'test:3128" DESCRIPTION=notes\\sHTTP_PROXY=other.test:8080';
+    expect(parseLinuxFallback(text)).toMatchObject({ http_proxy: 'http://proxy.test:3128' });
+  });
+
+  it('decodes adjacent systemd bytes as UTF-8 and rejects invalid code points', () => {
+    expect(parseLinuxFallback('DefaultEnvironment=HTTPS_PROXY=caf\\xc3\\xa9.test:3128'))
+      .toMatchObject({ https_proxy: 'http://café.test:3128' });
+    for (const invalid of ['\\x2', '\\x00', '\\uD800', '\\U00110000', '\\777', '\\xff']) {
+      expect(parseLinuxFallback('DefaultEnvironment=HTTP_PROXY=bad' + invalid + '.test:3128')).toBeNull();
+    }
+  });
+
   it('keeps complete quoted systemd assignments across continuations and resets empty directives', () => {
     const input = 'DefaultEnvironment="HTTP_PROXY=http://a=b@proxy.test:8080" \\\n# ignored\n  HTTPS_PROXY=secure.test:3128';
     expect(parseLinuxFallback(input)).toMatchObject({ http_proxy: 'http://a=b@proxy.test:8080', https_proxy: 'http://secure.test:3128' });
