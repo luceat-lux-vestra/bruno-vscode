@@ -22,8 +22,25 @@ const readWindowsProxySetting = readSetting(10_000);
 
 export type PacProvider = 'wininet' | 'linux' | 'macos' | 'unknown';
 
-const registryPath = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
-const registryHeader = /^HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings$/i;
+const registrySuffix = 'Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+const registryScopes = {
+  user: { path: 'HKCU\\' + registrySuffix, header: 'HKEY_CURRENT_USER\\' + registrySuffix },
+  machine: { path: 'HKLM\\' + registrySuffix, header: 'HKEY_LOCAL_MACHINE\\' + registrySuffix }
+};
+// A missing policy is normal; reg.exe uses the same exit code for missing
+// values and other lookup failures. Read the policy with the Windows registry
+// API so an access failure cannot silently select the inactive user settings.
+const readWindowsScope = async (read: ReadSetting): Promise<keyof typeof registryScopes | undefined> => {
+  const script = "$ErrorActionPreference = 'Stop'; " +
+    "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'); " +
+    "if ($null -eq $key) { 'user' } else { try { " +
+    "$value = $key.GetValue('ProxySettingsPerUser'); " +
+    "if ($null -eq $value -or $value -eq 1) { 'user' } elseif ($value -eq 0) { 'machine' } " +
+    "} finally { $key.Dispose() } }";
+  const scope = (await read('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]))?.trim();
+
+  return scope === 'user' || scope === 'machine' ? scope : undefined;
+};
 const registryValue = (output: string, name: string): string | undefined => {
   const pattern = new RegExp('^[ \\t]*' + name + '[ \\t]+REG_\\w+(?:[ \\t]+([^\\r\\n]*))?$', 'i');
   for (const line of output.split(/\r?\n/)) {
@@ -127,8 +144,17 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
     https_proxy: normalizeProxyUrl(https_proxy || HTTPS_PROXY || all_proxy || ALL_PROXY),
     no_proxy: normalizeBypass(no_proxy || NO_PROXY)
   };
-  const registry = await read('reg', ['query', registryPath]);
-  const validRegistry = registry && registry.split(/\r?\n/).some((line) => registryHeader.test(line.trim()));
+  const scope = await readWindowsScope(read);
+  if (!scope) {
+    return { ...environment, source: 'environment', discoveryError: true, winInetVerified: false };
+  }
+  const location = registryScopes[scope];
+  const registry = await read('reg', ['query', location.path]);
+  const confirmedScope = await readWindowsScope(read);
+  if (scope !== confirmedScope) {
+    return { ...environment, source: 'environment', discoveryError: true, winInetVerified: false };
+  }
+  const validRegistry = registry && registry.split(/\r?\n/).some((line) => line.trim().toLowerCase() === location.header.toLowerCase());
   if (validRegistry && /^(?:0x0*1|1)$/i.test(registryValue(registry, 'AutoDetect') || '')) {
     // Only the host can preserve WPAD precedence and the explicit PAC
     // fallback when both are enabled. Retain the configured PAC for display

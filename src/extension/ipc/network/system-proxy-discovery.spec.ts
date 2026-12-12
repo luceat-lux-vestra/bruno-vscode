@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { matchesSystemBypass } from './system-proxy-bypass';
-import { confirmSystemProxyReplacement, discoverWindowsProxy, discoverSystemProxy } from './system-proxy-discovery';
+import { confirmSystemProxyReplacement, discoverWindowsProxy as discoverNativeWindowsProxy, discoverSystemProxy } from './system-proxy-discovery';
+
+// Existing provider tests assume the default per-user policy. Keep their
+// registry/netsh mocks focused on discovery, and exercise policy separately.
+const discoverWindowsProxy = (read: NonNullable<Parameters<typeof discoverNativeWindowsProxy>[0]>) =>
+  discoverNativeWindowsProxy((command, args) => command === 'powershell.exe' ? Promise.resolve('user') : read(command, args));
 
 describe('system proxy discovery environment boundary', () => {
   it('keeps macOS fallback endpoints while distinguishing a failed scutil lookup from no PAC', async () => {
@@ -39,6 +44,48 @@ const clearProxyEnvironment = () => {
     }
   }
 };
+
+describe('Windows effective policy scope', () => {
+  const machineHeader = header.replace('HKEY_CURRENT_USER', 'HKEY_LOCAL_MACHINE');
+
+  it('uses machine settings and never queries an inactive user registry', async () => {
+    clearProxyEnvironment();
+    try {
+      const read = vi.fn(async (command: string, args: string[]) => {
+        if (command === 'powershell.exe') {
+          return 'machine';
+        }
+        if (args[1].startsWith('HKLM')) {
+          return machineHeader + '    ProxyEnable    REG_DWORD    0x1\\n    ProxyServer    REG_SZ    machine.test:3128';
+        }
+        return header + '    ProxyEnable    REG_DWORD    0x1\\n    ProxyServer    REG_SZ    obsolete.test:8080';
+      });
+      await expect(discoverNativeWindowsProxy(read)).resolves.toMatchObject({
+        http_proxy: 'http://machine.test:3128', windowsBypass: 'wininet'
+      });
+      expect(read.mock.calls.filter(([command]) => command === 'reg')).toEqual([
+        ['reg', ['query', 'HKLM\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings']]
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not confirm PAC removal if machine scope cannot be read or changes', async () => {
+    const unknown = vi.fn(async () => undefined);
+    await expect(discoverNativeWindowsProxy(unknown)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
+    expect(unknown).toHaveBeenCalledOnce();
+    const changed = vi.fn().mockResolvedValueOnce('machine').mockResolvedValueOnce(machineHeader).mockResolvedValueOnce('user');
+    await expect(discoverNativeWindowsProxy(changed)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
+    expect(changed).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not accept a user registry header for machine scope', async () => {
+    const read = async (command: string) => command === 'powershell.exe' ? 'machine' :
+      command === 'netsh' ? 'Direct access (no proxy server)' : header;
+    await expect(discoverNativeWindowsProxy(read)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
+  });
+});
 
 describe('Windows bypass provenance', () => {
   it('selects active WinINet overrides from the same read as the endpoint', async () => {

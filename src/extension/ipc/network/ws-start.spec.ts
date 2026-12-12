@@ -63,12 +63,22 @@ describe('WebSocket startup after a previous close', () => {
     const canceled = expect(first).rejects.toMatchObject({ code: 'ERR_CANCELED' });
     controller.abort();
     await canceled;
+    // A newer start sees a replacement that has already opened. A stale
+    // close by request ID would now close that replacement, not the old one.
+    const replacement = { open: true };
+    client.connectionStatus.mockReturnValue('connected');
+    client.close.mockImplementation(() => {
+      replacement.open = false;
+      return Promise.resolve();
+    });
     const second = startAfterWebSocketClose(client, 'request', new AbortController().signal, undefined, 0, dispatch);
-    complete();
     await expect(second).resolves.toBe('connected');
+    complete();
+    await Promise.resolve();
     expect(dispatch).toHaveBeenCalledOnce();
     expect(dispatch).toHaveBeenCalledWith(0);
-    expect(client.close).toHaveBeenCalledTimes(2);
+    expect(client.close).toHaveBeenCalledOnce();
+    expect(replacement.open).toBe(true);
   });
 
   it.each(['connected', 'connecting', 'disconnected'])('does not close a %s connection', async (status) => {
