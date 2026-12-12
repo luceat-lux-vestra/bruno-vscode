@@ -78,8 +78,10 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
   }
 };
 
-const isResourceExhaustion = (error: unknown): boolean =>
-  ['EMFILE', 'ENFILE'].includes((error as NodeJS.ErrnoException)?.code || '');
+// Saturation at any stage of PAC loading or evaluation is retryable.
+export const isPacResourceError = (error: unknown): boolean =>
+  ['EMFILE', 'ENFILE', 'ENOMEM', 'EAI_MEMORY', 'EAGAIN', 'ENOBUFS', 'EBUSY', 'ERR_WORKER_INIT_FAILED', 'ERR_WORKER_OUT_OF_MEMORY']
+    .includes((error as NodeJS.ErrnoException)?.code || '');
 
 const getLocalPac = (source: string): Promise<string | undefined> => {
   const key = fileURLToPath(source);
@@ -93,7 +95,7 @@ const getLocalPac = (source: string): Promise<string | undefined> => {
   const operation = withLocalReadSlot(() => readLocalPac(source, controller.signal));
   const result = waitForProxyResolution(() => operation, undefined, deadline)
     .catch((error: unknown): undefined => {
-      if (isResourceExhaustion(error) || (error as NodeJS.ErrnoException)?.code === 'EBUSY') {
+      if (isPacResourceError(error)) {
         throw new PacLoaderBusyError();
       }
       if (axios.isAxiosError(error) && (error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT)) {
@@ -294,7 +296,7 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
       if (error instanceof PacLoaderBusyError) {
         throw error;
       }
-      if (isResourceExhaustion(error)) {
+      if (isPacResourceError(error)) {
         throw new PacLoaderBusyError();
       }
       if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
@@ -304,6 +306,7 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
       if ((error as NodeJS.ErrnoException)?.code === 'EAI_AGAIN') {
         throw Object.assign(new Error('Temporary PAC DNS failure, retry the request'), { code: 'EAI_AGAIN' });
       }
+
       // Ordinary PAC download failure retains the desktop DIRECT fallback.
       return undefined;
     } finally {

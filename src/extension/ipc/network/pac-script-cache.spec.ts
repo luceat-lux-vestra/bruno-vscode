@@ -47,7 +47,7 @@ describe('PAC download cache', () => {
     }
   });
 
-  it.each(['EMFILE', 'ENFILE'])('rejects resource exhaustion %s for local and HTTP PAC sources', async (code) => {
+  it.each(['EMFILE', 'ENFILE', 'ENOMEM', 'EAI_MEMORY'])('rejects resource exhaustion %s for local and HTTP PAC sources', async (code) => {
     const error = Object.assign(new Error('resource exhausted'), { code });
     const open = vi.mocked(fsPromises.open).mockRejectedValueOnce(error);
     const get = vi.spyOn(axios, 'get').mockRejectedValueOnce(error);
@@ -90,6 +90,19 @@ describe('PAC download cache', () => {
       await vi.advanceTimersByTimeAsync(0);
       get.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  it.each(['ENOMEM', 'EAI_MEMORY'])('rejects %s from the PAC DNS lookup through the HTTP adapter', async (code) => {
+    const lookup = vi.spyOn(dns, 'lookup').mockImplementation(((_host, _options, callback) => {
+      process.nextTick(() => callback(Object.assign(new Error('out of memory'), { code })));
+    }) as typeof dns.lookup);
+    try {
+      await expect(getPacScript('http://dns-' + code.toLowerCase().replace('_', '-') + '.test/pac', {}))
+        .rejects.toBeInstanceOf(PacLoaderBusyError);
+      expect(lookup).toHaveBeenCalledOnce();
+    } finally {
+      lookup.mockRestore();
     }
   });
 

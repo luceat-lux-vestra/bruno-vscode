@@ -468,6 +468,9 @@ describe('logConnection', () => {
     const proxy = http.createServer((_req, res) => res.end('ok'));
     let requests = 0;
     proxy.on('request', () => { requests++; });
+    const socketClosed = new Promise<void>((resolve) => {
+      proxy.once('connection', (socket) => socket.once('close', () => resolve()));
+    });
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
     let agent: http.Agent | undefined;
     let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -517,6 +520,10 @@ describe('logConnection', () => {
         expect(requests).toBe(1);
       } else {
         await expect(done).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+        // The client can reject before the server has parsed buffered bytes.
+        await Promise.race([socketClosed, new Promise<never>((_, reject) => {
+          watchdog = setTimeout(() => reject(new Error('Proxy socket did not close')), 2000);
+        })]).finally(() => clearTimeout(watchdog));
         expect(requests).toBe(0);
       }
       expect(wasReused).toBe(reused);

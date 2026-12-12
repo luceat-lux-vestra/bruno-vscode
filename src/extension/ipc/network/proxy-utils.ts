@@ -8,7 +8,7 @@ import { Worker } from 'worker_threads';
 import { createHash } from 'crypto';
 import type { AxiosRequestConfig } from 'axios';
 import type { ProxyConfigInput as ProxyConfig } from '@bruno-types/app/preferences';
-import { getPacScript, invalidatePacScript } from './pac-script-cache';
+import { getPacScript, invalidatePacScript, isPacResourceError } from './pac-script-cache';
 import { confirmSystemProxyReplacement, discoverSystemProxy, type PacProvider } from './system-proxy-discovery';
 import { createRequestDeadline, monotonicNow, waitForProxyResolution, type RequestDeadline } from './request-lifecycle';
 import { HttpProxyAgent } from 'http-proxy-agent';
@@ -113,6 +113,15 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
           }
           system = replacement;
         }
+        // Environment changes can start a new lookup during either await.
+        // Only return a route whose PAC policy can be recorded for the next lookup.
+        if (discovery !== entry) {
+          if (!discovery) {
+            throw new Error('System proxy discovery failed; retry to refresh PAC configuration');
+          }
+
+          return discovery.result;
+        }
         const snapshot = {
           ...system,
           http_proxy: environment.http_proxy || system.http_proxy,
@@ -123,10 +132,8 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
         // An environment-only fallback is retryable, even without a known PAC.
         entry.expiresAt = system.discoveryError || system.source === 'environment' ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
         entry.snapshot = snapshot;
-        if (discovery === entry) {
-          knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
-          publishSystemProxySnapshot(snapshot);
-        }
+        knownPac = system.pac_url ? { url: system.pac_url, provider: system.pacProvider || 'unknown' } : undefined;
+        publishSystemProxySnapshot(snapshot);
 
         return snapshot;
       }).catch((error) => {
@@ -274,8 +281,6 @@ const PAC_EVALUATION_TIMEOUT_MS = 5000;
 const MAX_ACTIVE_PAC_WORKERS = 4;
 let activePacWorkers = 0;
 const pacWorkerBusyError = (): Error => Object.assign(new Error('PAC evaluator is busy; retry the request'), { code: 'EBUSY' });
-const isWorkerResourceError = (error: unknown): boolean =>
-  ['ERR_WORKER_INIT_FAILED', 'ERR_WORKER_OUT_OF_MEMORY', 'EAGAIN', 'ENOMEM', 'EMFILE', 'ENFILE'].includes((error as NodeJS.ErrnoException)?.code || '');
 
 type PacWorkerResult =
   | { kind: 'directive'; directive: string | null }
@@ -316,7 +321,7 @@ const resolvePacProxy = async (
           workerData: { script, requestUrl: target.href }
         });
       } catch (error) {
-        if (isWorkerResourceError(error)) {
+        if (isPacResourceError(error)) {
           reject(pacWorkerBusyError());
 
           return;
@@ -331,7 +336,7 @@ const resolvePacProxy = async (
         // A reported initialization failure is independent of caller cancellation
         // during cleanup; only the exact failed cache entry may be evicted.
         if (message.kind === 'initialization-failed') {
-          if (isWorkerResourceError(message)) {
+          if (isPacResourceError(message)) {
             reject(pacWorkerBusyError());
 
             return;
@@ -343,7 +348,7 @@ const resolvePacProxy = async (
         resolve(message);
       });
       worker.once('error', (error) => {
-        if (isWorkerResourceError(error)) {
+        if (isPacResourceError(error)) {
           reject(pacWorkerBusyError());
         } else {
           resolve({ kind: 'resolution-failed' });

@@ -61,21 +61,30 @@ const connectSocks = async (
       remainingRequestTime(deadline);
     }
     const handshakeTimeout = agent.timeout || DEFAULT_SOCKS_TIMEOUT;
-    const handshakeStart = monotonicNow();
+    const handshakeEnd = monotonicNow() + handshakeTimeout;
+    const remainingHandshakeTime = () => {
+      if (deadline) {
+        remainingRequestTime(deadline);
+      }
+      const remaining = handshakeEnd - monotonicNow();
+      if (remaining <= 0) {
+        throw new Error('SOCKS proxy connection timed out');
+      }
+
+      return Math.ceil(remaining);
+    };
     socket = net.connect({ ...agent.socketOptions, host: agent.proxy.host, port: agent.proxy.port });
     signal.addEventListener('abort', abort, { once: true });
     handshakeTimer = setTimeout(() => socket?.destroy(new Error('SOCKS proxy connection timed out')), handshakeTimeout);
     await once(socket, 'connect', { signal });
     signal.throwIfAborted();
-    if (deadline) {
-      remainingRequestTime(deadline);
-    }
+    const timeout = remainingHandshakeTime();
     try {
       await SocksClient.createConnection({
         proxy: agent.proxy,
         destination: { host: destination, port: Number(port) },
         command: 'connect',
-        timeout: Math.max(1, handshakeTimeout - (monotonicNow() - handshakeStart)),
+        timeout,
         existing_socket: socket
       });
     } catch (error) {
@@ -91,9 +100,7 @@ const connectSocks = async (
       throw new Error(message || 'SOCKS proxy negotiation failed');
     }
     signal.throwIfAborted();
-    if (deadline) {
-      remainingRequestTime(deadline);
-    }
+    remainingHandshakeTime();
 
     if (options.secureEndpoint) {
       const { host: tlsHost, port: _port, path: _path, ...tlsOptions } = options;
@@ -106,11 +113,9 @@ const connectSocks = async (
       });
       // If TLS fails before assignment, close the underlying SOCKS connection too.
       tunnel.once('error', () => socket?.destroy());
+      remainingHandshakeTime();
     }
-    // Transfer ownership only when the request receives the socket, not at handshake completion.
-    if (deadline) {
-      remainingRequestTime(deadline);
-    }
+    // Keep ownership through the handoff, including TLS setup.
     request.once('socket', release);
     request.once('close', release);
 

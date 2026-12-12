@@ -260,33 +260,33 @@ export const confirmSystemProxyReplacement = async (
   // Read the replacement after the mode check, including when a formerly
   // empty KDE configuration has just switched to manual.
   const kdeMode = await readKdeReplacementMode(read);
-  let replacement: SystemProxyConfig;
-  if (kdeMode === '1') {
-    // The shared resolver collapses a failed key read into an empty value.
-    // Use the verified keys themselves when retiring a known PAC.
-    const get = (key: string) => read('kreadconfig5', ['--default', '', '--group', 'Proxy Settings', '--key', key]);
-    const values = await confirmManualSettings(() => Promise.all([get('httpProxy'), get('httpsProxy'), get('NoProxyFor')]));
-    if (!values) {
+  const get = (key: string) => read('kreadconfig5', ['--default', '', '--group', 'Proxy Settings', '--key', key]);
+  const readManual = () => Promise.all([get('httpProxy'), get('httpsProxy'), get('NoProxyFor')]);
+  const manual = kdeMode === '1' ? await readManual() : undefined;
+  const replacement: SystemProxyConfig = manual ? { source: 'linux-system' } : await rediscover();
+  if (replacement.pac_url) {
+    return replacement;
+  }
+  // GNOME takes precedence. Bracket this check with the two KDE reads
+  // so neither a mode change nor a change of endpoint can go unnoticed.
+  const after = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
+  if (!after || after.source) {
+    return after;
+  }
+  if (manual) {
+    const confirmed = await readManual();
+    if (!manual.every((value, index) => typeof value === 'string' && value === confirmed[index]) ||
+        await readKdeReplacementMode(read) !== '1') {
       return null;
     }
-    const [http, https, bypass] = values;
-    replacement = {
+    const [http, https, bypass] = manual;
+
+    return {
       source: 'linux-system',
       http_proxy: linuxEndpoint(http),
       https_proxy: linuxEndpoint(https),
       no_proxy: normalizeBypass(bypass)
     };
-  } else {
-    replacement = await rediscover();
-    if (replacement.pac_url) {
-      return replacement;
-    }
-  }
-  // GNOME takes precedence. Confirm that KDE still selects this route
-  // after the last GNOME read, which may itself take several commands.
-  const after = await readGnomeReplacement(read, replacement.source?.startsWith('linux-system') === true);
-  if (!after || after.source) {
-    return after;
   }
 
   return kdeMode && kdeMode === await readKdeReplacementMode(read) ? replacement : null;
@@ -327,6 +327,7 @@ export const discoverSystemProxy = (resolve = getSystemProxy, platform = process
       if (platform === 'linux' && system.source?.startsWith('linux-system')) {
         return { ...system, http_proxy: linuxEndpoint(system.http_proxy), https_proxy: linuxEndpoint(system.https_proxy) };
       }
+
       // The pinned macOS resolver reports macos-system even for an empty
       // successful scutil result. Only its failure path returns environment.
       return platform === 'darwin' && system.source === 'environment' ? { ...system, discoveryError: true } : system;

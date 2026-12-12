@@ -109,14 +109,14 @@ const matchesCidr = (host: string, entry: string): boolean => {
   return subnet.check(candidate, family);
 };
 
-const splitHostPort = (entry: string): { host: string; port: number } | undefined => {
+const splitHostPort = (entry: string): { host: string; port?: number } | undefined => {
   if (entry.startsWith('[') || entry.startsWith('*[')) {
     const match = /^(\*?\[[^\[\]]+\])(?::(\d+))?$/.exec(entry);
     if (!match || !net.isIPv6(match[1].replace(/^\*/, '').slice(1, -1))) {
       return undefined;
     }
 
-    return { host: match[1], port: Number(match[2] || 0) };
+    return { host: match[1], port: match[2] === undefined ? undefined : Number(match[2]) };
   }
   if (entry.includes('[') || entry.includes(']')) {
     return undefined;
@@ -124,7 +124,7 @@ const splitHostPort = (entry: string): { host: string; port: number } | undefine
   // A bare IPv6 address has no port; only bracketed IPv6 can specify one.
   const match = /^([^:]+):(\d+)$/.exec(entry);
 
-  return match ? { host: match[1], port: Number(match[2]) } : { host: entry, port: 0 };
+  return match ? { host: match[1], port: Number(match[2]) } : { host: entry };
 };
 
 /**
@@ -138,7 +138,7 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
   if (!host) {
     return false;
   }
-  const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+  const port = target.port ? Number(target.port) : (target.protocol === 'https:' ? 443 : 80);
 
   const entries = (bypass || '').split(/[,;\s]+/);
   if (windowsBypass === 'wininet' && ['localhost', 'loopback', '127.0.0.1', '::1'].includes(host) &&
@@ -171,7 +171,7 @@ export const matchesSystemBypass = (target: URL, bypass?: string | null, windows
       return matchesCidr(target.hostname, entry);
     }
     const parsed = splitHostPort(entry);
-    if (!parsed || (parsed.port && parsed.port !== port)) {
+    if (!parsed || (parsed.port !== undefined && parsed.port !== port)) {
       return false;
     }
     if (parsed.host === '*') {

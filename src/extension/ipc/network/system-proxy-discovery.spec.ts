@@ -299,6 +299,23 @@ describe('confirmed PAC removal', () => {
       .resolves.toMatchObject({ http_proxy: current.http_proxy });
   });
 
+  it.each(['httpProxy', 'httpsProxy', 'NoProxyFor'])('rejects a change to KDE %s during the final GNOME check', async (key) => {
+    let checks = 0;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'gsettings') {
+        checks++;
+
+        return "'none'";
+      }
+      if (args.at(-1) === 'ProxyType') {
+        return '1';
+      }
+
+      return args.at(-1) === key && checks > 1 ? 'new.test:3128' : 'old.test:3128';
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, async () => candidate, read)).resolves.toBeNull();
+  });
+
   it('refuses a KDE route when a PAC appears during the final GNOME check', async () => {
     let gnomeChecks = 0;
     const read = async (command: string, args: string[]) => {

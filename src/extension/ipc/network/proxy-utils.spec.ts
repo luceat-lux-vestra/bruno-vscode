@@ -1,11 +1,11 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import type { HttpProxyAgent } from 'http-proxy-agent';
-import { createRequestAgent, getSystemProxyConfig, refreshSystemProxySnapshot, resolveProxyRoute, setSystemProxySnapshotListener } from './proxy-utils';
+import { createRequestAgent, resolveProxyRoute } from './proxy-utils';
 import { Readable } from 'stream';
 import axios, { AxiosError } from 'axios';
 import http from 'http';
@@ -101,7 +101,19 @@ const resolveProxyUrl = async (...args: Parameters<typeof resolveProxyRoute>): P
   return route.kind === 'proxy' ? route.url : undefined;
 };
 
-describe('proxy routing using the shared requests package', () => {
+describe('system proxy discovery', () => {
+  type ProxyUtils = typeof import('./proxy-utils');
+  let getSystemProxyConfig: ProxyUtils['getSystemProxyConfig'];
+  let refreshSystemProxySnapshot: ProxyUtils['refreshSystemProxySnapshot'];
+  let setSystemProxySnapshotListener: ProxyUtils['setSystemProxySnapshotListener'];
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.mocked(discoverSystemProxy).mockReset();
+    vi.mocked(confirmSystemProxyReplacement).mockReset();
+    ({ getSystemProxyConfig, refreshSystemProxySnapshot, setSystemProxySnapshotListener } = await import('./proxy-utils'));
+  });
+
   it('preserves scheme-less environment routing without rewriting explicit schemes', async () => {
     const names = ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
     const clearNames = process.platform === 'win32' ? names : [...names, ...names.map((name) => name.toUpperCase())];
@@ -279,6 +291,39 @@ describe('proxy routing using the shared requests package', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+
+  it('uses the current discovery when a superseded lookup finds a PAC', async () => {
+    const discover = vi.mocked(discoverSystemProxy);
+    try {
+      vi.stubEnv('http_proxy', 'http://first.test:8080');
+      discover.mockResolvedValueOnce({ pac_url: 'https://old.test/pac', pacProvider: 'linux' });
+      const first = getSystemProxyConfig();
+      vi.stubEnv('http_proxy', 'http://next.test:8080');
+      discover.mockResolvedValueOnce({ source: 'linux-system', pac_url: 'https://new.test/pac', pacProvider: 'linux' });
+      const current = getSystemProxyConfig();
+      expect(await first).toBe(await current);
+      expect((await current).pac_url).toBe('https://new.test/pac');
+      vi.stubEnv('http_proxy', '');
+      discover.mockResolvedValueOnce({ source: 'environment' });
+      await expect(getSystemProxyConfig()).rejects.toThrow('discovery failed');
+      expect(confirmSystemProxyReplacement).toHaveBeenCalledWith('linux', { source: 'environment' }, discover);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe('proxy routing using the shared requests package', () => {
+  it.each(['printer', '[2001:db8::1]'])('distinguishes omitted and explicit bypass ports for %s', async (host) => {
+    const route = (port: number, rule: string) => resolveProxyRoute(new URL('http://' + host + ':' + port), 'system',
+      undefined, { http_proxy: 'http://proxy.test:8080', no_proxy: host + rule });
+    expect((await route(8080, ':0')).kind).toBe('proxy');
+    expect((await route(0, ':80')).kind).toBe('proxy');
+    expect((await route(8080, ':8080')).kind).toBe('direct');
+    expect((await route(8000, ':8080')).kind).toBe('proxy');
+    expect((await route(8000, '')).kind).toBe('direct');
   });
 
   it('rejects an unverified WinINet discovery before considering bypass or the host fallback', async () => {
@@ -586,6 +631,38 @@ describe('proxy routing using the shared requests package', () => {
       expect(socket.destroyed).toBe(true);
     } finally {
       vi.useRealTimers();
+      connect.mockRestore();
+      negotiate.mockRestore();
+      socket.destroy();
+      agent.destroy();
+    }
+  });
+
+  it.each(['connect', 'negotiation'])('checks the SOCKS budget after %s even without a request deadline', async (stage) => {
+    const agent = createRequestAgent(new URL('http://target.test'), new URL('socks5h://proxy.test:1080'), {}) as SocksProxyAgent;
+    const socket = new net.Socket();
+    const connect = vi.spyOn(net, 'connect').mockReturnValue(socket);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const negotiate = vi.spyOn(SocksClient, 'createConnection').mockImplementation(async () => {
+      clock.mockReturnValue(30_000);
+
+      return { socket };
+    });
+    const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
+    try {
+      pendingProxyConnections.set(request, { signal: new AbortController().signal, onStart: vi.fn() });
+      const pending = agent.connect(request, { host: 'target.test', port: 80, secureEndpoint: false });
+      clock.mockReturnValue(stage === 'connect' ? 30_000 : 10_000);
+      socket.emit('connect');
+      await expect(pending).rejects.toThrow('SOCKS proxy connection timed out');
+      if (stage === 'connect') {
+        expect(negotiate).not.toHaveBeenCalled();
+      } else {
+        expect(negotiate).toHaveBeenCalledWith(expect.objectContaining({ timeout: 20_000 }));
+      }
+      expect(socket.destroyed).toBe(true);
+    } finally {
+      clock.mockRestore();
       connect.mockRestore();
       negotiate.mockRestore();
       socket.destroy();
