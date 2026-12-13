@@ -28,6 +28,7 @@ export interface SystemProxyConfig {
   source?: string;
   windowsBypass?: 'wininet' | 'winhttp';
   kdeBypass?: 'only' | 'exclude';
+  macosSimpleHostBypass?: boolean;
   pacProvider?: PacProvider;
   discoveryError?: boolean;
   macosVerified?: boolean;
@@ -139,7 +140,8 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
             ? environment.no_proxy.split(',').filter((entry) => entry.toLowerCase() !== '<local>').join(',')
             : system.no_proxy?.trim(),
           windowsBypass: environment.no_proxy ? undefined : system.windowsBypass,
-          kdeBypass: environment.no_proxy ? undefined : system.kdeBypass
+          kdeBypass: environment.no_proxy ? undefined : system.kdeBypass,
+          macosSimpleHostBypass: environment.no_proxy ? undefined : system.macosSimpleHostBypass
         };
         // An environment-only fallback is retryable, even without a known PAC.
         // WinINet and WinHTTP cannot establish atomic joint absence.
@@ -469,7 +471,8 @@ export const resolveProxyRoute = async (
     return proxy ? { kind: 'proxy', url: proxy } : { kind: 'direct' };
   }
   if (mode === 'system') {
-    const matched = matchesSystemBypass(target, system?.no_proxy, system?.kdeBypass ? 'kde' : system?.windowsBypass, explicitPort);
+    const matched = matchesSystemBypass(target, system?.no_proxy, system?.kdeBypass ? 'kde' : system?.windowsBypass,
+      explicitPort, system?.macosSimpleHostBypass);
     if (system?.kdeBypass === 'only' ? !matched : matched) {
       return { kind: 'direct' };
     }

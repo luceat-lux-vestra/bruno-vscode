@@ -844,6 +844,7 @@ export const discoverSystemProxy = (
     });
   }
 
+  const environmentBypass = normalizeBypass(process.env.no_proxy) || normalizeBypass(process.env.NO_PROXY);
   const saved = new Map<string, string>();
   try {
     for (const key of Object.keys(process.env)) {
@@ -876,7 +877,16 @@ export const discoverSystemProxy = (
 
       // The pinned macOS resolver reports macos-system even for an empty
       // successful scutil result. Only its failure path returns environment.
-      return platform === 'darwin' && system.source === 'environment' ? { ...system, discoveryError: true, macosVerified: false } : system;
+      if (platform === 'darwin' && system.source === 'environment') {
+        return { ...system, discoveryError: true, macosVerified: false };
+      }
+      // Only a native macOS exclusion list gives <local> its simple-host
+      // meaning. Keep the remaining bypass grammar and environment overrides.
+      if (platform === 'darwin' && system.source?.startsWith('macos-system') && !environmentBypass &&
+          system.no_proxy?.split(/[,;\s]+/).some((entry) => entry.toLowerCase() === '<local>')) {
+        return { ...system, macosSimpleHostBypass: true };
+      }
+      return system;
     });
   } finally {
     for (const [key, value] of saved) {

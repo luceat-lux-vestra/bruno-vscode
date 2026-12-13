@@ -134,7 +134,8 @@ const splitHostPort = (entry: string): { host: string; port?: number } | undefin
  * Manual proxy matching and PAC evaluation remain in the shared package.
  */
 export const matchesSystemBypass = (
-  target: URL, bypass?: string | null, provider?: 'wininet' | 'winhttp' | 'kde', explicitPort = !!target.port
+  target: URL, bypass?: string | null, provider?: 'wininet' | 'winhttp' | 'kde', explicitPort = !!target.port,
+  macosSimpleHostBypass = false
 ): boolean => {
   const windowsBypass = provider === 'wininet' || provider === 'winhttp';
   const host = normalizeHost(target.hostname);
@@ -177,8 +178,8 @@ export const matchesSystemBypass = (
     if (entry === '*') {
       return true;
     }
-    // Native Windows and KDE lists recognize simple hostnames.
-    if (provider && entry.toLowerCase() === '<local>') {
+    // Native Windows, KDE and macOS lists recognize simple hostnames.
+    if ((provider || macosSimpleHostBypass) && entry.toLowerCase() === '<local>') {
       return !net.isIP(host) && !target.hostname.includes('.');
     }
     // Invalid CIDR entries must not fall through to hostname matching.

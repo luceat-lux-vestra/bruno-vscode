@@ -30,6 +30,24 @@ describe('system proxy discovery environment boundary', () => {
     await expect(discoverSystemProxy(async () => direct, 'darwin')).resolves.toEqual(direct);
   });
 
+  it('marks native macOS simple-host exclusions but not environment tokens', async () => {
+    const native = { source: 'macos-system', http_proxy: 'http://proxy.test:8080', no_proxy: '<local>,other.test' };
+    vi.stubEnv('no_proxy', '');
+    if (process.platform !== 'win32') {
+      vi.stubEnv('NO_PROXY', '');
+    }
+    try {
+      await expect(discoverSystemProxy(async () => native, 'darwin')).resolves.toEqual({ ...native, macosSimpleHostBypass: true });
+      vi.stubEnv('no_proxy', '<local>');
+      await expect(discoverSystemProxy(async () => native, 'darwin')).resolves.toEqual(native);
+      vi.stubEnv('no_proxy', '');
+      await expect(discoverSystemProxy(async () => ({ ...native, source: 'environment' }), 'darwin'))
+        .resolves.not.toHaveProperty('macosSimpleHostBypass');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('normalizes blank overrides only during the synchronous shared capture', async () => {
     vi.stubEnv('http_proxy', '  ');
     vi.stubEnv('no_proxy', ', ; ');

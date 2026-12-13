@@ -140,6 +140,18 @@ describe('system proxy discovery', () => {
     }
   });
 
+  it('clears native macOS simple-host semantics for an environment bypass override', async () => {
+    vi.stubEnv('no_proxy', '<local>,other.test');
+    try {
+      vi.mocked(discoverSystemProxy).mockResolvedValue({ source: 'macos-system', no_proxy: '<local>', macosSimpleHostBypass: true });
+      const current = await getSystemProxyConfig();
+      expect(current.macosSimpleHostBypass).toBeUndefined();
+      expect(current.no_proxy).toBe('other.test');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('preserves scheme-less environment routing without rewriting explicit schemes', async () => {
     const names = ['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
     const clearNames = process.platform === 'win32' ? names : [...names, ...names.map((name) => name.toUpperCase())];
@@ -651,6 +663,19 @@ describe('proxy routing using the shared requests package', () => {
     for (const target of ['http://printer.example/', 'http://printer./', 'http://192.0.2.1/', 'http://[2001:db8::1]/']) {
       expect((await resolveProxyRoute(new URL(target), 'system', undefined, system)).kind).toBe('proxy');
     }
+  });
+
+  it('honors native macOS simple-host exclusions without enabling Windows matching', async () => {
+    const system = { http_proxy: 'http://proxy.example.com:8080', https_proxy: 'http://proxy.example.com:8080',
+      no_proxy: '<local>,printer*,other.example', macosSimpleHostBypass: true };
+    for (const target of ['http://printer/', 'https://PRINTER:8443/', 'http://other.example/']) {
+      expect((await resolveProxyRoute(new URL(target), 'system', undefined, system)).kind).toBe('direct');
+    }
+    for (const target of ['http://printer.example/', 'http://printer./', 'http://192.0.2.1/', 'http://[2001:db8::1]/']) {
+      expect((await resolveProxyRoute(new URL(target), 'system', undefined, system)).kind).toBe('proxy');
+    }
+    expect((await resolveProxyRoute(new URL('http://printer/'), 'system', undefined,
+      { ...system, macosSimpleHostBypass: undefined })).kind).toBe('proxy');
   });
 
   it('preserves system IPv4 and IPv6 CIDR exclusions without bypassing outside addresses', async () => {
