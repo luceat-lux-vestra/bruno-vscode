@@ -36,7 +36,8 @@ const readSnapshot = (state: StorageState): OAuth2DataForCollection[] => {
 };
 // Memento persists the entire value, not individual credentials. Serialize
 // mutations and build each write from the last acknowledged snapshot.
-const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[] | undefined): Promise<boolean> => {
+const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[] | undefined,
+  verify?: (observed: OAuth2DataForCollection[], previous: OAuth2DataForCollection[]) => boolean): Promise<boolean> => {
   const run = async () => {
     try {
       const previous = readSnapshot(state);
@@ -60,7 +61,7 @@ const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]
         state.rejected = undefined;
         // An external notification can replace the value before the flush.
         // Acknowledgement alone does not prove this mutation was applied.
-        return isDeepStrictEqual(JSON.parse(JSON.stringify(observed)), expected);
+        return verify ? verify(observed, previous) : isDeepStrictEqual(JSON.parse(JSON.stringify(observed)), expected);
       } catch {
         const observed = readMemento(state);
         if (local && observed === local) {
@@ -227,7 +228,15 @@ class Oauth2Store {
           entry.credentialsId !== credentialsId || (url !== undefined && entry.url !== url)) };
         return [...collections.filter((entry) => entry.collectionUid !== collectionUid), cleared];
       };
-      const success = await mutate(state, remove);
+      // A reset is successful if none of the original targeted entries
+      // survives. An independently issued replacement must not be erased.
+      const targeted = (collections: OAuth2DataForCollection[]) =>
+        (collections.find((entry) => entry.collectionUid === collectionUid)?.credentials ?? [])
+          .filter((entry) => entry.credentialsId === credentialsId && (url === undefined || entry.url === url));
+      const success = await mutate(state, remove, (observed, previous) => {
+        const remaining = targeted(observed);
+        return targeted(previous).every((original) => !remaining.some((entry) => isDeepStrictEqual(entry, original)));
+      });
       return success ? { collectionUid } : undefined;
     } catch (err) {
       console.error('error clearing oauth2 credentials from cache', err);
