@@ -2654,7 +2654,7 @@ export const collectionsSlice = createSlice({
     },
 
     collectionAddOauth2CredentialsByUrl: (state, action: PayloadAction<CollectionAddOauth2CredentialsByUrlPayload>) => {
-      const { collectionUid, folderUid, itemUid, url, credentials, credentialsId, debugInfo, credentialsRetained, error } = action.payload;
+      const { collectionUid, folderUid, itemUid, url, credentials, credentialsId, debugInfo, credentialsRetained, error, runnerExecutionId } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (!collection) return;
 
@@ -2676,15 +2676,25 @@ export const collectionsSlice = createSlice({
         return;
       }
 
+      const data = {
+        debugInfo: debugInfo?.data || [],
+        ...(error && { error, url })
+      };
+      // Keep the historical collection timeline, but snapshot diagnostics on
+      // the exact runner result. A retry must not inherit old or manual errors.
+      if (runnerExecutionId && (collection.runnerResult?.info as { cancelTokenUid?: string } | undefined)?.cancelTokenUid === runnerExecutionId) {
+        const runnerItem = collection.runnerResult.items?.findLast((entry: any) => entry.uid === itemUid) as
+          { oauth2Diagnostics?: typeof data[] } | undefined;
+        if (runnerItem) {
+          runnerItem.oauth2Diagnostics = [...(runnerItem.oauth2Diagnostics ?? []), data];
+        }
+      }
       pushTimelineEntry(collection, {
         type: 'oauth2',
         folderUid: folderUid || null,
         itemUid: itemUid || '',
         timestamp: Date.now(),
-        data: {
-          debugInfo: debugInfo?.data || [],
-          ...(error && { error, url })
-        }
+        data
       });
     },
 

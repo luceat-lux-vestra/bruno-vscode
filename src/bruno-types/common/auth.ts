@@ -96,6 +96,8 @@ export type OAuth2CredentialsUpdate = Omit<OAuth2TokenResult, 'credentials'> & {
   credentials?: OAuth2TokenResult['credentials'];
   itemUid?: string | null;
   folderUid?: string | null;
+  /** Only the initiating runner receives execution-scoped diagnostics. */
+  runnerExecutionId?: string;
 };
 
 export type AuthMode =

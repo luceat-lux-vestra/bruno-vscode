@@ -58,7 +58,7 @@ const resolveCertsAndProxyConfigFromPayload = (
 // A request can finish after a manual fetch or clear. Publish the current
 // stored state to this collection, keeping exchange details on the origin.
 export const publishOAuth2Update = async (origin: Webview | null, update: OAuth2CredentialsUpdate): Promise<void> => {
-  const { collectionUid, itemUid, folderUid, url, credentialsId, error, debugInfo } = update;
+  const { collectionUid, itemUid, folderUid, url, credentialsId, error, debugInfo, runnerExecutionId } = update;
   const key = { collectionUid, url, credentialsId };
   const changed = update.credentialsRetained === false || (update.credentials && !update.credentialsRetained);
   if (!changed && !debugInfo && !error) {
@@ -77,7 +77,7 @@ export const publishOAuth2Update = async (origin: Webview | null, update: OAuth2
     const payload: OAuth2CredentialsUpdate = {
       ...key, itemUid, folderUid: folderUid ?? null, credentialsRetained,
       ...(!credentialsRetained && { credentials: current }),
-      ...(view === origin && { error, debugInfo })
+      ...(view === origin && { error, debugInfo, ...(runnerExecutionId && { runnerExecutionId }) })
     };
     stateManager.sendTo(view, 'main:credentials-update', payload);
   }

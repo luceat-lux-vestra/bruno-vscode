@@ -2329,7 +2329,7 @@ const registerNetworkIpc = (): void => {
             abortController.signal.throwIfAborted();
             const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context, { runnerContext: { isRunningFolder: true, delay } });
             if (scriptRequest.oauth2Credentials) {
-              await publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid });
+              await publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid, runnerExecutionId: cancelTokenUid });
             }
             if (result.status === 0) {
               abortController.signal.throwIfAborted();

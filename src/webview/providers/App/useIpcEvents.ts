@@ -488,7 +488,8 @@ const useIpcEvents = () => {
         credentials: credData.credentials ?? null,
         credentialsRetained: credData.credentialsRetained ?? (credData.credentials === undefined || (Boolean(credData.error) && !credData.credentials)),
         error: credData.error,
-        debugInfo: credData.debugInfo
+        debugInfo: credData.debugInfo,
+        runnerExecutionId: credData.runnerExecutionId
       };
       dispatch(collectionAddOauth2CredentialsByUrl(payload));
     });

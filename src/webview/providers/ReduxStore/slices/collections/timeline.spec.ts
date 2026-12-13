@@ -10,7 +10,9 @@ const {
   collectionAddOauth2CredentialsByUrl,
   runGrpcRequestEvent,
   grpcResponseReceived,
-  runWsRequestEvent
+  runWsRequestEvent,
+  runFolderEvent,
+  resetRunResults
 } = await import('./index');
 
 function makeState(items: any[], timeline?: any[]): any {
@@ -221,6 +223,36 @@ describe('streaming timelines', () => {
 });
 
 describe('collectionAddOauth2CredentialsByUrl', () => {
+  test('retains runner diagnostics only on the originating execution and item occurrence', () => {
+    let state = makeState([makeItem('req-1')]);
+    const key = { collectionUid: 'col-1', itemUid: 'req-1', url: 'https://token.test', credentialsId: 'client', credentialsRetained: true };
+    const start = (cancelTokenUid: string) => {
+      state = collectionsReducer(state, resetRunResults({ collectionUid: 'col-1' }));
+      state = collectionsReducer(state, runFolderEvent({ collectionUid: 'col-1', type: 'testrun-started', cancelTokenUid } as any));
+    };
+    const queue = (cancelTokenUid: string) => {
+      state = collectionsReducer(state, runFolderEvent({ collectionUid: 'col-1', itemUid: 'req-1', type: 'request-queued', cancelTokenUid } as any));
+    };
+    const report = (runnerExecutionId: string | undefined, error: string) => {
+      state = collectionsReducer(state, collectionAddOauth2CredentialsByUrl({ ...key, runnerExecutionId, error }));
+    };
+    start('run-1');
+    queue('run-1');
+    report('run-1', 'first failure');
+    queue('run-1');
+    report('run-1', 'second failure');
+    expect(state.collections[0].runnerResult.items.map((item: any) => item.oauth2Diagnostics?.[0]?.error))
+      .toEqual(['first failure', 'second failure']);
+    start('run-2');
+    queue('run-2');
+    report('run-1', 'late failure');
+    report(undefined, 'manual failure');
+    expect(state.collections[0].runnerResult.items[0].oauth2Diagnostics).toBeUndefined();
+    expect(state.collections[0].timeline).toHaveLength(4);
+    report('run-2', 'current failure');
+    expect(state.collections[0].runnerResult.items[0].oauth2Diagnostics[0].error).toBe('current failure');
+  });
+
   test('records a failed manual refresh before reporting the server error to the token viewer', async () => {
     const { refreshOauth2Credentials } = await import('./actions');
     const failure = { collectionUid: 'col-1', url: 'https://token.test', credentialsId: 'client',
