@@ -17,7 +17,7 @@ import { preferencesUtil } from '../../store/preferences';
 import { safeStringifyJSON } from '../../utils/common';
 import { MultipartField, createFormData, formatMultipartData, measureMultipartFiles, releaseFormData } from '../../utils/form-data';
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
-import { createRequestDeadline, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, trackAdapterResponseBody, finishResponseUpload, waitForProxyResolution, waitForRequestRead, type RequestDeadline } from './request-lifecycle';
+import { createRequestDeadline, getResponseCompletionFailure, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, trackAdapterResponseBody, finishResponseUpload, waitForProxyResolution, waitForRequestRead, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
 import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
 
@@ -215,7 +215,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       if (customAdapter && response?.data instanceof Readable) {
         trackAdapterResponseBody(response.data, response.request, budget, (error) => controller?.abort(error));
         const body = response.data;
-        if (controller && !body.destroyed && !body.readableEnded) {
+        if (controller && !body.closed && !body.readableEnded) {
           retainCallerSignal = true;
           const cleanup = () => {
             removeCallerListener();
@@ -287,16 +287,23 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       void adapter(adapterConfig).then((response) => {
         restoreCallerSignal(response.config);
         if (!rejectLateCustomResponse(response)) {
-          trackBody(response);
-          resolve(response);
+          const late = !customAdapter && !(response.data instanceof Readable) ? getResponseCompletionFailure(response.request) : undefined;
+          if (late) {
+            reject(late);
+          } else {
+            trackBody(response);
+            resolve(response);
+          }
         }
       }, (error) => {
         const response = (error as AxiosError)?.response;
         restoreCallerSignal((error as AxiosError)?.config);
         restoreCallerSignal(response?.config);
         if (!rejectLateCustomResponse(response)) {
+          const late = !customAdapter && response && !(response.data instanceof Readable)
+            ? getResponseCompletionFailure(response.request) : undefined;
           trackBody(response);
-          reject(error);
+          reject(late ?? error);
         }
       }).catch(reject);
     }).finally(() => {

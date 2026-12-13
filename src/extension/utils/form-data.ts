@@ -163,7 +163,7 @@ const filePart = (filePath: string): FilePart => {
   };
   const settleFile = async () => {
     // An asynchronous open may not have assigned its handle yet.
-    await preparing?.catch(() => undefined);
+    await preparing?.catch((): undefined => undefined);
     await closeFile();
   };
   async function* chunks() {
@@ -242,7 +242,7 @@ export const releaseFormData = (data: unknown): Promise<void> => {
   }
   // Wait for native opens, reads and closes, including unconsumed parts.
   // Disposal remains best-effort; the redirect separately bounds its wait.
-  const settled = Promise.allSettled(streams.map((stream) => stream.settleFile())).then(() => undefined);
+  const settled = Promise.allSettled(streams.map((stream) => stream.settleFile())).then((): void => undefined);
   releasedForms.set(data, settled);
 
   return settled;

@@ -245,6 +245,10 @@ export const recordResponseCompletion = (request: ClientRequest, deadline?: Requ
   }
 };
 
+/** Buffered native adapters consume the response before returning it. */
+export const getResponseCompletionFailure = (request: unknown): AxiosError | undefined =>
+  request instanceof ClientRequest ? responseCompletionTimeouts.get(request) : undefined;
+
 /** Retain the timeout that caused the transport to destroy an incomplete response. */
 export const recordResponseTeardownTimeout = (request: ClientRequest, error: AxiosError): void => {
   responseTeardownTimeouts.set(request, error);
@@ -304,14 +308,14 @@ export const trackAdapterResponseBody = (
     stream.off('error', settle);
     stream.off('close', settle);
   };
-  if (stream.readableEnded || stream.destroyed) {
+  if (stream.readableEnded || stream.closed) {
     settle();
     return;
   }
   // Observe an error even if the caller has not started consuming the body.
   stream.prependOnceListener('end', settle);
   stream.prependOnceListener('error', settle);
-  stream.once('close', settle);
+  stream.prependOnceListener('close', settle);
   cancel = scheduleRequestDeadline(deadline, () => {
     if (state.settledAt === undefined) {
       state.timeout = requestTimeoutError(deadline.timeout, deadline.policy);
@@ -358,6 +362,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   };
   stream.prependOnceListener('end', onDecodedSettlement);
   stream.prependOnceListener('error', onDecodedSettlement);
+  stream.prependOnceListener('close', onDecodedSettlement);
   // Attach the iterator before destruction so its error handler owns abort.
   const reading = (async () => {
     for await (const chunk of stream) {
@@ -407,6 +412,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     signal?.removeEventListener?.('abort', abort);
     stream.off('end', onDecodedSettlement);
     stream.off('error', onDecodedSettlement);
+    stream.off('close', onDecodedSettlement);
   }
 
   const lateResponse = request instanceof ClientRequest ? responseCompletionTimeouts.get(request) : undefined;
