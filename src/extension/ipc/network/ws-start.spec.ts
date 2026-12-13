@@ -81,6 +81,21 @@ describe('WebSocket startup after a previous close', () => {
     expect(replacement.open).toBe(true);
   });
 
+  it.each([0, 100])('rejects a settled close that still reports disconnecting (timeout=%s)', async (timeout) => {
+    const { client, dispatch, complete } = fixture();
+    // An already settled promise with a persistent status must not spin
+    // in microtasks, even when the request has no deadline.
+    client.close.mockResolvedValue(undefined);
+    try {
+      await expect(startAfterWebSocketClose(client, 'request', new AbortController().signal,
+        createRequestDeadline(timeout), timeout, dispatch)).rejects.toMatchObject({ code: 'EBUSY' });
+      expect(client.close).toHaveBeenCalledOnce();
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      complete();
+    }
+  });
+
   it.each(['connected', 'connecting', 'disconnected'])('does not close a %s connection', async (status) => {
     const { client, dispatch } = fixture();
     client.connectionStatus.mockReturnValue(status);
