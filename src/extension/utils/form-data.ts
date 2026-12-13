@@ -90,6 +90,7 @@ export const formatMultipartData = (multipartData: MultipartField[], boundary: s
 // A file descriptor can remain open under network backpressure. Limit those
 // independently of the shared native read slots used for actual I/O.
 const MAX_MULTIPART_HANDLES = 64;
+const MAX_RETAINED_PARTS_PER_FORM = MAX_MULTIPART_HANDLES / 2;
 let openParts = 0;
 type FilePart = Readable & {
   path: string;
@@ -127,7 +128,15 @@ const filePart = (filePath: string): FilePart => {
 
       return;
     }
-    await withLocalReadSlot(async () => {
+    // Reopens belong to an admitted upload and may wait for native I/O.
+    // Preparation remains fail-fast. Never hold a native read reservation
+    // while waiting for descriptor capacity.
+    const admit = measured && !measureOnly
+      ? (work: () => Promise<void>) => withStreamingReadSlot(work, signal)
+      : withLocalReadSlot<void>;
+    await admit(async () => {
+      signal.throwIfAborted();
+      readController.signal.throwIfAborted();
       if (openParts >= MAX_MULTIPART_HANDLES) {
         throw Object.assign(new Error('Multipart files are busy, retry the request'), { code: 'EBUSY' });
       }
@@ -228,7 +237,7 @@ export const measureMultipartFiles = async (form: FormData, signal: AbortSignal)
     return undefined;
   }
   try {
-    const measureOnly = parts.length > MAX_MULTIPART_HANDLES;
+    const measureOnly = parts.length > MAX_RETAINED_PARTS_PER_FORM;
     for (const part of parts) {
       await part.prepare(signal, measureOnly);
     }

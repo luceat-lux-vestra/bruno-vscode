@@ -2880,7 +2880,7 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
-  it.each([3, 65])('uploads %i parts with measured Content-Length and bounded descriptors', async (count) => {
+  it.each([3, 32, 33, 65])('uploads %i parts with measured Content-Length and bounded descriptors', async (count) => {
     await withFile(async (directory, file) => {
       const open = vi.spyOn(fs.promises, 'open');
       const chunks: Buffer[] = [];
@@ -2898,7 +2898,7 @@ describe('multipart file stream lifecycle', () => {
         await once(local, 'listening');
         const response = await instance.post('http://127.0.0.1:' + (local.address() as net.AddressInfo).port, form, { headers: form.getHeaders() });
         await readResponseBody(response.data, response.request);
-        expect(open).toHaveBeenCalledTimes(count > 64 ? count * 2 : count);
+        expect(open).toHaveBeenCalledTimes(count > 32 ? count * 2 : count);
         expect(Buffer.concat(chunks).toString().match(/multipart payload/g)).toHaveLength(count);
         expect(declaredLength).toBe(String(Buffer.concat(chunks).length));
         const handles = await Promise.all(open.mock.results.map(({ value }) => value));
@@ -2911,6 +2911,45 @@ describe('multipart file stream lifecycle', () => {
         if (local.listening) {
           await new Promise<void>((resolve) => local.close(() => resolve()));
         }
+      }
+    });
+  });
+
+  it('lets a measured large form and another form coexist, and queues streaming reopens', async () => {
+    await withFile(async (directory, file) => {
+      const open = vi.spyOn(fs.promises, 'open');
+      const large = createFormData([{ name: 'upload', type: 'file', value: Array(64).fill(file) }], directory);
+      const small = createFormData([{ name: 'upload', type: 'file', value: [file] }], directory);
+      let releaseFirst: (() => void) | undefined;
+      let releaseSecond: (() => void) | undefined;
+      try {
+        const length = await measureMultipartFiles(large, new AbortController().signal);
+        const measuredHandles = await Promise.all(open.mock.results.map(({ value }) => value));
+        expect(measuredHandles.every((handle) => handle.fd === -1)).toBe(true);
+        await expect(measureMultipartFiles(small, new AbortController().signal)).resolves.toBeGreaterThan(0);
+        releaseFirst = reserveLocalReadSlot();
+        releaseSecond = reserveLocalReadSlot();
+        const chunks: Buffer[] = [];
+        const complete = new Promise<void>((resolve, reject) => {
+          large.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+          large.once('end', resolve);
+          large.once('error', reject);
+        });
+        // Observe a rejection even if an assertion fails before the await.
+        void complete.catch(() => undefined);
+        large.resume();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(open).toHaveBeenCalledTimes(65);
+        releaseFirst();
+        releaseSecond();
+        await complete;
+        expect(Buffer.concat(chunks).length).toBe(length);
+        expect(open).toHaveBeenCalledTimes(129);
+      } finally {
+        releaseFirst?.();
+        releaseSecond?.();
+        await Promise.all([releaseFormData(large), releaseFormData(small)]);
+        open.mockRestore();
       }
     });
   });
@@ -2944,7 +2983,7 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
-  it('waits for all 64 previous multipart descriptors before replaying an early 307', async () => {
+  it('waits for all retained multipart descriptors before replaying an early 307', async () => {
     await withFile(async (directory, file) => {
       await writeFile(file, Buffer.alloc(16 * 1024 * 1024, 97));
       const small = join(directory, 'small.txt');
@@ -2965,7 +3004,7 @@ describe('multipart file stream lifecycle', () => {
         }
       });
       const open = vi.spyOn(fs.promises, 'open');
-      const fields = [{ name: 'upload', type: 'file', value: [file, ...Array(63).fill(small)] }];
+      const fields = [{ name: 'upload', type: 'file', value: [file, ...Array(31).fill(small)] }];
       const form = createFormData(fields, directory);
       const instance = createAxiosInstance({ proxyMode: 'off', collectionPath: directory, timeout: 10000 });
       try {
@@ -2977,7 +3016,7 @@ describe('multipart file stream lifecycle', () => {
         } as InternalAxiosRequestConfig);
         expect((await readResponseBody(response.data, response.request)).toString()).toBe('ok');
         expect(received).toBeGreaterThan(16 * 1024 * 1024);
-        expect(open).toHaveBeenCalledTimes(128);
+        expect(open).toHaveBeenCalledTimes(64);
       } finally {
         instance.dispose();
         await releaseFormData(form);

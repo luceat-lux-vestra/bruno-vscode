@@ -880,7 +880,10 @@ describe('OAuth2 browser fallback diagnostics', () => {
       });
       await expect(result).rejects.toMatchObject({ message: expected, update: {
         ...key, error: expected, credentials: null, credentialsRetained: newer,
-        debugInfo: { data: [expect.objectContaining({ response: expect.objectContaining({ status: 400 }) })] }
+        debugInfo: { data: [
+          expect.objectContaining({ response: expect.objectContaining({ status: 400 }) }),
+          expect.objectContaining({ response: expect.objectContaining({ status: '-', statusText: expected }) })
+        ] }
       } });
       if (newer) expect(stored).toMatchObject({ access_token: 'newer' });
       else expect(stored).toBeNull();

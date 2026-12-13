@@ -748,8 +748,9 @@ export const getOAuth2TokenUsingAuthorizationCode = trackGrant(async ({ request,
     ]);
     const error = cause instanceof Error && safeBrowserErrors.has(cause.message)
       ? cause.message : 'OAuth2 browser authorization failed';
-    // Abort the API call as before, but keep the preceding refresh on its timeline.
-    throw new OAuth2AuthorizationError({ ...key, error, credentials: null, debugInfo: resolved.debugInfo,
+    // Keep the completed refresh and browser failure as separate timeline rows.
+    const debugInfo = { data: [...(resolved.debugInfo?.data ?? []), buildBrowserStepDetails(authorizationUrl, error)] };
+    throw new OAuth2AuthorizationError({ ...key, error, credentials: null, debugInfo,
       credentialsRetained: pending.replaced || !resolved.invalidated || credentialsReplaced(key, resolved.invalidated) });
   }
 

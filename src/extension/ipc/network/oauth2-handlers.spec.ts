@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { Webview } from 'vscode';
 import { stateManager } from '../../webview/state-manager';
 import { oauth2Store } from '../../utils/oauth2';
-import { publishOAuth2Update } from './oauth2-handlers';
+import { publishOAuth2Update, registerOAuth2Handlers } from './oauth2-handlers';
+import { handleInvoke } from '../handlers';
 
 const key = { collectionUid: 'collection', url: 'https://token.test', credentialsId: 'client' };
 const debugInfo = { data: [{ request: 'private' }] };
@@ -67,4 +68,21 @@ it('keeps diagnostics private and clears only on explicit invalidation', () => {
   expect(peer.postMessage.mock.calls[0][0].args[0]).toEqual({
     ...key, itemUid: undefined, folderUid: null, credentialsRetained: false, credentials: null
   });
+});
+
+it('publishes a successful manual clear to the collection without exchange diagnostics', async () => {
+  const origin = open(key.collectionUid);
+  const peer = open(key.collectionUid);
+  const other = open('other');
+  const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => undefined);
+  vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(null);
+  registerOAuth2Handlers();
+  await handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]);
+  expect(clear).toHaveBeenCalledWith(key);
+  const event = { type: 'event', channel: 'main:credentials-update', args: [{
+    ...key, itemUid: undefined, folderUid: null, credentialsRetained: false, credentials: null
+  }] };
+  expect(origin.postMessage).toHaveBeenCalledExactlyOnceWith(event);
+  expect(peer.postMessage).toHaveBeenCalledExactlyOnceWith(event);
+  expect(other.postMessage).not.toHaveBeenCalled();
 });

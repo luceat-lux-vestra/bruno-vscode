@@ -124,6 +124,7 @@ export function registerOAuth2Handlers(): void {
   registerHandler('clear-oauth2-cache', async (args) => {
     const [collectionUid, url, credentialsId] = args as [string, string, string];
     clearOauth2Credentials({ collectionUid, url, credentialsId });
+    publishOAuth2Update(null, { collectionUid, url, credentialsId, credentials: null, credentialsRetained: false });
   });
 
   // Check if browser authorization is in progress
