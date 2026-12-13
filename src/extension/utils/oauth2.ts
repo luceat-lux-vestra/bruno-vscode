@@ -200,14 +200,16 @@ export const persistOauth2Credentials = async ({ collectionUid, url, credentials
   url: string;
   credentials: Record<string, unknown>;
   credentialsId: string;
-}, refresh?: RefreshInput, exchange?: ExchangeInput, owner?: PendingGrant): Promise<boolean> => {
+}, refresh?: RefreshInput, exchange?: ExchangeInput, owner?: PendingGrant,
+  expected?: Record<string, unknown> | null): Promise<boolean> => {
   if (owner?.signal?.aborted) throw new CanceledError();
   if (credentials.error || !credentials.access_token) return false;
   const enhancedCredentials = {
     ...credentials,
     created_at: Date.now()
   };
-  const saved = oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId });
+  const saved = oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId,
+    ...(expected !== undefined && { expected }) });
   if (!saved) return false;
   const key = { collectionUid, url, credentialsId };
   const id = credentialKey(key);
@@ -1231,7 +1233,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     // A refresh response need not rotate the refresh token. Keep it on the
     // same grant so the next expiry can use it again.
     const refreshed = { ...newCredentials, refresh_token: newCredentials.refresh_token || credentials.refresh_token };
-    const saved = await persistOauth2Credentials({ ...key, credentials: refreshed }, refresh, undefined, pending);
+    const saved = await persistOauth2Credentials({ ...key, credentials: refreshed }, refresh, undefined, pending, current);
     // Clear may have started while the rotated token was being persisted.
     while (hasPendingCredentialWrite(key)) {
       await waitForCredentialPersistence(key, pending.signal);
@@ -1241,6 +1243,10 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
       return { ...supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key))), superseded: true };
     }
     if (!saved) {
+      const latest = oauth2Store.getCredentialsForCollection(key) as Record<string, unknown> | null;
+      if (!hasFailedCredentialWrite(key) && !isDeepStrictEqual(latest, current)) {
+        return { ...supersededGrant(key, debugInfo), superseded: true };
+      }
       return { ...key, credentials: null, credentialsRetained: Boolean(current), error: CREDENTIAL_STORAGE_ERROR, debugInfo };
     }
     return { ...key, credentials: refreshed, debugInfo };

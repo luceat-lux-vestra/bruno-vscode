@@ -89,7 +89,7 @@ describe('PAC download cache', () => {
     }
   });
 
-  it.each([['ECONNREFUSED', 'EADDRNOTAVAIL'], ['EADDRNOTAVAIL', 'ECONNREFUSED'], ['ECONNREFUSED', 'ENETUNREACH']])(
+  it.each([['ECONNREFUSED', 'EADDRNOTAVAIL'], ['EADDRNOTAVAIL', 'ECONNREFUSED'], ['ECONNREFUSED', 'ENETUNREACH'], ['ECONNREFUSED', 'ETIMEDOUT'], ['ETIMEDOUT', 'ECONNREFUSED']])(
     'classifies wrapped aggregate PAC connection failures (%s, %s)', async (first, second) => {
       const errors = [first, second].map((code) => Object.assign(new Error('connect failed'), { code }));
       const aggregate = Object.assign(new AggregateError(errors), { code: first });
@@ -101,6 +101,8 @@ describe('PAC download cache', () => {
         const result = getPacScript('http://aggregate-' + first + '-' + second + '.test/proxy.pac', {});
         if (first === 'EADDRNOTAVAIL' || second === 'EADDRNOTAVAIL') {
           await expect(result).rejects.toBeInstanceOf(PacLoaderBusyError);
+        } else if (first === 'ETIMEDOUT' || second === 'ETIMEDOUT') {
+          await expect(result).rejects.toMatchObject({ code: 'ECONNABORTED' });
         } else {
           await expect(result).resolves.toBeUndefined();
         }

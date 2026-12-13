@@ -165,11 +165,12 @@ class Oauth2Store {
     }
   }
 
-  updateCredentialsForCollection({ collectionUid, url, credentialsId, credentials = {} }: {
+  updateCredentialsForCollection({ collectionUid, url, credentialsId, credentials = {}, expected }: {
     collectionUid: string;
     url: string;
     credentialsId: string;
     credentials?: Record<string, unknown>;
+    expected?: Record<string, unknown> | null;
   }): (OAuth2DataForCollection & { persistence?: Promise<MutationResult> }) | undefined {
     if (!storage) return undefined;
     try {
@@ -184,6 +185,19 @@ class Oauth2Store {
       const entry = { url, data: encryptionResult.value, credentialsId };
       const persistence = mutate(storage, (collections) => {
         const current = collections.find((item) => item.collectionUid === collectionUid) ?? { collectionUid };
+        // Recheck the exact grant at mutation time, not when the queued
+        // refresh first completed its exchange.
+        if (expected !== undefined) {
+          const previous = current.credentials?.find((item) => item.url === url && item.credentialsId === credentialsId);
+          if (previous) {
+            const decoded = decryptStringSafe(previous.data);
+            if (!decoded.success || !isDeepStrictEqual(safeParseJSON(decoded.value), expected)) {
+              return undefined;
+            }
+          } else if (expected !== null) {
+            return undefined;
+          }
+        }
         const credentials = (current.credentials ?? []).filter((c) => c.url !== url || c.credentialsId !== credentialsId);
         return [...collections.filter((item) => item.collectionUid !== collectionUid),
           { ...current, credentials: [...credentials, entry] }];

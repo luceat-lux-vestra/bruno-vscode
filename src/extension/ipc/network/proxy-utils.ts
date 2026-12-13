@@ -435,10 +435,12 @@ export const resolveProxyRoute = async (
     return { kind: 'direct' };
   }
   if (mode === 'system' && system?.autoDetect) {
-    // Only the host can perform WPAD. Never silently delegate to a resolver
-    // disabled by the user's VS Code proxy configuration.
-    if (workspace.getConfiguration('http').get<string>('proxySupport') === 'off') {
-      throw new Error('System automatic proxy detection requires VS Code HTTP proxy support');
+    // Only the host can perform WPAD. Bruno retains its TLS agent, so
+    // VS Code must override that agent rather than only proxy agentless
+    // requests ('on') or fall back to the original agent ('fallback').
+    const support = workspace.getConfiguration('http').get<string>('proxySupport');
+    if (support !== undefined && support !== 'override') {
+      throw new Error('System automatic proxy detection requires VS Code HTTP proxy support set to override');
     }
     return { kind: 'vscode-managed' };
   }

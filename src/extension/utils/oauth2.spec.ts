@@ -1498,6 +1498,40 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
+  test('a queued conditional refresh save cannot overwrite a delivered replacement', async () => {
+    const key = { collectionUid: 'queued-refresh-cas', url: 'https://token.test', credentialsId: 'default' };
+    const other = { ...key, collectionUid: 'queued-refresh-blocker' };
+    let cache: any = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    const encrypt = vi.spyOn(encryption, 'encryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'old', refresh_token: 'old-refresh' } })).toBe(true);
+      const baseline = getStoredOauth2Credentials(key)!;
+      update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+      const blocker = persistOauth2Credentials({ ...other, credentials: { access_token: 'other' } });
+      const saving = persistOauth2Credentials({ ...key, credentials: { access_token: 'rotated', refresh_token: 'new-refresh' } },
+        undefined, undefined, undefined, baseline);
+      cache = JSON.parse(JSON.stringify(cache));
+      cache.find((item: any) => item.collectionUid === key.collectionUid).credentials[0].data =
+        JSON.stringify({ access_token: 'replacement', refresh_token: 'replacement-refresh' });
+      release();
+      expect(await blocker).toBe(true);
+      expect(await saving).toBe(false);
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'replacement' });
+    } finally {
+      release();
+      await clearOauth2Credentials(key);
+      await clearOauth2Credentials(other);
+      encrypt.mockRestore();
+      decrypt.mockRestore();
+      setExtensionContext(null);
+    }
+  });
+
   test('a superseded save leaves the external replacement readable', async () => {
     const key = { collectionUid: 'external-save', url: 'https://token.test', credentialsId: 'default' };
     let cache: unknown = [];

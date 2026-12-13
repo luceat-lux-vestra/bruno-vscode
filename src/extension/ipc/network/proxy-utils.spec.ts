@@ -396,9 +396,20 @@ describe('proxy routing using the shared requests package', () => {
       .resolves.toEqual({ kind: 'vscode-managed' });
   });
 
-  it.each([undefined, 'https://pac.test/proxy.pac'])('rejects WPAD when VS Code proxy support is disabled (%s)', async (pac_url) => {
+  it('delegates WPAD when VS Code explicitly overrides the agent', async () => {
+    const support = vi.spyOn(workspace.getConfiguration('http'), 'get').mockReturnValue('override');
+    try {
+      await expect(resolveProxyRoute(new URL('https://internal.test'), 'system', undefined, { autoDetect: true }))
+        .resolves.toEqual({ kind: 'vscode-managed' });
+    } finally {
+      support.mockRestore();
+    }
+  });
+
+  it.each(['off', 'on', 'fallback'])('rejects WPAD when VS Code cannot override the TLS agent (%s)', async (mode) => {
+    const pac_url = 'https://pac.test/proxy.pac';
     const configuration = workspace.getConfiguration('http');
-    const support = vi.spyOn(configuration, 'get').mockReturnValue('off');
+    const support = vi.spyOn(configuration, 'get').mockReturnValue(mode);
     try {
       await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, { autoDetect: true, pac_url }))
         .rejects.toThrow('requires VS Code HTTP proxy support');

@@ -151,7 +151,7 @@ type ManagedAxiosInstance = AxiosInstance & { dispose: () => void };
 // covers both the wire response and decompression. Restore the caller's
 // config and Axios's buffered data format, including HTTP error bodies.
 const dispatchBuffered = async (
-  config: InternalAxiosRequestConfig, adapter: (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+  config: InternalAxiosRequestConfig, adapter: (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>, maxRedirects: number
 ): Promise<AxiosResponse> => {
   let response: AxiosResponse;
   let failure: AxiosError | undefined;
@@ -172,6 +172,16 @@ const dispatchBuffered = async (
     response = error.response;
   }
   response.config = config;
+  const redirectCount = (config as TimedRequestConfig).metadata?.redirectCount ?? 0;
+  // The redirect interceptor owns a followed hop, including discarding its
+  // body and cancelling an incomplete upload. Only buffer terminal responses.
+  if (failure && redirectResponseCodes.includes(response.status) &&
+      redirectCount < maxRedirects && response.headers['location']) {
+    if (response.data instanceof Readable) {
+      response.data.on('error', () => {});
+    }
+    throw failure;
+  }
   try {
     const data = await readResponseBody(response.data, response.request, config.signal);
     if (config.responseType === 'arraybuffer') {
@@ -182,7 +192,12 @@ const dispatchBuffered = async (
       response.data = !encoding || encoding === 'utf8' ? text.replace(/^\uFEFF/, '') : text;
     }
   } catch (error) {
-    throw AxiosError.from(error, (error as NodeJS.ErrnoException)?.code, config, response.request);
+    const code = (error as NodeJS.ErrnoException)?.code;
+    // Preserve terminal HTTP metadata, never an incomplete or undecoded body.
+    const terminal = !axios.isCancel(error) && !config.signal?.aborted &&
+      code !== AxiosError.ECONNABORTED && code !== AxiosError.ETIMEDOUT && code !== AxiosError.ERR_CANCELED;
+    const metadata = terminal && !redirectResponseCodes.includes(response.status) ? { ...response, data: undefined } : undefined;
+    throw AxiosError.from(error, code, config, response.request, metadata);
   }
   if (failure) {
     throw failure;
@@ -321,7 +336,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         return true;
       };
       const buffered = !customAdapter && config.responseType !== 'stream' && !/^data:/i.test(config.url?.trim() ?? '');
-      const dispatched = buffered ? dispatchBuffered(config, adapter) : adapter(adapterConfig);
+      const dispatched = buffered ? dispatchBuffered(config, adapter, requestMaxRedirects) : adapter(adapterConfig);
       void dispatched.then((response) => {
         restoreCallerSignal(response.config);
         if (!rejectLateCustomResponse(response)) {

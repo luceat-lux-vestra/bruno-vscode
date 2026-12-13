@@ -79,8 +79,9 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
 };
 
 // Saturation at any stage of PAC loading or evaluation is retryable.
-export const { isPacResourceError } = require('./pac-resource-error.js') as {
+export const { isPacResourceError, isPacTimeoutError } = require('./pac-resource-error.js') as {
   isPacResourceError: (error: unknown) => boolean;
+  isPacTimeoutError: (error: unknown) => boolean;
 };
 
 const getLocalPac = (source: string): Promise<string | undefined> => {
@@ -326,8 +327,7 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
         throw new PacLoaderBusyError();
       }
       if (signal.aborted || monotonicNow() >= deadline.expiresAt ||
-          (error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' ||
-          (axios.isAxiosError(error) && error.code === AxiosError.ECONNABORTED)) {
+          isPacTimeoutError(error)) {
         throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
       }
       if ((error as NodeJS.ErrnoException)?.code === 'EAI_AGAIN') {

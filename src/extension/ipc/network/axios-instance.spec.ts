@@ -1234,6 +1234,33 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it.each(['arraybuffer', 'text'] as const)('follows buffered redirects without decoding discarded bodies (%s)', async (responseType) => {
+    let hits = 0;
+    const local = http.createServer((req, res) => {
+      hits++;
+      if (req.url === '/redirect') {
+        res.writeHead(307, { Location: '/target', 'Content-Encoding': 'gzip' });
+        res.end('not gzip');
+      } else {
+        res.end('target');
+      }
+    });
+    local.listen(0, '127.0.0.1');
+    await once(local, 'listening');
+    const url = 'http://127.0.0.1:' + (local.address() as { port: number }).port;
+    const instance = createAxiosInstance({ timeout: 2000 });
+    try {
+      const response = await instance.post(url + '/redirect', 'payload', { responseType });
+      expect(response.status).toBe(200);
+      expect(String(response.data)).toBe('target');
+      expect(hits).toBe(2);
+    } finally {
+      instance.dispose();
+      local.closeAllConnections?.();
+      await new Promise<void>((resolve) => local.close(() => resolve()));
+    }
+  });
+
   it('preserves buffered data, HTTP errors and size limits after decompression', async () => {
     const instance = createAxiosInstance({ timeout: 5000, proxyMode: 'off' });
     try {
