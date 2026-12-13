@@ -330,23 +330,45 @@ it.each(['runPostResponseScript', 'runTests'] as const)('ends a folder immediate
   expect(events().at(-1).type).toBe('testrun-ended');
 });
 
-it.each([false, true])('retains a completed HTTP response when cancellation stops the upload (folder=%s)', async (folderRun) => {
+it.each([[false, 200], [false, 413], [true, 200], [true, 413]] as const)('retains a completed HTTP response when cancellation stops the upload (folder=%s, status=%s)', async (folderRun, status) => {
   const { default: registerNetworkIpc } = await import('./index');
   const lifecycle = await import('./request-lifecycle');
   const axios = await import('./axios-instance');
   const { Readable } = await import('node:stream');
+  const { AxiosError } = await import('axios');
+  const { ClientRequest } = await import('node:http');
+  const { EventEmitter } = await import('node:events');
   const scripts = await import('../../utils/script-runner');
+  const vars = vi.spyOn(scripts, 'runPostResponseVars');
   const post = vi.spyOn(scripts, 'runPostResponseScript');
   const tests = vi.spyOn(scripts, 'runTests');
   const send = vi.fn();
   setMessageSender(send);
+  const outgoing = Object.setPrototypeOf(new EventEmitter(), ClientRequest.prototype) as InstanceType<typeof ClientRequest>;
+  Object.defineProperties(outgoing, {
+    writableFinished: { value: false }, destroyed: { value: false, writable: true }, closed: { value: false, writable: true }
+  });
+  const destroy = vi.fn(() => {
+    outgoing.destroyed = true;
+    outgoing.emit('close');
+    return outgoing;
+  });
+  Object.defineProperty(outgoing, 'destroy', { value: destroy });
+  const body = status === 413 ? 'too large' : 'ok';
   vi.spyOn(axios, 'createAxiosInstance').mockReturnValue({
-    request: async () => ({ status: 413, statusText: 'Payload Too Large', headers: {}, data: Readable.from([Buffer.from('too large')]) }),
+    request: async (config: any) => {
+      const response = { status, statusText: status === 413 ? 'Payload Too Large' : 'OK', headers: {},
+        data: Readable.from([Buffer.from(body)]), request: outgoing, config };
+      if (status === 413) throw new AxiosError('Request failed with status code 413', AxiosError.ERR_BAD_REQUEST, config, outgoing, response);
+      return response;
+    },
     dispose: vi.fn()
   } as unknown as ReturnType<typeof axios.createAxiosInstance>);
-  vi.spyOn(lifecycle, 'waitForResponseUpload').mockImplementationOnce(async () => {
+  const waitForResponseUpload = lifecycle.waitForResponseUpload;
+  vi.spyOn(lifecycle, 'waitForResponseUpload').mockImplementationOnce(async (...args) => {
     const queued = send.mock.calls.find(([, event]) => event.type === 'request-queued')![1];
     await handleInvoke(folderRun ? 'renderer:cancel-request' : 'cancel-http-request', [queued.cancelTokenUid]);
+    await waitForResponseUpload(...args);
   });
   registerNetworkIpc();
   const item = { ...requestItem('upload'), request: { url: 'http://127.0.0.1:1', method: 'GET' } };
@@ -358,11 +380,13 @@ it.each([false, true])('retains a completed HTTP response when cancellation stop
       type: 'testrun-ended', cancelled: true
     })));
     expect(send).toHaveBeenCalledWith('main:run-folder-event', expect.objectContaining({
-      type: 'response-received', responseReceived: expect.objectContaining({ status: 413, data: 'too large' })
+      type: 'response-received', responseReceived: expect.objectContaining({ status, data: body })
     }));
   } else {
-    await expect(handleInvoke('send-http-request', [item, collection, null])).resolves.toMatchObject({ status: 413, data: 'too large' });
+    await expect(handleInvoke('send-http-request', [item, collection, null])).resolves.toMatchObject({ status, data: body });
   }
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(vars).not.toHaveBeenCalled();
   expect(post).not.toHaveBeenCalled();
   expect(tests).not.toHaveBeenCalled();
 });

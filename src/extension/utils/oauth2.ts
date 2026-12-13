@@ -22,6 +22,7 @@ const DEFAULT_TOKEN_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_TOKEN_REQUEST_TIMEOUT_MS = 2_147_483_647;
 
 const oauth2Store = new Oauth2Store();
+const CREDENTIAL_STORAGE_ERROR = 'Unable to save OAuth2 credentials';
 
 
 /** Resolves the TLS and proxy settings for a token request's URL. */
@@ -145,8 +146,8 @@ export const persistOauth2Credentials = ({ collectionUid, url, credentials, cred
   url: string;
   credentials: Record<string, unknown>;
   credentialsId: string;
-}, refresh?: RefreshInput, exchange?: ExchangeInput): void => {
-  if (credentials.error || !credentials.access_token) return;
+}, refresh?: RefreshInput, exchange?: ExchangeInput): boolean => {
+  if (credentials.error || !credentials.access_token) return false;
   const enhancedCredentials = {
     ...credentials,
     created_at: Date.now()
@@ -155,6 +156,7 @@ export const persistOauth2Credentials = ({ collectionUid, url, credentials, cred
   if (saved) {
     supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange });
   }
+  return Boolean(saved);
 };
 
 export const clearOauth2Credentials = async ({ collectionUid, url, credentialsId }: {
@@ -508,7 +510,7 @@ const resolveStoredCredentials = async ({
     if (autoRefreshToken && storedCredentials.refresh_token && requestCopy) {
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
-        if (!refreshed.credentials && autoFetchToken && !refreshed.superseded) {
+        if (!refreshed.credentials && autoFetchToken && !refreshed.superseded && refreshed.error !== CREDENTIAL_STORAGE_ERROR) {
           const invalidated = refreshed.url === url && refreshed.credentialsRetained === false ? storedCredentials : undefined;
 
           return { shouldFetch: true, invalidated, debugInfo: refreshed.debugInfo };
@@ -586,7 +588,10 @@ const exchangeToken = async (
   if (pending.replaced) {
     return { ...result, credentials, credentialsRetained: true };
   }
-  persistOauth2Credentials({ collectionUid, url, credentials, credentialsId }, undefined, exchange);
+  if (!persistOauth2Credentials({ collectionUid, url, credentials, credentialsId }, undefined, exchange)) {
+    return { ...result, credentials: null, error: CREDENTIAL_STORAGE_ERROR,
+      credentialsRetained: !invalidated || credentialsReplaced(key, invalidated) };
+  }
 
   return { ...result, credentials };
 };
@@ -906,8 +911,12 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
   if (pending.replaced) {
     return { collectionUid, url: authorizationUrl, credentials, credentialsId: credentialsId || 'default', credentialsRetained: true };
   }
-  persistOauth2Credentials({ collectionUid, url: authorizationUrl, credentials, credentialsId: credentialsId || 'default' });
-  return { collectionUid, url: authorizationUrl, credentials, credentialsId: credentialsId || 'default' };
+  const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
+  if (!persistOauth2Credentials({ ...key, credentials })) {
+    return { ...key, credentials: null, error: CREDENTIAL_STORAGE_ERROR,
+      credentialsRetained: !invalidated || credentialsReplaced(key, invalidated) };
+  }
+  return { ...key, credentials };
 }, 'authorizationUrl');
 
 
@@ -1010,8 +1019,10 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   // A refresh response need not rotate the refresh token. Keep it on the
   // same grant so the next expiry can use it again.
   const refreshed = { ...newCredentials, refresh_token: newCredentials.refresh_token || credentials.refresh_token };
-  persistOauth2Credentials({ collectionUid, url, credentials: refreshed, credentialsId: credentialsId || 'default' }, refresh);
-  return { collectionUid, url, credentials: refreshed, credentialsId: credentialsId || 'default', debugInfo };
+  if (!persistOauth2Credentials({ ...key, credentials: refreshed }, refresh)) {
+    return { ...key, credentials: null, credentialsRetained: Boolean(current), error: CREDENTIAL_STORAGE_ERROR, debugInfo };
+  }
+  return { ...key, credentials: refreshed, debugInfo };
 };
 
 
