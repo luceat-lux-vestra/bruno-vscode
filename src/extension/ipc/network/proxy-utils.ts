@@ -149,6 +149,8 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
         if (discovery === entry) {
           discovery = undefined;
           publishSystemProxySnapshot({ ...environment, discoveryError: true });
+        } else if (discovery) {
+          return discovery.result;
         }
         throw error;
       })

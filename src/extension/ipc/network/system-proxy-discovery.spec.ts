@@ -737,6 +737,23 @@ describe('confirmed PAC removal', () => {
     await expect(discoverSystemProxy(undefined, 'linux', read)).rejects.toThrow('discovery failed');
   });
 
+  it.each([
+    ["'https://gnome.test/pac'", 'https://gnome.test/pac'],
+    ['"https://gnome.test/proxy\'s.pac"', "https://gnome.test/proxy's.pac"],
+    ["'https://gnome.test/proxy\\'s.pac'", "https://gnome.test/proxy's.pac"],
+    ["'https://gnome.test/\\u0070ac'", 'https://gnome.test/pac']
+  ])('decodes a stable GVariant PAC URL %s', async (value, expected) => {
+    const read = async (_command: string, args: string[]) => args[2] === 'mode' ? "'auto'" : value;
+    await expect(discoverSystemProxy(undefined, 'linux', read)).resolves.toMatchObject({ pac_url: expected });
+  });
+
+  it.each(["'https://gnome.test/\\q'", "'unterminated", "'https://gnome.test/\\U00110000'"])(
+    'rejects an invalid GVariant PAC string %s', async (value) => {
+      const read = async (_command: string, args: string[]) => args[2] === 'mode' ? "'auto'" : value;
+      await expect(discoverSystemProxy(undefined, 'linux', read)).rejects.toThrow('discovery failed');
+    }
+  );
+
   it.skipIf(process.platform === 'win32')('ignores a FIFO without blocking regular systemd proxy drop-ins', async () => {
     const root = await mkdtemp(join(tmpdir(), 'bruno-systemd-'));
     try {

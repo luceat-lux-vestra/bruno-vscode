@@ -301,7 +301,7 @@ describe('system proxy discovery', () => {
 
       if (fails) {
         reject(new Error('superseded discovery failed'));
-        await expect(old).rejects.toThrow('superseded discovery failed');
+        await expect(old).resolves.toBe(current);
       } else {
         complete({ source: 'system', no_proxy: 'old.test' });
         await old;

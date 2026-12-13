@@ -263,6 +263,47 @@ const confirmManualSettings = async (read: () => Promise<Array<string | null | u
   return initial.every((value, index) => value === confirmed[index]) ? initial : null;
 };
 
+// GVariant prints strings using either quote style, with backslash escapes.
+const decodeGVariantString = (raw: string | undefined): string | undefined => {
+  const value = raw?.trim();
+  if (!value || value.length < 2 || !["'", '"'].includes(value[0]) || value.at(-1) !== value[0]) {
+    return undefined;
+  }
+  const quote = value[0];
+  const escapes: Record<string, string> = { a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"' };
+  let decoded = '';
+  for (let index = 1; index < value.length - 1; index++) {
+    const char = value[index];
+    if (char === quote) {
+      return undefined;
+    }
+    if (char !== '\\') {
+      decoded += char;
+      continue;
+    }
+    const escape = value[++index];
+    if (escape === 'u' || escape === 'U') {
+      const width = escape === 'u' ? 4 : 8;
+      const digits = value.slice(index + 1, index + 1 + width);
+      if (digits.length !== width || !/^[0-9a-f]+$/i.test(digits)) {
+        return undefined;
+      }
+      const code = Number.parseInt(digits, 16);
+      if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+        return undefined;
+      }
+      decoded += String.fromCodePoint(code);
+      index += width;
+    } else if (index < value.length - 1 && Object.prototype.hasOwnProperty.call(escapes, escape)) {
+      decoded += escapes[escape];
+    } else {
+      return undefined;
+    }
+  }
+
+  return decoded;
+};
+
 // A missing schema allows KDE to participate. A failed read cannot
 // establish the absence of a higher-priority proxy.
 const readGnomeSettings = async (
@@ -285,11 +326,12 @@ const readGnomeSettings = async (
   }
   if (mode === "'auto'") {
     const url = (await get('autoconfig-url'))?.trim();
-    if (!url || url.length < 2 || !url.startsWith("'") || !url.endsWith("'") || (await get('mode'))?.trim() !== mode ||
-        (await get('autoconfig-url'))?.trim() !== url) {
+    const decoded = decodeGVariantString(url);
+    if (decoded === undefined || (await get('mode'))?.trim() !== mode ||
+        decodeGVariantString(await get('autoconfig-url') ?? undefined) !== decoded) {
       return null;
     }
-    const pac_url = url.slice(1, -1).trim();
+    const pac_url = decoded.trim();
     if (!pac_url) {
       // GNOME automatic mode without an explicit URL asks the host for WPAD.
       return { source: 'linux-system', autoDetect: true, pacProvider: 'linux' };

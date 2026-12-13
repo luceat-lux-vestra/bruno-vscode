@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import axios from 'axios';
+import axios, { AxiosError } from 'axios';
 import https from 'https';
 import dns from 'dns';
 import http from 'http';
@@ -88,6 +88,27 @@ describe('PAC download cache', () => {
       get.mockRestore();
     }
   });
+
+  it.each([['ECONNREFUSED', 'EADDRNOTAVAIL'], ['EADDRNOTAVAIL', 'ECONNREFUSED'], ['ECONNREFUSED', 'ENETUNREACH']])(
+    'classifies wrapped aggregate PAC connection failures (%s, %s)', async (first, second) => {
+      const errors = [first, second].map((code) => Object.assign(new Error('connect failed'), { code }));
+      const aggregate = Object.assign(new AggregateError(errors), { code: first });
+      const wrapper = Object.assign(new AxiosError('connect failed', first), { cause: aggregate });
+      // Error causes can be cyclic; the resource scan must still terminate.
+      Object.assign(aggregate, { cause: wrapper });
+      const get = vi.spyOn(axios, 'get').mockRejectedValueOnce(wrapper);
+      try {
+        const result = getPacScript('http://aggregate-' + first + '-' + second + '.test/proxy.pac', {});
+        if (first === 'EADDRNOTAVAIL' || second === 'EADDRNOTAVAIL') {
+          await expect(result).rejects.toBeInstanceOf(PacLoaderBusyError);
+        } else {
+          await expect(result).resolves.toBeUndefined();
+        }
+      } finally {
+        get.mockRestore();
+      }
+    }
+  );
 
   it('propagates native PAC read timeouts but retains ordinary missing-file fallback', async () => {
     const source = pathToFileURL(join(tmpdir(), 'pac-native-timeout.pac')).href;
@@ -234,7 +255,7 @@ describe('PAC download cache', () => {
       expect(get).toHaveBeenCalledTimes(1);
       get.mockClear();
       const open = vi.mocked(fsPromises.open).mockClear();
-      get.mockResolvedValue({ status: 302, headers: { location: 'file:///etc/passwd' }, data: Readable.from([]) });
+      get.mockResolvedValue({ status: 302, headers: { location: pathToFileURL(join(tmpdir(), 'redirect-target.pac')).href }, data: Readable.from([]) });
       expect(await getPacScript('http://redirect-protocol.example.test/proxy.pac', {})).toBeUndefined();
       expect(get).toHaveBeenCalledTimes(1);
       expect(open).not.toHaveBeenCalled();
