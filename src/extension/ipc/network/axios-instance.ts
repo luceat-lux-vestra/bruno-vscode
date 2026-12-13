@@ -196,7 +196,7 @@ const dispatchBuffered = async (
     // Preserve terminal HTTP metadata, never an incomplete or undecoded body.
     const terminal = !axios.isCancel(error) && !config.signal?.aborted &&
       code !== AxiosError.ECONNABORTED && code !== AxiosError.ETIMEDOUT && code !== AxiosError.ERR_CANCELED;
-    const metadata = terminal && !redirectResponseCodes.includes(response.status) ? { ...response, data: undefined } : undefined;
+    const metadata = terminal && !redirectResponseCodes.includes(response.status) ? { ...response, data: undefined as unknown } : undefined;
     throw AxiosError.from(error, code, config, response.request, metadata);
   }
   if (failure) {

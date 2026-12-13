@@ -1,3 +1,4 @@
+import { isIP } from 'net';
 import type { SystemProxyEnvVariables } from '@bruno-types/app/preferences';
 import { isValidSystemEndpoint, type SystemProxyConfig } from './network/proxy-utils';
 
@@ -25,7 +26,20 @@ const displayBypass = ({ no_proxy, windowsBypass, kdeBypass }: SystemProxyConfig
       return false;
     }
 
-    return /[@?#%\\=]|\/(?!\d{1,3}$)/.test(entry);
+    if (/[@?#%\\=]/.test(entry)) {
+      return true;
+    }
+    if (!entry.includes('/')) {
+      return false;
+    }
+    const cidr = /^([^/]+)\/(0|[1-9]\d{0,2})$/.exec(entry);
+    if (!cidr) {
+      return true;
+    }
+    const address = cidr[1].startsWith('[') && cidr[1].endsWith(']') ? cidr[1].slice(1, -1) : cidr[1];
+    const family = isIP(address);
+
+    return !family || Number(cidr[2]) > (family === 4 ? 32 : 128);
   });
 
   return unsafe ? undefined : no_proxy ?? undefined;

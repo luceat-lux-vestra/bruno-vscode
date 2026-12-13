@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { toSystemProxyDisplay } from './system-proxy-display';
 
 describe('system proxy display payload', () => {
+  it('displays only valid CIDR exclusions rather than paths', () => {
+    const valid = '10.0.0.0/8,2001:db8::/32,[::1]/128';
+    expect(toSystemProxyDisplay({ no_proxy: valid }).no_proxy).toBe(valid);
+    for (const unsafe of ['proxy.test/123', '192.0.2.1/33', '::1/129', '10.0.0.0/8/1']) {
+      expect(toSystemProxyDisplay({ no_proxy: unsafe }).no_proxy).toBeUndefined();
+    }
+  });
   it.each(['only', 'exclude'] as const)('shows safe KDE URL entries in %s mode', (kdeBypass) => {
     const no_proxy = 'https://url.test,internal.test,http://[::1]:8080';
     expect(toSystemProxyDisplay({ kdeBypass, no_proxy }).no_proxy).toBe(no_proxy);

@@ -380,6 +380,10 @@ describe('waitForOutgoingRequest', () => {
       await expect(result).resolves.toMatchObject({
         code: mode === 'pending' ? AxiosError.ECONNABORTED : 'ERR_STREAM_PREMATURE_CLOSE'
       });
+      if (mode === 'closed') {
+        expect(stream.listenerCount('error')).toBe(0);
+        expect(stream.listenerCount('close')).toBe(0);
+      }
     } finally {
       releaseDestroy?.();
       stream.destroy();

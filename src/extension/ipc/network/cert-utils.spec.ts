@@ -7,7 +7,7 @@ const preferences = vi.hoisted(() => ({
   verifyTls: true,
   useCustomCa: false,
   customCaPath: null as string | null,
-  clientCerts: [] as object[],
+  clientCerts: [] as object[] | string,
   collectionProxy: undefined as unknown,
   globalProxy: { disabled: true } as { disabled?: boolean; inherit?: boolean }
 }));
@@ -45,6 +45,15 @@ describe('getCertsAndProxyConfig TLS settings', () => {
     preferences.customCaPath = null;
     preferences.collectionProxy = undefined;
     preferences.globalProxy = { disabled: true };
+  });
+
+  it('accepts a legacy empty client certificate list without disabling TLS verification', async () => {
+    preferences.clientCerts = '';
+    try {
+      await expect(certsAndProxyConfig()).resolves.toMatchObject({ proxyMode: 'off' });
+    } finally {
+      preferences.clientCerts = [];
+    }
   });
 
   it('retains the proxy selection captured with TLS policy during certificate reads', async () => {

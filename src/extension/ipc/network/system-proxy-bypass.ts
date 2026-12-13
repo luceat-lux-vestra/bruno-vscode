@@ -145,12 +145,8 @@ export const matchesSystemBypass = (
   const port = provider === 'kde' && (!explicitPort || !effectivePort) ? undefined : effectivePort;
 
   const entries = (bypass || '').split(/[,;\s]+/);
-  if (provider === 'wininet' && ['localhost', 'loopback', '127.0.0.1', '::1'].includes(host) &&
-      !entries.some((entry) => entry.toLowerCase() === '<-loopback>')) {
-    return true;
-  }
-
-  return entries.some((entry) => {
+  const implicitWinInetBypass = provider === 'wininet' && ['localhost', 'loopback', '127.0.0.1', '::1'].includes(host);
+  const matchesEntry = (entry: string): boolean => {
     if (!entry) {
       return false;
     }
@@ -250,5 +246,21 @@ export const matchesSystemBypass = (
     }
 
     return Boolean(normalized && (host === normalized || (!provider && isLoopback(host) && isLoopback(normalized))));
-  });
+  };
+  if (provider === 'wininet') {
+    // The last matching rule wins. The negative loopback rule cancels
+    // earlier explicit matches for implicit loopback destinations only.
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (implicitWinInetBypass && entries[i].toLowerCase() === '<-loopback>') {
+        return false;
+      }
+      if (matchesEntry(entries[i])) {
+        return true;
+      }
+    }
+
+    return implicitWinInetBypass;
+  }
+
+  return entries.some(matchesEntry);
 };

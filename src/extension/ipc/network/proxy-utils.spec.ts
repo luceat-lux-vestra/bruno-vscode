@@ -433,6 +433,16 @@ describe('proxy routing using the shared requests package', () => {
     await expect(resolveProxyRoute(target, 'system', undefined, { winInetVerified: true })).resolves.toEqual({ kind: 'vscode-managed' });
   });
 
+  it.each([
+    ['localhost;<-loopback>', 'proxy'],
+    ['<-loopback>;localhost', 'direct'],
+    ['*;<-loopback>', 'proxy'],
+    ['<-loopback>;*', 'direct']
+  ])('honors the last WinINet rule for loopback (%s)', async (no_proxy, expected) => {
+    const system = { http_proxy: 'http://proxy.test:8080', windowsBypass: 'wininet' as const, no_proxy };
+    expect((await resolveProxyRoute(new URL('http://localhost'), 'system', undefined, system)).kind).toBe(expected);
+  });
+
   it('keeps literal WinINet exclusions exact after implicit loopback bypass is disabled', async () => {
     const system = { http_proxy: 'http://proxy.test:8080', windowsBypass: 'wininet' as const, no_proxy: '<-loopback>;127.0.0.2' };
     const route = (host: string) => resolveProxyRoute(new URL('http://' + host), 'system', undefined, system);

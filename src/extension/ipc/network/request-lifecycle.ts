@@ -403,6 +403,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   let checkClosed: ReturnType<typeof setInterval> | undefined;
   const state = (stream as Readable & { _readableState?: { emitClose?: boolean } })._readableState;
   let silentClose = adapterBody?.silentClose ?? false;
+  let cleanupDestroyedRead: (() => void) | undefined;
   const checkSilentClose = (): boolean => {
     if (!stream.closed || stream.readableEnded || timeout || adapterBody?.timeout) {
       return false;
@@ -417,6 +418,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
       adapterBody.silentClose = silentClose;
       adapterBody.settle();
     }
+    cleanupDestroyedRead?.();
     rejectRead(stream.errored ?? prematureClose());
     return true;
   };
@@ -429,6 +431,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
       stream.off('error', failed);
       stream.off('close', closed);
     };
+    cleanupDestroyedRead = cleanup;
     const failed = (error: Error) => {
       cleanup();
       reject(error);

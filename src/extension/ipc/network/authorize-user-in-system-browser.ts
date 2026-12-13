@@ -160,7 +160,9 @@ interface ImplicitFlowOptions {
 }
 
 export async function getOAuth2AuthorizationCode(options: AuthorizationCodeOptions): Promise<AuthorizationResult> {
-  if (options.signal?.aborted) throw new CanceledError();
+  if (options.signal?.aborted) {
+    throw new CanceledError();
+  }
   if (isAuthorizationInProgress()) {
     cancelAuthorization();
   }
@@ -199,7 +201,9 @@ export async function getOAuth2AuthorizationCode(options: AuthorizationCodeOptio
 }
 
 export async function getOAuth2ImplicitToken(options: ImplicitFlowOptions): Promise<AuthorizationResult> {
-  if (options.signal?.aborted) throw new CanceledError();
+  if (options.signal?.aborted) {
+    throw new CanceledError();
+  }
   if (isAuthorizationInProgress()) {
     cancelAuthorization();
   }
@@ -236,13 +240,16 @@ async function openBrowserAndWaitForCallback(authorizeUrl: string, state?: strin
   return new Promise<AuthorizationResult>((resolve, reject) => {
     if (signal?.aborted) {
       reject(new CanceledError());
+
       return;
     }
     pendingAuthResolve = (result) => resolve({ ...result, authorizeUrl });
     pendingAuthReject = reject;
     expectedState = state || null;
     const rejectOwned = (error: Error) => {
-      if (pendingAuthReject === reject) settleReject(error);
+      if (pendingAuthReject === reject) {
+        settleReject(error);
+      }
     };
     const abort = () => rejectOwned(new CanceledError());
     signal?.addEventListener('abort', abort, { once: true });
@@ -252,8 +259,15 @@ async function openBrowserAndWaitForCallback(authorizeUrl: string, state?: strin
       rejectOwned(new Error('OAuth2 authorization timed out after 5 minutes'));
     }, AUTHORIZATION_TIMEOUT_MS);
 
-    Promise.resolve(vscode.env.openExternal(vscode.Uri.parse(authorizeUrl))).then((opened) => {
-      if (!opened) rejectOwned(new Error('Failed to open authorization URL in system browser'));
-    }, () => rejectOwned(new Error('Failed to open authorization URL in system browser')));
+    const browserFailed = () => rejectOwned(new Error('Failed to open authorization URL in system browser'));
+    try {
+      Promise.resolve(vscode.env.openExternal(vscode.Uri.parse(authorizeUrl))).then((opened) => {
+        if (!opened) {
+          browserFailed();
+        }
+      }, browserFailed);
+    } catch {
+      browserFailed();
+    }
   });
 }
