@@ -3,8 +3,8 @@ import type { ExtensionContext, Webview } from 'vscode';
 import path from 'node:path';
 import { setExtensionContext } from '../../store/oauth2';
 import { stateManager } from '../../webview/state-manager';
-import { OAuth2AuthorizationError, oauth2Store } from '../../utils/oauth2';
-import { publishOAuth2Update, registerOAuth2Handlers } from './oauth2-handlers';
+import { OAuth2AuthorizationError, oauth2Store, persistOauth2Credentials, clearOauth2Credentials } from '../../utils/oauth2';
+import { publishOAuth2Update, registerOAuth2Handlers, applyOAuth2ToRequest } from './oauth2-handlers';
 import { clearCurrentWebview, clearHandlers, handleInvoke, setCurrentWebview, setMessageSender } from '../handlers';
 
 vi.mock('../../utils/script-runner', () => ({
@@ -82,6 +82,58 @@ it('keeps diagnostics private and clears only on explicit invalidation', () => {
   expect(peer.postMessage.mock.calls[0][0].args[0]).toEqual({
     ...key, itemUid: undefined, folderUid: null, credentialsRetained: false, credentials: null
   });
+});
+
+it('cancels OAuth preparation during a shared credential write without cancelling the write', async () => {
+  const tokenKey = { ...key, collectionUid: 'cancel-oauth-wait' };
+  let cache: unknown = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+  update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+  setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+  const controller = new AbortController();
+  const settings = vi.fn();
+  try {
+    const saving = persistOauth2Credentials({ ...tokenKey, credentials: { access_token: 'pending' } });
+    const request = { oauth2: { grantType: 'client_credentials', accessTokenUrl: tokenKey.url, credentialsId: tokenKey.credentialsId, clientId: 'id', autoFetchToken: true } };
+    const preparation = applyOAuth2ToRequest(request, tokenKey.collectionUid, undefined, settings, controller.signal);
+    const assertion = expect(preparation).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+    controller.abort();
+    await assertion;
+    expect(settings).not.toHaveBeenCalled();
+    release();
+    expect(await saving).toBe(true);
+  } finally {
+    release();
+    await clearOauth2Credentials(tokenKey);
+  }
+});
+
+it('reconciles a late invalidation only after a newer write settles', async () => {
+  const tokenKey = { ...key, collectionUid: 'publish-pending-token' };
+  const origin = open(tokenKey.collectionUid);
+  const peer = open(tokenKey.collectionUid);
+  let cache: unknown = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+  update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+  setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+  try {
+    const saving = persistOauth2Credentials({ ...tokenKey, credentials: { access_token: 'replacement' } });
+    const publication = publishOAuth2Update(origin.view, { ...tokenKey, credentials: null, credentialsRetained: false, error: 'invalid_grant' });
+    expect(origin.postMessage).not.toHaveBeenCalled();
+    expect(peer.postMessage).not.toHaveBeenCalled();
+    release();
+    expect(await saving).toBe(true);
+    await publication;
+    expect(peer.postMessage.mock.calls[0][0].args[0]).toMatchObject({ credentials: { access_token: 'replacement' } });
+    expect(origin.postMessage.mock.calls[0][0].args[0]).toMatchObject({ credentials: { access_token: 'replacement' }, error: 'invalid_grant' });
+  } finally {
+    release();
+    await clearOauth2Credentials(tokenKey);
+  }
 });
 
 it.each([false, true])('waits for manual cache persistence before notifying editors (failed=%s)', async (failed) => {

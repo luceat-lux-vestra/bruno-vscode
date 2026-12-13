@@ -1,4 +1,4 @@
-import { AxiosError, AxiosRequestConfig, AxiosResponse, ResponseType } from 'axios';
+import { AxiosError, AxiosRequestConfig, AxiosResponse, ResponseType, CanceledError } from 'axios';
 import crypto from 'crypto';
 import { isDeepStrictEqual } from 'node:util';
 import qs from 'qs';
@@ -69,6 +69,7 @@ const matchesInvalidatedGrant = (refresh: RefreshInput, invalidated?: RefreshInp
 
 type GrantWrite = { credentials: Record<string, unknown>; refresh?: RefreshInput; exchange?: ExchangeInput };
 type PendingGrant = CredentialKey & {
+  signal?: AbortSignal;
   cleared?: boolean;
   replaced?: boolean;
   renewing?: boolean;
@@ -82,6 +83,7 @@ type GrantOptions = {
   collectionUid: string;
   forceFetch?: boolean;
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
+  signal?: AbortSignal;
 };
 
 // Keep mutation state only for active exchanges. Explicit clears supersede
@@ -106,26 +108,27 @@ export const hasPendingCredentialWrite = (key: CredentialKey): boolean => {
   return !!pendingClear(key) || (!!write && !write.failed);
 };
 export const hasFailedCredentialWrite = (key: CredentialKey): boolean => credentialWrites.get(credentialKey(key))?.failed === true;
-export const waitForCredentialPersistence = async (key: CredentialKey): Promise<boolean> => {
+export const waitForCredentialPersistence = async (key: CredentialKey, signal?: AbortSignal): Promise<boolean> => {
   const id = credentialKey(key);
   for (;;) {
+    if (signal?.aborted) throw new CanceledError();
     const clear = pendingClear(key);
     if (clear) {
-      await clear.completion;
+      await waitForProxyResolution(() => clear.completion, signal);
       continue;
     }
     const write = credentialWrites.get(id);
     if (!write) return true;
     if (write.failed) return false;
-    await write.completion;
+    await waitForProxyResolution(() => write.completion, signal);
   }
 };
-export const waitForRequestCredential = async (key: CredentialKey): Promise<'ready' | 'failed' | 'cleared'> => {
-  const pending: PendingGrant = { ...key };
+export const waitForRequestCredential = async (key: CredentialKey, signal?: AbortSignal): Promise<'ready' | 'failed' | 'cleared'> => {
+  const pending: PendingGrant = { ...key, signal };
   pendingGrants.add(pending);
   try {
     while (hasPendingCredentialWrite(key)) {
-      await waitForCredentialPersistence(key);
+      await waitForCredentialPersistence(key, pending.signal);
     }
     if (pending.cleared) return 'cleared';
     return hasFailedCredentialWrite(key) ? 'failed' : 'ready';
@@ -140,10 +143,11 @@ const trackGrant = (
   const oauth = options.request.oauth2 as OAuth2 | undefined;
   const pending = {
     collectionUid: options.collectionUid, url: oauth?.[urlField] || '',
-    credentialsId: oauth?.credentialsId || 'default'
+    credentialsId: oauth?.credentialsId || 'default', signal: options.signal
   };
   pendingGrants.add(pending);
   try {
+    if (pending.signal?.aborted) throw new CanceledError();
     return await run(options, pending);
   } finally {
     pendingGrants.delete(pending);
@@ -184,7 +188,10 @@ const equivalentWinner = (pending: PendingGrant, current: Record<string, unknown
 
 // A fresh exchange can still use its own response without overwriting a
 // concurrent write. A fallback belongs to the old grant and must stop.
-const grantCancelled = (pending: PendingGrant) => pending.cleared || (pending.renewing && pending.replaced);
+const grantCancelled = (pending: PendingGrant) => {
+  if (pending.signal?.aborted) throw new CanceledError();
+  return pending.cleared || (pending.renewing && pending.replaced);
+};
 
 export const persistOauth2Credentials = async ({ collectionUid, url, credentials, credentialsId }: {
   collectionUid: string;
@@ -192,6 +199,7 @@ export const persistOauth2Credentials = async ({ collectionUid, url, credentials
   credentials: Record<string, unknown>;
   credentialsId: string;
 }, refresh?: RefreshInput, exchange?: ExchangeInput, owner?: PendingGrant): Promise<boolean> => {
+  if (owner?.signal?.aborted) throw new CanceledError();
   if (credentials.error || !credentials.access_token) return false;
   const enhancedCredentials = {
     ...credentials,
@@ -371,16 +379,23 @@ const safeParseJSONBuffer = (data: unknown): Record<string, unknown> | null => {
 const fetchTokenFromUrl = async (
   requestConfig: TokenRequestConfig,
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig,
-  exchange?: ExchangeInput
+  exchange?: ExchangeInput,
+  callerSignal?: AbortSignal
 ): Promise<{ credentials: Record<string, unknown> | null; requestDetails: Record<string, unknown> }> => {
   let requestDetails: Record<string, unknown> = { request: {}, response: {} };
   let parsedResponseData: Record<string, unknown> | null = null;
   let instance: ReturnType<typeof createAxiosInstance> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutController = new AbortController();
+  const abort = () => timeoutController.abort(new CanceledError());
   let httpError: AxiosError | undefined;
+  callerSignal?.addEventListener('abort', abort, { once: true });
 
   try {
+    if (callerSignal?.aborted) {
+      abort();
+      throw new CanceledError();
+    }
     const configuredTimeout = preferencesUtil.getRequestTimeout();
     const timeout = Number.isFinite(configuredTimeout) && configuredTimeout > 0
       ? Math.min(Math.ceil(configuredTimeout), MAX_TOKEN_REQUEST_TIMEOUT_MS) : DEFAULT_TOKEN_REQUEST_TIMEOUT_MS;
@@ -460,6 +475,7 @@ const fetchTokenFromUrl = async (
       completed: true
     };
   } catch (error: unknown) {
+    if (callerSignal?.aborted) throw new CanceledError();
     const failure = (timeoutController.signal.aborted ? timeoutController.signal.reason : error) as AxiosError;
     // Stop a pending upload on timeout, but retain a complete server rejection
     // for classification (especially invalid_grant on a refresh request).
@@ -511,9 +527,11 @@ const fetchTokenFromUrl = async (
     }
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', abort);
     instance?.dispose();
   }
 
+  if (callerSignal?.aborted) throw new CanceledError();
   return { credentials: parsedResponseData, requestDetails };
 };
 
@@ -612,7 +630,7 @@ const resolveStoredCredentials = async ({
 }> => {
   const key = { collectionUid, url, credentialsId };
   while (hasPendingCredentialWrite(key)) {
-    await waitForCredentialPersistence(key);
+    await waitForCredentialPersistence(key, pending.signal);
   }
   if (pending.cleared) {
     return { shouldFetch: false, result: supersededGrant(key, undefined) };
@@ -634,7 +652,7 @@ const resolveStoredCredentials = async ({
     pending.renewing = true;
     if (autoRefreshToken && storedCredentials.refresh_token && requestCopy) {
       try {
-        const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
+        const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig, signal: pending.signal });
         if (pending.cleared) {
           return { shouldFetch: false, result: supersededGrant(key, refreshed.debugInfo) };
         }
@@ -646,6 +664,7 @@ const resolveStoredCredentials = async ({
 
         return { shouldFetch: false, result: refreshed };
       } catch {
+        if (pending.signal?.aborted) throw new CanceledError();
         if (autoFetchToken) {
           return { shouldFetch: true };
         }
@@ -657,7 +676,7 @@ const resolveStoredCredentials = async ({
         if (!await clearCredentialWrite(key, storedCredentials)) {
           return { shouldFetch: false, result: automaticClearFailure(key, storedCredentials) };
         }
-        if (pending.cleared) return { shouldFetch: false, result: supersededGrant(key, undefined) };
+        if (grantCancelled(pending)) return { shouldFetch: false, result: supersededGrant(key, undefined) };
 
         return { shouldFetch: true, invalidated: storedCredentials };
       }
@@ -667,7 +686,7 @@ const resolveStoredCredentials = async ({
       if (!await clearCredentialWrite(key, storedCredentials)) {
         return { shouldFetch: false, result: automaticClearFailure(key, storedCredentials) };
       }
-      if (pending.cleared) return { shouldFetch: false, result: supersededGrant(key, undefined) };
+      if (grantCancelled(pending)) return { shouldFetch: false, result: supersededGrant(key, undefined) };
 
       return { shouldFetch: true, invalidated: storedCredentials };
     }
@@ -707,10 +726,10 @@ const exchangeToken = async (
   }
   const exchange: ExchangeInput = { request: requestConfig };
   pending.exchange = exchange;
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings, exchange);
+  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings, exchange, pending.signal);
   debugInfo.data.push(requestDetails);
   while (hasPendingCredentialWrite(key)) {
-    await waitForCredentialPersistence(key);
+    await waitForCredentialPersistence(key, pending.signal);
   }
   if (grantCancelled(pending)) {
     return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
@@ -727,7 +746,7 @@ const exchangeToken = async (
   }
   const saved = await persistOauth2Credentials({ ...key, credentials }, undefined, exchange, pending);
   if (pending.cleared || pending.replaced) {
-    await waitForCredentialPersistence(key);
+    await waitForCredentialPersistence(key, pending.signal);
     return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
   }
   if (!saved) {
@@ -915,9 +934,11 @@ export const getOAuth2TokenUsingAuthorizationCode = trackGrant(async ({ request,
       state: generateOAuthState(state),
       pkce: pkce || false,
       codeChallenge,
-      additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined
+      additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined,
+      ...(pending.signal && { signal: pending.signal })
     });
   } catch (cause) {
+    if (pending.signal?.aborted) throw new CanceledError();
     if (!resolved.debugInfo && !resolved.invalidated) {
       throw cause;
     }
@@ -1002,9 +1023,9 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
 
   const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
   while (hasPendingCredentialWrite(key)) {
-    await waitForCredentialPersistence(key);
+    await waitForCredentialPersistence(key, pending.signal);
   }
-  if (pending.cleared) return supersededGrant(key, undefined);
+  if (grantCancelled(pending)) return supersededGrant(key, undefined);
   if (!forceFetch && hasFailedCredentialWrite(key)) {
     return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
   }
@@ -1022,7 +1043,7 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
         if (!await clearCredentialWrite(key, stored)) {
           return automaticClearFailure(key, stored);
         }
-        if (pending.cleared) return supersededGrant(key, undefined);
+        if (grantCancelled(pending)) return supersededGrant(key, undefined);
         invalidated = stored;
       } else {
         return { collectionUid, url: authorizationUrl, credentials: stored, credentialsId: credentialsId || 'default' };
@@ -1039,11 +1060,12 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
     clientId: clientId || '',
     scope: scope || undefined,
     state: generateOAuthState(state),
-    additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined
+    additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined,
+    ...(pending.signal && { signal: pending.signal })
   });
 
   while (hasPendingCredentialWrite(key)) {
-    await waitForCredentialPersistence(key);
+    await waitForCredentialPersistence(key, pending.signal);
   }
   if (grantCancelled(pending)) {
     return supersededGrant(key, undefined);
@@ -1077,10 +1099,11 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
 }, 'authorizationUrl');
 
 
-export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCertsAndProxyConfig }: {
+export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCertsAndProxyConfig, signal }: {
   requestCopy: Record<string, unknown>;
   collectionUid: string;
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig;
+  signal?: AbortSignal;
 }): Promise<OAuth2TokenResult & { superseded?: boolean }> => {
   const oAuth = (requestCopy.oauth2 || {}) as OAuth2;
   const { clientId, clientSecret, credentialsId = 'default', credentialsPlacement, additionalParameters } = oAuth;
@@ -1093,11 +1116,12 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   }
 
   const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
-  const pending: PendingGrant = { ...key };
+  const pending: PendingGrant = { ...key, signal };
   pendingGrants.add(pending);
   try {
+    if (signal?.aborted) throw new CanceledError();
     while (hasPendingCredentialWrite(key)) {
-      await waitForCredentialPersistence(key);
+      await waitForCredentialPersistence(key, pending.signal);
     }
     if (pending.cleared) return { ...supersededGrant(key, undefined), superseded: true };
     if (hasFailedCredentialWrite(key)) {
@@ -1141,10 +1165,11 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
       request: requestConfig, previous: credentials
     };
     pending.refresh = refresh;
-    const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh);
+    const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh, signal);
     while (hasPendingCredentialWrite(key)) {
-      await waitForCredentialPersistence(key);
+      await waitForCredentialPersistence(key, pending.signal);
     }
+    if (signal?.aborted) throw new CanceledError();
     const debugInfo = { data: [requestDetails] };
 
     // A manual clear or a newer grant takes precedence over this exchange.
@@ -1194,7 +1219,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     const refreshed = { ...newCredentials, refresh_token: newCredentials.refresh_token || credentials.refresh_token };
     const saved = await persistOauth2Credentials({ ...key, credentials: refreshed }, refresh, undefined, pending);
     if (pending.cleared || pending.replaced) {
-      await waitForCredentialPersistence(key);
+      await waitForCredentialPersistence(key, pending.signal);
       return { ...supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key))), superseded: true };
     }
     if (!saved) {

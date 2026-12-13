@@ -1,4 +1,5 @@
 import type { Webview } from 'vscode';
+import { CanceledError } from 'axios';
 import { stateManager } from '../../webview/state-manager';
 import { registerHandler } from '../handlers';
 import {
@@ -11,6 +12,7 @@ import {
   oauth2Store,
   getStoredOauth2Credentials,
   waitForRequestCredential,
+  waitForCredentialPersistence,
   hasPendingCredentialWrite,
   hasFailedCredentialWrite,
   isTokenExpired,
@@ -55,16 +57,19 @@ const resolveCertsAndProxyConfigFromPayload = (
 
 // A request can finish after a manual fetch or clear. Publish the current
 // stored state to this collection, keeping exchange details on the origin.
-export const publishOAuth2Update = (origin: Webview | null, update: OAuth2CredentialsUpdate): void => {
+export const publishOAuth2Update = async (origin: Webview | null, update: OAuth2CredentialsUpdate): Promise<void> => {
   const { collectionUid, itemUid, folderUid, url, credentialsId, error, debugInfo } = update;
   const key = { collectionUid, url, credentialsId };
   const changed = update.credentialsRetained === false || (update.credentials && !update.credentialsRetained);
   if (!changed && !debugInfo && !error) {
     return;
   }
+  while (changed && hasPendingCredentialWrite(key)) {
+    await waitForCredentialPersistence(key);
+  }
   const current = changed ? getStoredOauth2Credentials(key) : null;
-  // A missing record alone cannot prove revocation, e.g. on a failed store read.
-  const credentialsRetained = !current && update.credentialsRetained !== false;
+  // A quarantined credential is masked, not proof of revocation.
+  const credentialsRetained = !current && (hasFailedCredentialWrite(key) || update.credentialsRetained !== false);
   for (const view of stateManager.collectionWebviews(collectionUid)) {
     if (view !== origin && credentialsRetained) {
       continue;
@@ -135,7 +140,7 @@ export function registerOAuth2Handlers(): void {
       }
       throw new Error('Unable to clear OAuth2 credentials');
     }
-    publishOAuth2Update(null, { collectionUid, url, credentialsId, credentials: null, credentialsRetained: false });
+    await publishOAuth2Update(null, { collectionUid, url, credentialsId, credentials: null, credentialsRetained: false });
   });
 
   // Check if browser authorization is in progress
@@ -270,8 +275,10 @@ export async function applyOAuth2ToRequest(
   request: Record<string, unknown>,
   collectionUid: string,
   variableContext?: OAuth2VariableContext,
-  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig
+  resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig,
+  signal?: AbortSignal
 ): Promise<void> {
+  if (signal?.aborted) throw new CanceledError();
   const auth = request.auth as { mode?: string; oauth2?: OAuth2 } | undefined;
   const oauth2Raw = (request.oauth2 as OAuth2 | undefined) || auth?.oauth2;
   if (!oauth2Raw) return;
@@ -303,7 +310,7 @@ export async function applyOAuth2ToRequest(
   const key = { collectionUid, url: grantType === 'implicit' ? oauth2.authorizationUrl || '' : url, credentialsId: effectiveCredentialsId };
   let cleared = false;
   while (hasPendingCredentialWrite(key)) {
-    if (await waitForRequestCredential(key) === 'cleared') {
+    if (await waitForRequestCredential(key, signal) === 'cleared') {
       cleared = true;
       break;
     }
@@ -326,9 +333,9 @@ export async function applyOAuth2ToRequest(
 
     // Expired or missing — delegate to grant type function (handles auto-refresh/auto-fetch)
     if (grantType === 'client_credentials') {
-      result = await getOAuth2TokenUsingClientCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig });
+      result = await getOAuth2TokenUsingClientCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal });
     } else {
-      result = await getOAuth2TokenUsingPasswordCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig });
+      result = await getOAuth2TokenUsingPasswordCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal });
     }
   } else if (grantType === 'authorization_code' || grantType === 'implicit') {
     const storedUrl = grantType === 'implicit' ? (oauth2.authorizationUrl || '') : url;
@@ -343,9 +350,9 @@ export async function applyOAuth2ToRequest(
     // Auto-fetch for browser flows when autoFetchToken is true
     if (autoFetchToken) {
       if (grantType === 'authorization_code') {
-        result = await getOAuth2TokenUsingAuthorizationCode({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig });
+        result = await getOAuth2TokenUsingAuthorizationCode({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal });
       } else {
-        result = await getOAuth2TokenUsingImplicitGrant({ request: interpolatedRequest, collectionUid });
+        result = await getOAuth2TokenUsingImplicitGrant({ request: interpolatedRequest, collectionUid, signal });
       }
     } else if (stored) {
       // Return expired token if autoFetchToken is disabled
@@ -357,6 +364,7 @@ export async function applyOAuth2ToRequest(
     }
   }
 
+  if (signal?.aborted) throw new CanceledError();
   // Place token and populate credential variables for script access
   if (result?.credentials) {
     placeOAuth2Token(request as { headers?: Record<string, string>; url?: string }, result.credentials, oauth2);
