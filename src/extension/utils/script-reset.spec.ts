@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ExtensionContext, Webview } from 'vscode';
+import { ScriptRuntime } from '@usebruno/js';
+import { clearHandlers, setMessageSender } from '../ipc/handlers';
+import { getRuntimeVariables, setRuntimeVariables, clearRuntimeVariables } from '../store/runtime-variables';
 import { setExtensionContext } from '../store/oauth2';
 import { stateManager } from '../webview/state-manager';
 import { runPreRequestScript, runPostResponseScript } from './script-runner';
@@ -24,6 +27,8 @@ const context = {
 const makeRequest = () => ({ script: { req: 'test', res: 'test' }, oauth2Credentials: { credentialsId: 'client' } });
 
 afterEach(() => {
+  clearHandlers();
+  clearRuntimeVariables(context.collectionUid);
   setExtensionContext(null);
   vi.restoreAllMocks();
 });
@@ -65,4 +70,51 @@ it('retains script decisions alongside the persistence error', async () => {
   await expect(runPostResponseScript(makeRequest(), {}, context)).resolves.toMatchObject({
     ...failed, stopExecution: true, nextRequestName: 'other'
   });
+});
+
+it.each([false, true])('discards late script effects after cancellation (partial error=%s)', async (failed) => {
+  const stopped = new AbortController();
+  const send = vi.fn();
+  const update = vi.fn();
+  setExtensionContext({ globalState: { get: (): unknown[] => [], update } } as unknown as ExtensionContext);
+  setMessageSender(send);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const old = {
+    runtimeVariables: { value: 'old' }, envVariables: { value: 'old' },
+    results: [{ uid: 'old' }], oauth2CredentialsToReset: ['client']
+  };
+  vi.spyOn(ScriptRuntime.prototype, 'runRequestScript').mockImplementationOnce(async () => {
+    await pending;
+    if (failed) throw Object.assign(new Error('late error'), { partialResults: old });
+    return old as unknown as Awaited<ReturnType<ScriptRuntime['runRequestScript']>>;
+  });
+  const result = runPreRequestScript(makeRequest(), { ...context, signal: stopped.signal });
+  stopped.abort();
+  setRuntimeVariables(context.collectionUid, { value: 'retry' });
+  release();
+  await result;
+  expect(getRuntimeVariables(context.collectionUid)).toEqual({ value: 'retry' });
+  expect(send).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+it('reconciles an in-flight clear without resetting the next grant or publishing late tests', async () => {
+  const stopped = new AbortController();
+  const send = vi.fn();
+  setMessageSender(send);
+  const view = {} as Webview;
+  vi.spyOn(stateManager, 'collectionWebviews').mockReturnValue([view]);
+  const notify = vi.spyOn(stateManager, 'sendTo').mockImplementation(() => undefined);
+  const update = vi.fn(async () => { stopped.abort(); });
+  setExtensionContext({ globalState: { get: (): unknown[] => [], update } } as unknown as ExtensionContext);
+  vi.spyOn(ScriptRuntime.prototype, 'runRequestScript').mockResolvedValueOnce({
+    results: [{ uid: 'old' }], oauth2CredentialsToReset: ['client', 'other']
+  } as unknown as Awaited<ReturnType<ScriptRuntime['runRequestScript']>>);
+  await runPreRequestScript(makeRequest(), { ...context, signal: stopped.signal });
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(notify).toHaveBeenCalledExactlyOnceWith(view, 'main:credentials-clear', {
+    collectionUid: context.collectionUid, credentialsId: 'client', url: undefined
+  });
+  expect(send.mock.calls.some(([channel]) => channel === 'main:pre-request-test-results')).toBe(false);
 });

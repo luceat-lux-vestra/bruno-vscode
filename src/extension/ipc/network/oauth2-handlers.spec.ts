@@ -226,3 +226,36 @@ it.each([false, true])('rejects nested requests before transport when a reset fa
   await vi.waitFor(() => expect(nested).toHaveBeenCalledWith('Unable to clear OAuth2 credentials'));
   expect(authorize).not.toHaveBeenCalled();
 });
+
+it('stops a folder during its pre-request script without marking the item as a script failure', async () => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const scripts = await import('../../utils/script-runner');
+  const variables = await import('../../store/runtime-variables');
+  const send = vi.fn();
+  setMessageSender(send);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const pre = vi.spyOn(scripts, 'runPreRequestScript').mockImplementationOnce(async () => {
+    await pending;
+    return { success: false, error: 'stale' };
+  });
+  registerNetworkIpc();
+  const folder = { uid: 'folder', items: [requestItem('outer')] };
+  const collection = { uid: key.collectionUid, pathname: '/collection', items: [folder] };
+  const { cancelTokenUid } = await handleInvoke('renderer:run-collection-folder', [folder, collection, null, false]) as { cancelTokenUid: string };
+  await vi.waitFor(() => expect(pre).toHaveBeenCalled());
+  try {
+    variables.setRuntimeVariables(key.collectionUid, { newer: true });
+    await handleInvoke('renderer:cancel-request', [cancelTokenUid]);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith('main:run-folder-event', expect.objectContaining({
+      type: 'testrun-ended', statusText: 'Runner execution cancelled', error: null
+    })));
+    expect(pre.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect(variables.getRuntimeVariables(key.collectionUid)).toEqual({ newer: true });
+  } finally {
+    release();
+    variables.clearRuntimeVariables(key.collectionUid);
+  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(send.mock.calls.map(([, event]) => event.type)).toEqual(['testrun-started', 'request-queued', 'testrun-ended']);
+});

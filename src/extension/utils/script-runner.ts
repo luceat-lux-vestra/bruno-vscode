@@ -15,6 +15,7 @@ const decomment = (script: string): string => {
 };
 
 interface ScriptContext {
+  signal?: AbortSignal;
   collectionUid: string;
   collectionPath: string;
   collectionName?: string;
@@ -83,7 +84,7 @@ const emitScriptTestResults = (
   results: TestRunResult['results'] | undefined,
   context: ScriptContext
 ): void => {
-  if (!results?.length) return;
+  if (context.signal?.aborted || !results?.length) return;
 
   sendToWebview(channel, {
     results,
@@ -103,6 +104,8 @@ const emitScriptVariableUpdates = (
   context: ScriptContext,
   envVarsBefore?: Record<string, unknown>
 ): void => {
+  if (context.signal?.aborted) return;
+
   broadcastToAllWebviews('main:script-environment-update', {
     envVariables: result.envVariables,
     runtimeVariables: result.runtimeVariables,
@@ -149,6 +152,9 @@ const resetOauth2Credentials = async (credentialIds: string[], request: OAuth2Cr
   const { collectionUid } = context;
   let failure: string | undefined;
   for (const credentialsId of new Set(credentialIds)) {
+    // Finish reconciling a write already in flight, but never start another
+    // reset on behalf of a request the user has stopped.
+    if (context.signal?.aborted) break;
     const before = oauth2Store.credentialUrls(collectionUid, credentialsId);
     const saved = await clearOauth2Credentials({ collectionUid, credentialsId });
     const current = oauth2Store.credentialUrls(collectionUid, credentialsId);

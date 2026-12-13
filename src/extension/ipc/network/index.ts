@@ -999,7 +999,7 @@ const registerNetworkIpc = (): void => {
     const requestUid = (_item.requestUid as string) || itemUid;
     const cancelTokenUid = uuidv4();
 
-    const mutableRuntimeVariables: Record<string, unknown> = { ...getRuntimeVariables(collectionUid) };
+    const mutableRuntimeVariables: Record<string, unknown> = cloneDeep(getRuntimeVariables(collectionUid));
     const abortController = new AbortController();
     saveCancelToken(cancelTokenUid, abortController);
 
@@ -1091,6 +1091,7 @@ const registerNetworkIpc = (): void => {
         };
 
         const innerScriptContext = {
+          signal: abortController.signal,
           collectionUid,
           collectionPath,
           collectionName: _collection.name as string || '',
@@ -1106,6 +1107,7 @@ const registerNetworkIpc = (): void => {
         const preRequestResult = await waitForProxyResolution(
           () => runPreRequestScript(innerScriptRequest, innerScriptContext), abortController.signal
         );
+        abortController.signal.throwIfAborted();
         if (!preRequestResult.success) {
           throw new Error(preRequestResult.error || 'Nested pre-request script failed');
         }
@@ -1138,7 +1140,9 @@ const registerNetworkIpc = (): void => {
 
         abortController.signal.throwIfAborted();
         const result = await executeRequest(innerScriptRequest as unknown as BrunoRequest, innerContext);
+        abortController.signal.throwIfAborted();
         await handleNetworkFailure(result, innerScriptRequest, innerScriptContext);
+        abortController.signal.throwIfAborted();
 
         const innerResponse = {
           status: result.status,
@@ -1186,6 +1190,7 @@ const registerNetworkIpc = (): void => {
       };
 
       const scriptContext = {
+        signal: abortController.signal,
         collectionUid,
         collectionPath,
         collectionName: _collection.name as string || '',
@@ -1209,6 +1214,7 @@ const registerNetworkIpc = (): void => {
       const preRequestResult = await waitForProxyResolution(
         () => runPreRequestScript(scriptRequest, scriptContext), abortController.signal
       );
+      abortController.signal.throwIfAborted();
 
       notifyScriptExecution('main:run-request-event', 'pre-request', { itemUid, requestUid, collectionUid }, preRequestResult);
 
@@ -1390,8 +1396,10 @@ const registerNetworkIpc = (): void => {
         console.error('Tests error:', testError);
       }
 
-      setRuntimeVariables(collectionUid, mutableRuntimeVariables);
-      broadcastRuntimeVariables(collectionUid, mutableRuntimeVariables);
+      if (!abortController.signal.aborted) {
+        setRuntimeVariables(collectionUid, mutableRuntimeVariables);
+        broadcastRuntimeVariables(collectionUid, mutableRuntimeVariables);
+      }
 
       const finalDataBuffer = Buffer.isBuffer(response.dataBuffer) ? response.dataBuffer : result.rawBuffer;
 
@@ -1871,7 +1879,7 @@ const registerNetworkIpc = (): void => {
 
     const envVars = getEnvVars(environment as never);
 
-    const runnerRuntimeVariables: Record<string, unknown> = { ...getRuntimeVariables(collectionUid) };
+    const runnerRuntimeVariables: Record<string, unknown> = cloneDeep(getRuntimeVariables(collectionUid));
 
     const abortController = new AbortController();
     saveCancelToken(cancelTokenUid, abortController);
@@ -2062,6 +2070,7 @@ const registerNetworkIpc = (): void => {
               };
 
               const innerScriptContext = {
+                signal: abortController.signal,
                 collectionUid,
                 collectionPath,
                 collectionName: collection.name as string || '',
@@ -2077,6 +2086,7 @@ const registerNetworkIpc = (): void => {
               const preRequestResult = await waitForProxyResolution(
                 () => runPreRequestScript(innerScriptRequest, innerScriptContext), abortController.signal
               );
+              abortController.signal.throwIfAborted();
               if (!preRequestResult.success) {
                 throw new Error(preRequestResult.error || 'Nested pre-request script failed');
               }
@@ -2109,7 +2119,9 @@ const registerNetworkIpc = (): void => {
 
               abortController.signal.throwIfAborted();
               const result = await executeRequest(innerScriptRequest as unknown as BrunoRequest, innerContext);
+              abortController.signal.throwIfAborted();
               await handleNetworkFailure(result, innerScriptRequest, innerScriptContext);
+              abortController.signal.throwIfAborted();
 
               const innerResponse = {
                 status: result.status,
@@ -2157,6 +2169,7 @@ const registerNetworkIpc = (): void => {
             };
 
             const scriptContext = {
+              signal: abortController.signal,
               collectionUid,
               collectionPath,
               collectionName: collection.name as string || '',
@@ -2176,6 +2189,7 @@ const registerNetworkIpc = (): void => {
               const preRequestResult = await waitForProxyResolution(
                 () => runPreRequestScript(scriptRequest, scriptContext), abortController.signal
               );
+              abortController.signal.throwIfAborted();
 
               sendToWebview('main:run-folder-event', {
                 type: 'test-results-pre-request',
@@ -2211,6 +2225,7 @@ const registerNetworkIpc = (): void => {
                 scriptContext.runtimeVariables = runnerRuntimeVariables;
               }
             } catch (preReqError) {
+              abortController.signal.throwIfAborted();
               const preErr = preReqError as Error;
               sendToWebview('main:run-folder-event', {
                 type: 'error',
@@ -2477,6 +2492,7 @@ const registerNetworkIpc = (): void => {
             }
 
           } catch (error) {
+            abortController.signal.throwIfAborted();
             const err = error as Error;
 
             sendToWebview('main:run-folder-event', {
@@ -2507,12 +2523,15 @@ const registerNetworkIpc = (): void => {
           collectionUid,
           folderUid,
           runCompletionTime: new Date().toISOString(),
-          error: error && !(error as { isCancel?: boolean }).isCancel ? error : null
+          ...(abortController.signal.aborted ? { statusText: 'Runner execution cancelled' } : {}),
+          error: !abortController.signal.aborted && error && !(error as { isCancel?: boolean }).isCancel ? error : null
         });
       } finally {
         deleteCancelToken(cancelTokenUid);
-        setRuntimeVariables(collectionUid, runnerRuntimeVariables);
-        broadcastRuntimeVariables(collectionUid, runnerRuntimeVariables);
+        if (!abortController.signal.aborted) {
+          setRuntimeVariables(collectionUid, runnerRuntimeVariables);
+          broadcastRuntimeVariables(collectionUid, runnerRuntimeVariables);
+        }
       }
     };
 
