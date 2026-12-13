@@ -782,7 +782,7 @@ describe('OAuth2 token upload lifecycle', () => {
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue({
       access_token: 'old-access', refresh_token: 'a'.repeat(16 * 1024 * 1024)
     });
-    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockResolvedValue({ collectionUid: 'test' });
     const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue(undefined);
     const sockets = new Set<import('net').Socket>();
     let responded = false;
@@ -867,7 +867,7 @@ describe('OAuth2 browser fallback diagnostics', () => {
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
     const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
       stored = null;
-      return undefined;
+      return Promise.resolve({ collectionUid: 'test' });
     });
     const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
       stored = credentials ?? null;
@@ -939,7 +939,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
       const originalAdapter = axios.defaults.adapter;
       const timeout = vi.spyOn(preferencesUtil, 'getRequestTimeout').mockReturnValue(1000);
       const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
-      const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+      const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockResolvedValue({ collectionUid: 'test' });
       const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue({ collectionUid: 'refresh-lifecycle' });
       try {
         axios.defaults.adapter = async (config) => {
@@ -994,7 +994,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const newer = { access_token: 'new', refresh_token: 'replacement', created_at: 2 };
     const originalAdapter = axios.defaults.adapter;
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
-    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockResolvedValue({ collectionUid: 'test' });
     try {
       axios.defaults.adapter = async (config) => {
         const refresh = String(config.data).includes('grant_type=refresh_token');
@@ -1065,7 +1065,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const originalAdapter = axios.defaults.adapter;
     let stored: Record<string, unknown> | null = null;
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
-    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockResolvedValue({ collectionUid: 'test' });
     const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
       stored = credentials ?? null;
       return { collectionUid: 'test' };
@@ -1167,7 +1167,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
       const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
       const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
         stored = null;
-        return undefined;
+        return Promise.resolve({ collectionUid: 'test' });
       });
       const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
         stored = credentials ?? null;
@@ -1358,6 +1358,51 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
+  test('reads a delivered external change before the next credential mutation', async () => {
+    const key = { collectionUid: 'external-snapshot', url: 'https://token.test', credentialsId: 'default' };
+    const other = { ...key, collectionUid: 'other-external' };
+    let cache: unknown = [];
+    setExtensionContext({ globalState: { get: () => cache, update: async (_name: string, value: unknown) => { cache = value; } } } as unknown as ExtensionContext);
+    const encrypt = vi.spyOn(encryption, 'encryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    try {
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'removed' } })).toBe(true);
+      cache = [];
+      expect(getStoredOauth2Credentials(key)).toBeNull();
+      expect(await persistOauth2Credentials({ ...other, credentials: { access_token: 'retained' } })).toBe(true);
+      expect(JSON.stringify(cache)).not.toContain('removed');
+    } finally {
+      encrypt.mockRestore();
+      decrypt.mockRestore();
+      setExtensionContext(null);
+    }
+  });
+
+  test('refreshes the acknowledged baseline after waiting for a concurrent save', async () => {
+    const key = { collectionUid: 'waiting-refresh', url: 'https://token.test', credentialsId: 'default' };
+    const originalAdapter = axios.defaults.adapter;
+    let cache: unknown = [];
+    let complete!: () => void;
+    const gate = new Promise<void>((resolve) => { complete = resolve; });
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    try {
+      update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+      const save = persistOauth2Credentials({ ...key, credentials: { access_token: 'initial', refresh_token: 'initial-refresh' } });
+      const refresh = refreshOauth2Token({ collectionUid: key.collectionUid, requestCopy: { oauth2: { accessTokenUrl: key.url, clientId: 'id' } } });
+      axios.defaults.adapter = createMockAdapter({ access_token: 'rotated', refresh_token: 'rotated-refresh' }).adapter;
+      complete();
+      expect(await save).toBe(true);
+      expect(await refresh).toMatchObject({ credentials: { access_token: 'rotated' } });
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ refresh_token: 'rotated-refresh' });
+    } finally {
+      complete();
+      axios.defaults.adapter = originalAdapter;
+      await clearOauth2Credentials(key);
+      setExtensionContext(null);
+    }
+  });
+
   test('a failed save cannot leak into a later whole-cache write', async () => {
     const key = { collectionUid: 'failed-snapshot', url: 'https://token.test', credentialsId: 'default' };
     const other = { ...key, collectionUid: 'other-snapshot' };
@@ -1431,7 +1476,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
       stored = null;
-      return undefined;
+      return Promise.resolve({ collectionUid: 'test' });
     });
     const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
       stored = credentials ?? null;
@@ -1480,7 +1525,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
       const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
       const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
         stored = null;
-        return undefined;
+        return Promise.resolve({ collectionUid: 'test' });
       });
       const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
         stored = credentials ?? null;
@@ -1553,7 +1598,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const previous = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
     const originalAdapter = axios.defaults.adapter;
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
-    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockResolvedValue({ collectionUid: 'test' });
     const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue(undefined);
     const adapter = vi.fn(async (config) => {
       const refresh = String(config.data).includes('grant_type=refresh_token');
@@ -1588,7 +1633,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const replacement = { access_token: 'new-access', refresh_token: 'new-refresh' };
     const originalAdapter = axios.defaults.adapter;
     const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
-    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockResolvedValue({ collectionUid: 'test' });
     const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue({ collectionUid: 'automatic-refresh-fallback' });
     const adapter = vi.fn(async (config) => {
       const refresh = String(config.data).includes('grant_type=refresh_token');

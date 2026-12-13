@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { isDeepStrictEqual } from 'node:util';
 import { uuid, safeStringifyJSON, safeParseJSON } from '../utils/common';
 import { encryptStringSafe, decryptStringSafe } from '../utils/encryption';
 
@@ -14,26 +15,56 @@ interface OAuth2DataForCollection {
   credentials?: Credential[];
 }
 
-let extensionContext: vscode.ExtensionContext | null = null;
 const STORAGE_KEY = 'oauth2.collections';
-type StorageState = { context: vscode.ExtensionContext; snapshot?: OAuth2DataForCollection[]; tail?: Promise<void> };
+type StorageState = { context: vscode.ExtensionContext; snapshot?: OAuth2DataForCollection[];
+  staged?: OAuth2DataForCollection[]; rejected?: OAuth2DataForCollection[]; tail?: Promise<void> };
 let storage: StorageState | undefined;
+const readMemento = (state: StorageState): OAuth2DataForCollection[] => {
+  const data = state.context.globalState.get<OAuth2DataForCollection[]>(STORAGE_KEY, []);
+  return Array.isArray(data) ? data : [];
+};
 const readSnapshot = (state: StorageState): OAuth2DataForCollection[] => {
-  if (!state.snapshot) {
-    const data = state.context.globalState.get<OAuth2DataForCollection[]>(STORAGE_KEY, []);
-    state.snapshot = Array.isArray(data) ? data : [];
+  const current = readMemento(state);
+  // Do not mistake our own staged or rejected write for an external change.
+  // Otherwise accept the latest value delivered by VS Code across windows.
+  if (state.snapshot && (state.staged && isDeepStrictEqual(current, state.staged) ||
+      state.rejected && isDeepStrictEqual(current, state.rejected))) {
+    return state.snapshot;
   }
-  return state.snapshot;
+  state.snapshot = current;
+  state.rejected = undefined;
+  return current;
 };
 // Memento persists the entire value, not individual credentials. Serialize
 // mutations and build each write from the last acknowledged snapshot.
 const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[]): Promise<boolean> => {
   const run = async () => {
     try {
-      const next = change(readSnapshot(state));
-      await state.context.globalState.update(STORAGE_KEY, next);
-      state.snapshot = next;
-      return true;
+      const previous = readSnapshot(state);
+      const next = change(previous);
+      state.staged = next;
+      try {
+        await state.context.globalState.update(STORAGE_KEY, next);
+        state.snapshot = next;
+        state.rejected = undefined;
+        return true;
+      } catch {
+        // Memento can retain a rejected candidate in its shared in-memory
+        // object. Replace only that candidate, never a delivered external update.
+        if (isDeepStrictEqual(readMemento(state), next)) {
+          state.rejected = next;
+          state.staged = previous;
+          try {
+            await state.context.globalState.update(STORAGE_KEY, previous);
+            state.rejected = undefined;
+          } catch {
+            // A second rejection cannot make the original candidate valid.
+          }
+        }
+        return false;
+      } finally {
+        state.staged = undefined;
+      }
     } catch {
       return false;
     }
@@ -46,7 +77,6 @@ const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]
 };
 
 export function setExtensionContext(context: vscode.ExtensionContext | null): void {
-  extensionContext = context;
   storage = context ? { context } : undefined;
 }
 
@@ -149,10 +179,8 @@ class Oauth2Store {
   // settles. A failed read must never be interpreted as an empty cache.
   credentialUrls(collectionUid: string, credentialsId: string): Set<string> | undefined {
     try {
-      const collections = extensionContext?.globalState.get<OAuth2DataForCollection[]>('oauth2.collections', []);
-      if (!Array.isArray(collections)) {
-        return undefined;
-      }
+      if (!storage) return undefined;
+      const collections = readSnapshot(storage);
       const entries = collections.find((entry) => entry.collectionUid === collectionUid)?.credentials ?? [];
 
       return new Set(entries.filter((entry) => entry.credentialsId === credentialsId).map((entry) => entry.url));

@@ -97,8 +97,15 @@ it.each([false, true])('waits for manual cache persistence before notifying edit
     save = resolve;
     reject = fail;
   });
-  const update = vi.fn(() => pending);
-  setExtensionContext({ globalState: { get: () => [current], update } } as unknown as ExtensionContext);
+  let cache: unknown = [current];
+  const update = vi.fn(async (_name: string, value: unknown) => {
+    cache = value;
+    await pending;
+  });
+  // A second update compensates a failed staged write.
+  update.mockImplementationOnce(async (_name, value) => { cache = value; await pending; });
+  update.mockImplementation(async (_name, value) => { cache = value; });
+  setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
   vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(null);
   registerOAuth2Handlers();
   const result = handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]);
@@ -158,7 +165,7 @@ it('keeps failed folder-run refresh and browser diagnostics on the initiating vi
   expect(payload).not.toHaveProperty('debugInfo');
 });
 
-it('reconciles a rejected write when Memento already applied the deletion', async () => {
+it('does not publish a rejected clear when its previous snapshot is restored', async () => {
   const peer = open(key.collectionUid);
   const other = open('other');
   let cache: unknown = [{ collectionUid: key.collectionUid, credentials: [key] }];
@@ -173,7 +180,7 @@ it('reconciles a rejected write when Memento already applied the deletion', asyn
   registerOAuth2Handlers();
   await expect(handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]))
     .rejects.toThrow('Unable to clear OAuth2 credentials');
-  expect(peer.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'event', channel: 'main:credentials-clear', args: [key] });
+  expect(peer.postMessage).not.toHaveBeenCalled();
   expect(other.postMessage).not.toHaveBeenCalled();
 });
 
