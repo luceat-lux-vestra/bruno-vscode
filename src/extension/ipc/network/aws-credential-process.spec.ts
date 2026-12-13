@@ -13,7 +13,7 @@ const helperStopped = async (pid: number) => {
   try {
     process.kill(pid, 0);
     if (process.platform === 'linux') {
-      const stat = await readFile('/proc/' + pid + '/stat', 'utf8');
+      const stat = await readFile(join('/proc', String(pid), 'stat'), 'utf8');
 
       return stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z ');
     }

@@ -32,11 +32,10 @@ const requestProfile = async (request: ProfileRequest['request'], abortSignal: A
   }
 };
 
-// Preserve the previous helper budget as an outer bound on one shared SDK
-// lookup. The public provider has no AbortSignal for credential_process.
+// Bound one shared SDK lookup, including host HTTP and credential_process.
+// The public provider has no AbortSignal for credential_process.
 const PROFILE_TIMEOUT_MS = 30_000;
-// Retain the existing Windows cleanup budget so a stalled taskkill does
-// not block settlement after the SDK process itself has exited.
+// Limit each Windows tree cleanup attempt after a lookup stops.
 const TASKKILL_TIMEOUT_MS = 5000;
 
 const workerFailure = () => Object.assign(new Error('AWS profile worker failed'), { code: 'EAWSPROFILE' });

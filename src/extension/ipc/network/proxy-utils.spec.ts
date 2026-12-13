@@ -807,7 +807,9 @@ describe('proxy routing using the shared requests package', () => {
     vi.useFakeTimers({ toFake: ['performance'] });
     const prepare = vi.spyOn(tls, 'createSecureContext').mockImplementation(() => {
       vi.advanceTimersByTime(101);
-      if (throws) throw new Error('TLS context setup failed');
+      if (throws) {
+        throw new Error('TLS context setup failed');
+      }
 
       return context;
     });

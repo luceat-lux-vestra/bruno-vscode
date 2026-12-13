@@ -74,7 +74,9 @@ interface ScriptError extends Error {
 const createConsoleLogHandler = (context: ScriptContext) => {
   const { collectionUid, requestUid, signal } = context;
   return (type: string, args: unknown[]) => {
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      return;
+    }
     (context.sendEvent ?? sendToWebview)('main:console-log', {
       type,
       args,
@@ -90,7 +92,9 @@ const emitScriptTestResults = (
   results: TestRunResult['results'] | undefined,
   context: ScriptContext
 ): void => {
-  if (context.signal?.aborted || !results?.length) return;
+  if (context.signal?.aborted || !results?.length) {
+    return;
+  }
 
   (context.sendEvent ?? sendToWebview)(channel, {
     results,
@@ -111,7 +115,9 @@ const emitScriptVariableUpdates = (
   context: ScriptContext,
   envVarsBefore?: Record<string, unknown>
 ): void => {
-  if (context.signal?.aborted) return;
+  if (context.signal?.aborted) {
+    return;
+  }
 
   broadcastToAllWebviews('main:script-environment-update', {
     environmentUid: context.environmentUid,
@@ -163,7 +169,9 @@ const resetOauth2Credentials = async (credentialIds: string[], request: OAuth2Cr
   for (const credentialsId of new Set(credentialIds)) {
     // Finish reconciling a write already in flight, but never start another
     // reset on behalf of a request the user has stopped.
-    if (context.signal?.aborted) break;
+    if (context.signal?.aborted) {
+      break;
+    }
     const before = oauth2Store.credentialUrls(collectionUid, credentialsId);
     const saved = await clearOauth2Credentials({ collectionUid, credentialsId });
     // A new grant may have been queued behind the reset. Reconcile only
@@ -455,7 +463,9 @@ export const runTests = async (
       context.collectionName
     );
 
-    if (context.signal?.aborted) return { success: false, results: [] };
+    if (context.signal?.aborted) {
+      return { success: false, results: [] };
+    }
     emitScriptVariableUpdates(result, context, envVarsBefore);
 
     (context.sendEvent ?? sendToWebview)('main:test-results', {
@@ -472,7 +482,9 @@ export const runTests = async (
       stopExecution: result.stopExecution
     };
   } catch (error) {
-    if (context.signal?.aborted) return { success: false, results: [] };
+    if (context.signal?.aborted) {
+      return { success: false, results: [] };
+    }
     const err = error as ScriptError;
     if (err.partialResults) {
       emitScriptVariableUpdates(err.partialResults, context, envVarsBefore);
