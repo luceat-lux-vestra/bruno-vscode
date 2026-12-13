@@ -11,6 +11,7 @@ import StyledWrapper from './StyledWrapper';
 import RunnerTags from './RunnerTags/index';
 import RunConfigurationPanel from './RunConfigurationPanel';
 import Button from 'ui/Button/index';
+import { anyTestFailed } from './result-status';
 
 interface getDisplayNameProps {
   label?: React.ReactNode;
@@ -38,14 +39,6 @@ const allTestsPassed = (item: any) => {
     && item.assertionStatus === 'pass'
     && item.preRequestTestStatus === 'pass'
     && item.postResponseTestStatus === 'pass';
-};
-
-const anyTestFailed = (item: any) => {
-  return item.status === 'error'
-    || item.testStatus === 'fail'
-    || item.assertionStatus === 'fail'
-    || item.preRequestTestStatus === 'fail'
-    || item.postResponseTestStatus === 'fail';
 };
 
 type FilterConfig = {
