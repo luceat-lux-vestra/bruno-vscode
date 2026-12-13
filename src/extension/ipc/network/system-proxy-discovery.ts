@@ -68,8 +68,10 @@ const registryScopes = {
 // A missing policy is normal; reg.exe uses the same exit code for missing
 // values and other lookup failures. Read the policy with the Windows registry
 // API so an access failure cannot silently select the inactive user settings.
-type WindowsScope = { scope: keyof typeof registryScopes; autoDetect: boolean };
-const readWindowsScope = async (read: ReadSetting): Promise<WindowsScope | undefined> => {
+const winInetProxyValueNames = ['ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL', 'AutoDetect'] as const;
+type WinInetProxyValueName = typeof winInetProxyValueNames[number];
+type WindowsScope = { scope: keyof typeof registryScopes; autoDetect: boolean; values?: Record<WinInetProxyValueName, string> };
+const readWindowsScope = async (read: ReadSetting, includeProxyValues = false): Promise<WindowsScope | undefined> => {
   // Read the effective policy and the connection flags from its matching hive.
   // A missing blob is allowed (the root AutoDetect value is checked separately).
   const script = "$ErrorActionPreference = 'Stop'; " +
@@ -83,11 +85,31 @@ const readWindowsScope = async (read: ReadSetting): Promise<WindowsScope | undef
     "$auto = 0; if ($null -ne $connection) { try { $blob = $connection.GetValue('DefaultConnectionSettings'); " +
     "if ($null -ne $blob) { if ($blob -isnot [byte[]] -or $blob.Length -lt 12) { throw 'Invalid proxy connection flags' }; " +
     "if (([BitConverter]::ToUInt32($blob, 8) -band 8) -ne 0) { $auto = 1 } } } finally { $connection.Dispose() } }; " +
-    "'{0}:{1}' -f $scope, $auto";
-  const token = (await read('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]))?.trim();
+    "'{0}:{1}' -f $scope, $auto" +
+    (includeProxyValues ?
+      // Read the active hive's relevant settings in this same invocation.
+      "; $root = $hive.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'); " +
+      "if ($null -eq $root) { throw 'Missing proxy settings' }; " +
+      "try { $values = @{}; foreach ($name in @(" + winInetProxyValueNames.map((name) => "'" + name + "'").join(',') + ")) { " +
+      "$values[$name] = [string]$root.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }; " +
+      "ConvertTo-Json -InputObject $values -Compress } finally { $root.Dispose() }" : "");
+  const output = (await read('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]))?.trim();
+  const [token, ...rest] = output?.split(/\r?\n/) ?? [];
   const match = token?.match(/^(user|machine):([01])$/);
-
-  return match ? { scope: match[1] as keyof typeof registryScopes, autoDetect: match[2] === '1' } : undefined;
+  if (!match) return undefined;
+  const result: WindowsScope = { scope: match[1] as keyof typeof registryScopes, autoDetect: match[2] === '1' };
+  if (includeProxyValues) {
+    try {
+      const values = JSON.parse(rest.join('\n')) as Record<string, unknown> | null;
+      if (!values || !winInetProxyValueNames.every((name) => typeof values[name] === 'string')) return undefined;
+      result.values = values as Record<WinInetProxyValueName, string>;
+    } catch {
+      return undefined;
+    }
+  } else if (rest.length) {
+    return undefined;
+  }
+  return result;
 };
 const registryValue = (output: string, name: string): string | undefined => {
   const pattern = new RegExp('^[ \\t]*' + name + '[ \\t]+REG_\\w+(?:[ \\t]+([^\\r\\n]*))?$', 'i');
@@ -231,9 +253,15 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
     const recheck = provider !== 'winhttp' && !winHttpFailed ? await readWinHttpCommands(read) : undefined;
     // A lower-priority read can take seconds. Invalidate this candidate
     // if either the active hive or its proxy policy changed during the wait.
-    const current = await read('reg', ['query', location.path]);
-    const finalScope = await readWindowsScope(read);
-    if (current !== registry || finalScope?.scope !== scope.scope || finalScope.autoDetect !== scope.autoDetect) {
+    const finalScope = await readWindowsScope(read, true);
+    const normalized = (name: WinInetProxyValueName, value?: string) => {
+      const text = value?.trim() ?? '';
+      return name === 'ProxyEnable' || name === 'AutoDetect'
+        ? /^(?:0x0*1|1)$/i.test(text) : text;
+    };
+    if (finalScope?.scope !== scope.scope || finalScope.autoDetect !== scope.autoDetect ||
+        !finalScope.values || winInetProxyValueNames.some((name) =>
+          normalized(name, finalScope.values?.[name]) !== normalized(name, registryValue(registry, name)))) {
       return { ...environment, source: 'environment', discoveryError: true, winInetVerified: false };
     }
     if (recheck && (recheck.length !== 1 || !/^reset proxy$/i.test(recheck[0]))) {
