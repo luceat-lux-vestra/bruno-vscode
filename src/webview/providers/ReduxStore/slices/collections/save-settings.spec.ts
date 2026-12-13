@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import toast from 'react-hot-toast';
-import { saveCollectionSettings } from './actions';
+import { clearOauth2Cache, saveCollectionSettings } from './actions';
 
 vi.mock('vscode', () => ({}));
 
@@ -53,4 +53,22 @@ describe('collection settings saves', () => {
       error.mockRestore();
     }
   });
+});
+
+it.each([false, true])('only removes the grant cleared by the host (replaced=%s)', async (replaced) => {
+  const key = { collectionUid: 'one', url: 'https://token.test', credentialsId: 'id' };
+  const collection = { uid: 'one', oauth2Credentials: [{ ...key, credentials: { access_token: 'old' } }] };
+  const dispatch = vi.fn();
+  vi.stubGlobal('window', { ipcRenderer: { invoke: vi.fn().mockResolvedValue(undefined) } });
+  try {
+    const getState = vi.fn().mockReturnValue({ collections: { collections: [collection] } });
+    const pending = clearOauth2Cache(key)(dispatch, getState);
+    if (replaced) {
+      collection.oauth2Credentials = [{ ...key, credentials: { access_token: 'new' } }];
+    }
+    await pending;
+    expect(dispatch).toHaveBeenCalledTimes(replaced ? 0 : 1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

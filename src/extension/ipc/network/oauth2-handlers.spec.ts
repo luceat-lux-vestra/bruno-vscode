@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Webview } from 'vscode';
+import type { ExtensionContext, Webview } from 'vscode';
+import { setExtensionContext } from '../../store/oauth2';
 import { stateManager } from '../../webview/state-manager';
 import { OAuth2AuthorizationError, oauth2Store } from '../../utils/oauth2';
 import { publishOAuth2Update, registerOAuth2Handlers } from './oauth2-handlers';
@@ -23,6 +24,7 @@ const open = (collectionUid?: string) => {
 };
 
 afterEach(() => {
+  setExtensionContext(null);
   clearCurrentWebview();
   clearHandlers();
   stateManager.dispose();
@@ -77,31 +79,45 @@ it('keeps diagnostics private and clears only on explicit invalidation', () => {
   });
 });
 
-it('publishes a successful manual clear to the collection without exchange diagnostics', async () => {
+it.each([false, true])('waits for manual cache persistence before notifying editors (failed=%s)', async (failed) => {
   const origin = open(key.collectionUid);
   const peer = open(key.collectionUid);
   const other = open('other');
-  const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue({ collectionUid: key.collectionUid });
+  const retained = { credentialsId: key.credentialsId, url: 'https://different.test', data: 'other' };
+  const current = { collectionUid: key.collectionUid, credentials: [retained, {
+    credentialsId: key.credentialsId, url: key.url, data: 'old'
+  }] };
+  let save!: () => void;
+  let reject!: (error: Error) => void;
+  const pending = new Promise<void>((resolve, fail) => {
+    save = resolve;
+    reject = fail;
+  });
+  const update = vi.fn(() => pending);
+  setExtensionContext({ globalState: { get: () => [current], update } } as unknown as ExtensionContext);
   vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(null);
   registerOAuth2Handlers();
-  await handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]);
-  expect(clear).toHaveBeenCalledWith(key);
-  const event = { type: 'event', channel: 'main:credentials-update', args: [{
-    ...key, itemUid: undefined, folderUid: null, credentialsRetained: false, credentials: null
-  }] };
-  expect(origin.postMessage).toHaveBeenCalledExactlyOnceWith(event);
-  expect(peer.postMessage).toHaveBeenCalledExactlyOnceWith(event);
-  expect(other.postMessage).not.toHaveBeenCalled();
-});
-
-it('keeps peer credentials when the host fails to clear its cache', async () => {
-  const peer = open(key.collectionUid);
-  vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
-  vi.spyOn(console, 'error').mockImplementation(() => undefined);
-  registerOAuth2Handlers();
-  await expect(handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]))
-    .rejects.toThrow('Unable to clear OAuth2 credentials');
+  const result = handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(update).toHaveBeenCalledExactlyOnceWith('oauth2.collections', [{ collectionUid: key.collectionUid, credentials: [retained] }]);
+  expect(origin.postMessage).not.toHaveBeenCalled();
   expect(peer.postMessage).not.toHaveBeenCalled();
+  if (failed) {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    reject(new Error('storage unavailable'));
+    await expect(result).rejects.toThrow('Unable to clear OAuth2 credentials');
+    expect(origin.postMessage).not.toHaveBeenCalled();
+    expect(peer.postMessage).not.toHaveBeenCalled();
+  } else {
+    save();
+    await expect(result).resolves.toBeUndefined();
+    const event = { type: 'event', channel: 'main:credentials-update', args: [{
+      ...key, itemUid: undefined, folderUid: null, credentialsRetained: false, credentials: null
+    }] };
+    expect(origin.postMessage).toHaveBeenCalledExactlyOnceWith(event);
+    expect(peer.postMessage).toHaveBeenCalledExactlyOnceWith(event);
+  }
+  expect(other.postMessage).not.toHaveBeenCalled();
 });
 
 it('keeps failed folder-run refresh and browser diagnostics on the initiating view', async () => {

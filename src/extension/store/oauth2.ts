@@ -16,7 +16,7 @@ interface OAuth2DataForCollection {
 
 let extensionContext: vscode.ExtensionContext | null = null;
 
-export function setExtensionContext(context: vscode.ExtensionContext): void {
+export function setExtensionContext(context: vscode.ExtensionContext | null): void {
   extensionContext = context;
 }
 
@@ -149,18 +149,30 @@ class Oauth2Store {
   }
 
   /** Without a url, clears every entry for the credentialsId (bru.resetOauth2Credential). */
-  clearCredentialsForCollection({ collectionUid, url, credentialsId }: { collectionUid: string; url?: string; credentialsId: string }): OAuth2DataForCollection | undefined {
+  async clearCredentialsForCollection({ collectionUid, url, credentialsId }: {
+    collectionUid: string;
+    url?: string;
+    credentialsId: string;
+  }): Promise<OAuth2DataForCollection | undefined> {
+    if (!extensionContext) {
+      return undefined;
+    }
     try {
-      const oauth2DataForCollection = this.getOauth2DataOfCollection({ collectionUid, url });
-      const filteredCredentials = oauth2DataForCollection?.credentials?.filter(
-        (c) => c?.credentialsId !== credentialsId || (url !== undefined && c?.url !== url)
-      );
-      const newOauth2DataForCollection: OAuth2DataForCollection = {
-        ...oauth2DataForCollection,
-        credentials: filteredCredentials
+      // Read once without creating an empty collection via a separate write.
+      // A successful clear must include completion of the Memento update.
+      const collections = this.getAllOauth2Data();
+      const current = collections.find((entry) => entry.collectionUid === collectionUid);
+      const cleared = {
+        ...current,
+        collectionUid,
+        credentials: current?.credentials?.filter((entry) =>
+          entry.credentialsId !== credentialsId || (url !== undefined && entry.url !== url)
+        )
       };
-      this.updateOauth2DataOfCollection({ collectionUid, data: newOauth2DataForCollection });
-      return newOauth2DataForCollection;
+      const others = collections.filter((entry) => entry.collectionUid !== collectionUid);
+      await extensionContext.globalState.update('oauth2.collections', [...others, cleared]);
+
+      return cleared;
     } catch (err) {
       console.error('error clearing oauth2 credentials from cache', err);
       return undefined;

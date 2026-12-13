@@ -2963,23 +2963,17 @@ export const refreshOauth2Credentials = (payload: FetchOauth2CredentialsPayload)
   });
 };
 
-export const clearOauth2Cache = (payload: { collectionUid: string; url: string; credentialsId: string }): ThunkAction<Promise<void>> => async (dispatch) => {
+export const clearOauth2Cache = (payload: { collectionUid: string; url: string; credentialsId: string }): ThunkAction<Promise<void>> => async (dispatch, getState) => {
   const { collectionUid, url, credentialsId } = payload;
-  return new Promise<void>((resolve, reject) => {
-    window.ipcRenderer
-      .invoke('clear-oauth2-cache', collectionUid, url, credentialsId)
-      .then(() => {
-        dispatch(
-          collectionClearOauth2Credentials({
-            collectionUid,
-            url,
-            credentialsId
-          })
-        );
-        resolve();
-      })
-      .catch(reject);
-  });
+  const currentEntry = () => findCollectionByUid(getState().collections.collections, collectionUid)
+    ?.oauth2Credentials?.find((entry) => entry.url === url && entry.credentialsId === credentialsId);
+  const previous = currentEntry();
+  await window.ipcRenderer.invoke('clear-oauth2-cache', collectionUid, url, credentialsId);
+  // A newer token can arrive while the host is persisting the clear.
+  const current = currentEntry();
+  if (current === previous || !current?.credentials) {
+    dispatch(collectionClearOauth2Credentials({ collectionUid, url, credentialsId }));
+  }
 };
 
 export const isOauth2AuthorizationRequestInProgress = () => async () => {

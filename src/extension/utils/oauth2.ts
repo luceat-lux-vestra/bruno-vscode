@@ -143,14 +143,14 @@ export const persistOauth2Credentials = ({ collectionUid, url, credentials, cred
   oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId });
 };
 
-export const clearOauth2Credentials = ({ collectionUid, url, credentialsId }: {
+export const clearOauth2Credentials = async ({ collectionUid, url, credentialsId }: {
   collectionUid: string;
   url?: string;
   credentialsId: string;
-}): boolean => {
+}): Promise<boolean> => {
   supersedeGrants(collectionUid, url, credentialsId);
 
-  return Boolean(oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId }));
+  return Boolean(await oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId }));
 };
 
 export const getStoredOauth2Credentials = ({ collectionUid, url, credentialsId }: {

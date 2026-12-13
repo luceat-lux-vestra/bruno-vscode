@@ -144,9 +144,11 @@ export interface OAuth2CredentialRequest {
   oauth2CredentialVariables?: Record<string, unknown>;
 }
 
-const resetOauth2Credentials = (credentialIds: string[], request: OAuth2CredentialRequest, context: ScriptContext): void => {
+const resetOauth2Credentials = async (credentialIds: string[], request: OAuth2CredentialRequest, context: ScriptContext): Promise<void> => {
   for (const credentialsId of credentialIds) {
-    clearOauth2Credentials({ collectionUid: context.collectionUid, credentialsId });
+    if (!await clearOauth2Credentials({ collectionUid: context.collectionUid, credentialsId })) {
+      throw new Error('Unable to clear OAuth2 credentials');
+    }
     if (request.oauth2Credentials?.credentialsId === credentialsId) {
       request.oauth2Credentials = null;
     }
@@ -197,7 +199,7 @@ export const runPreRequestScript = async (
     );
 
     emitScriptVariableUpdates(result, context, envVarsBefore);
-    resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
+    await resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
 
     emitScriptTestResults('main:pre-request-test-results', (result as any).results, context);
 
@@ -334,7 +336,7 @@ export const runPostResponseScript = async (
     );
 
     emitScriptVariableUpdates(result, context, envVarsBefore);
-    resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
+    await resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
 
     emitScriptTestResults('main:post-response-test-results', (result as any).results, context);
 

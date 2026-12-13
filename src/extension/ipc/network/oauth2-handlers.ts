@@ -123,7 +123,7 @@ export function registerOAuth2Handlers(): void {
   // Clear cached credentials
   registerHandler('clear-oauth2-cache', async (args) => {
     const [collectionUid, url, credentialsId] = args as [string, string, string];
-    if (!clearOauth2Credentials({ collectionUid, url, credentialsId })) {
+    if (!await clearOauth2Credentials({ collectionUid, url, credentialsId })) {
       throw new Error('Unable to clear OAuth2 credentials');
     }
     publishOAuth2Update(null, { collectionUid, url, credentialsId, credentials: null, credentialsRetained: false });
