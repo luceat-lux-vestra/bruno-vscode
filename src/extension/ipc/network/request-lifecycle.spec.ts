@@ -281,6 +281,36 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
+  it.each([false, true])('rejects a destroyed body with suppressed close (bounded=%s)', async (bounded) => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    let releaseDestroy: (() => void) | undefined;
+    const stream = new PassThrough({ emitClose: false, destroy(_error, callback) {
+      releaseDestroy = () => callback(null);
+    } });
+    try {
+      stream.destroy();
+      expect(stream.closed).toBe(false);
+      if (bounded) trackAdapterResponseBody(stream, undefined, createRequestDeadline(100)!);
+      let settled = false;
+      const result = readResponseBody(stream, undefined).then(
+        () => { throw new Error('Unexpected success'); },
+        (error: unknown) => { settled = true; return error; }
+      );
+      releaseDestroy?.();
+      releaseDestroy = undefined;
+      await vi.advanceTimersByTimeAsync(bounded ? 100 : 0);
+      expect(stream.closed).toBe(true);
+      expect(settled).toBe(true);
+      await expect(result).resolves.toMatchObject({
+        code: bounded ? AxiosError.ECONNABORTED : 'ERR_STREAM_PREMATURE_CLOSE'
+      });
+    } finally {
+      releaseDestroy?.();
+      stream.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([99, 101])('classifies a premature close at its observed time (%d ms)', async (elapsed) => {
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
     const stream = new PassThrough();

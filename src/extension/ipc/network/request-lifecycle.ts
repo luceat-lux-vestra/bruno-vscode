@@ -383,6 +383,13 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
       // Keep observing late errors even if the caller times out first.
       stream.once('error', failed);
       stream.once('close', closed);
+      // A destroyed stream cannot supply more data, and emitClose:false
+      // can suppress the only success-free terminal event. With no budget
+      // there is no bound on this wait. Fail now, keeping the late error
+      // observer installed until a terminal event (or stream collection).
+      if (!deadline) {
+        reject(stream.errored ?? prematureClose());
+      }
     }
   }) : (async () => {
     for await (const chunk of stream) {
