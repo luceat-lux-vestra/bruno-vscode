@@ -18,6 +18,7 @@ interface ScriptContext {
   signal?: AbortSignal;
   sendEvent?: typeof sendToWebview;
   standalone?: boolean;
+  environmentUid?: string | null;
   collectionUid: string;
   collectionPath: string;
   collectionName?: string;
@@ -34,6 +35,7 @@ interface ScriptContext {
 }
 
 interface ScriptRunResult {
+  resetError?: string;
   success: boolean;
   skipRequest?: boolean;
   stopExecution?: boolean;
@@ -112,6 +114,7 @@ const emitScriptVariableUpdates = (
   if (context.signal?.aborted) return;
 
   broadcastToAllWebviews('main:script-environment-update', {
+    environmentUid: context.environmentUid,
     envVariables: result.envVariables,
     runtimeVariables: result.runtimeVariables,
     requestUid: context.requestUid,
@@ -127,7 +130,8 @@ const emitScriptVariableUpdates = (
   }
 
   if (result.envVariables && !isEqual(result.envVariables, envVarsBefore)) {
-    sendToWebview('main:persistent-env-variables-update', {
+    (context.sendEvent ?? sendToWebview)('main:persistent-env-variables-update', {
+      environmentUid: context.environmentUid,
       persistentEnvVariables: result.envVariables,
       collectionUid: context.collectionUid
     });
@@ -335,15 +339,16 @@ export const runPostResponseVars = (
       emitScriptVariableUpdates(result, context, envVarsBefore);
 
       if (result.error) {
-        sendToWebview('main:display-error', { error: result.error });
+        (context.sendEvent ?? sendToWebview)('main:display-error', { message: result.error });
       }
     }
 
     return result;
   } catch (error) {
-    const err = error as Error;
-    sendToWebview('main:display-error', { error: err.message });
-    return { error: err.message };
+    const message = error instanceof Error ? error.message : String(error);
+    (context.sendEvent ?? sendToWebview)('main:display-error', { message });
+
+    return { error: message };
   }
 };
 
@@ -390,7 +395,7 @@ export const runPostResponseScript = async (
 
     return {
       success: !resetError,
-      ...(resetError && { error: resetError }),
+      ...(resetError && { error: resetError, resetError }),
       stopExecution: result.stopExecution,
       nextRequestName: result.nextRequestName,
       envVariables: result.envVariables,

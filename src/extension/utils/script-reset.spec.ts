@@ -1,15 +1,16 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ExtensionContext, Webview } from 'vscode';
-import { ScriptRuntime, TestRuntime } from '@usebruno/js';
+import { ScriptRuntime, TestRuntime, VarsRuntime } from '@usebruno/js';
 import { clearHandlers, setMessageSender } from '../ipc/handlers';
 import { getRuntimeVariables, setRuntimeVariables, clearRuntimeVariables } from '../store/runtime-variables';
 import { setExtensionContext } from '../store/oauth2';
 import { oauth2Store } from './oauth2';
 import { stateManager } from '../webview/state-manager';
-import { runPreRequestScript, runPostResponseScript, runTests, runAssertions } from './script-runner';
+import { runPreRequestScript, runPostResponseScript, runTests, runAssertions, runPostResponseVars } from './script-runner';
 
 vi.mock('../store/logs', () => ({ default: {}, LogLevel: {} }));
 vi.mock('@usebruno/js', () => ({
+  VarsRuntime: class { runPostResponseVars() { return {}; } },
   TestRuntime: class { async runTests() { return { results: [] as unknown[] }; } },
   AssertRuntime: class { runAssertions() { return [{ uid: 'assertion' }]; } },
   ScriptRuntime: class {
@@ -86,7 +87,7 @@ it('retains script decisions alongside the persistence error', async () => {
   const failed = { success: false, error: 'Unable to clear OAuth2 credentials' };
   await expect(runPreRequestScript(makeRequest(), context)).resolves.toMatchObject({ ...failed, skipRequest: true });
   await expect(runPostResponseScript(makeRequest(), {}, context)).resolves.toMatchObject({
-    ...failed, stopExecution: true, nextRequestName: 'other'
+    ...failed, resetError: failed.error, stopExecution: true, nextRequestName: 'other'
   });
 });
 
@@ -179,4 +180,37 @@ it('sends assertion results only to the captured editor', () => {
     requestUid: context.requestUid, itemUid: context.itemUid, standalone: true, results: [{ uid: 'assertion' }]
   }));
   expect(otherEditor).not.toHaveBeenCalled();
+});
+
+it('broadcasts shared changes but asks only the originating editor to persist its environment', async () => {
+  const sendEvent = vi.fn();
+  const broadcast = vi.fn();
+  setMessageSender(broadcast);
+  const envVariables = { value: 'updated' };
+  vi.spyOn(ScriptRuntime.prototype, 'runRequestScript').mockResolvedValueOnce({
+    envVariables
+  } as unknown as Awaited<ReturnType<ScriptRuntime['runRequestScript']>>);
+  await runPreRequestScript(makeRequest(), { ...context, sendEvent, environmentUid: 'original' });
+  expect(sendEvent).toHaveBeenCalledExactlyOnceWith('main:persistent-env-variables-update', {
+    collectionUid: context.collectionUid, environmentUid: 'original', persistentEnvVariables: envVariables
+  });
+  expect(broadcast).toHaveBeenCalledExactlyOnceWith('main:script-environment-update', expect.objectContaining({
+    environmentUid: 'original', envVariables
+  }));
+});
+
+it.each([true, false])('delivers post-response variable errors to the script sender (throws=%s)', (throws) => {
+  const sendEvent = vi.fn();
+  const otherEditor = vi.fn();
+  setMessageSender(otherEditor);
+  vi.spyOn(VarsRuntime.prototype, 'runPostResponseVars').mockImplementationOnce(() => {
+    if (throws) {
+      throw new Error('bad expression');
+    }
+
+    return { error: 'bad expression' };
+  });
+  runPostResponseVars({ vars: { res: [{}] } }, {}, { ...context, sendEvent });
+  expect(sendEvent).toHaveBeenCalledExactlyOnceWith('main:display-error', { message: 'bad expression' });
+  expect(otherEditor).not.toHaveBeenCalledWith('main:display-error', expect.anything());
 });

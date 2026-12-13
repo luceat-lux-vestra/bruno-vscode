@@ -96,6 +96,7 @@ export interface CloneItemPayload extends CollectionUidPayload {
 
 // Script/Environment update events
 export interface ScriptEnvironmentUpdateEventPayload extends CollectionUidPayload {
+  environmentUid?: string | null;
   envVariables: Record<string, unknown>;
   runtimeVariables: Record<string, unknown>;
   persistentEnvVariables?: Record<string, unknown>;

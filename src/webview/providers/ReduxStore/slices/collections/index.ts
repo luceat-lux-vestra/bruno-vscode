@@ -2081,7 +2081,7 @@ export const collectionsSlice = createSlice({
     },
 
     scriptEnvironmentUpdateEvent: (state, action: PayloadAction<ScriptEnvironmentUpdateEventPayload>) => {
-      const { collectionUid, envVariables, runtimeVariables } = action.payload;
+      const { collectionUid, envVariables, runtimeVariables, environmentUid } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (!collection) {
         return;
@@ -2091,13 +2091,15 @@ export const collectionsSlice = createSlice({
         collection.runtimeVariables = runtimeVariables;
       }
 
-      /** Apply script-set env vars to the active environment for in-session use (visible in the UI,
+      /** Apply script-set env vars to the originating environment for in-session use (visible in the UI,
        *  readable via getEnvVar); mergeAndPersistEnvironment writes the same result to disk.
        *  `envVariables` is the full enabled set after the script ran, so a var absent from it was
        *  deleted (bru.deleteEnvVar) and is dropped; disabled vars are preserved. Non-string values
        *  carry a dataType so the on-disk `@number`/`@boolean`/`@object` annotation round-trips. */
-      if (envVariables && collection.activeEnvironmentUid) {
-        const environment = findEnvironmentInCollection(collection, collection.activeEnvironmentUid);
+      // Older senders omit the UID. Explicit null means the script ran without an environment.
+      const targetUid = environmentUid === undefined ? collection.activeEnvironmentUid : environmentUid;
+      if (envVariables && targetUid) {
+        const environment = findEnvironmentInCollection(collection, targetUid);
         if (environment && Array.isArray(environment.variables)) {
           Object.entries(envVariables).forEach(([name, value]) => {
             if (name === '__name__') {

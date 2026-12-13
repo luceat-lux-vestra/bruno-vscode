@@ -2292,6 +2292,7 @@ export const updateVariableInScope = (variableName: any, newValue: any, scopeInf
 export const mergeAndPersistEnvironment
   = ({
   persistentEnvVariables,
+  environmentUid: scriptEnvironmentUid,
   collectionUid
 }: any) =>
     (_dispatch: any, getState: any) => {
@@ -2305,7 +2306,7 @@ export const mergeAndPersistEnvironment
           return resolve();
         }
 
-        const environmentUid = collection.activeEnvironmentUid;
+        const environmentUid = scriptEnvironmentUid === undefined ? collection.activeEnvironmentUid : scriptEnvironmentUid;
         if (!environmentUid) {
           return resolve();
         }

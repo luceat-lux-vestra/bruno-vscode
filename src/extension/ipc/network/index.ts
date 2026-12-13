@@ -989,12 +989,37 @@ const notifyScriptExecution = (
   });
 };
 
+const runNestedPostResponse = async (
+  request: OAuth2CredentialRequest,
+  response: unknown,
+  context: Parameters<typeof runPostResponseScript>[2],
+  signal: AbortSignal
+): Promise<void> => {
+  let result;
+  try {
+    result = await waitForProxyResolution(() => runPostResponseScript(request, response, context), signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    console.error('Inner request post-response script error:', error);
+
+    return;
+  }
+  signal.throwIfAborted();
+  Object.assign(context.runtimeVariables, result.runtimeVariables);
+  Object.assign(context.envVars, result.envVariables);
+  // Preserve the HTTP response for ordinary script errors. A failed credential
+  // reset must reject bru.runRequest so the caller can handle stale credentials.
+  if (result.resetError) {
+    throw new Error(result.resetError);
+  }
+};
+
 const registerNetworkIpc = (): void => {
   // Main HTTP request handler - called by webview
   registerHandler('send-http-request', async (args) => {
     const origin = getCurrentWebview();
     const sendRequestEvent = origin ? stateManager.sendTo.bind(stateManager, origin) : sendToWebview;
-    const [item, collection, environment] = args as [unknown, unknown, unknown, Record<string, string>];
+    const [item, collection, environment] = args as [unknown, unknown, { uid?: string } | null, Record<string, string>];
 
     const _collection = collection as Record<string, unknown>;
     const _item = item as Record<string, unknown>;
@@ -1011,6 +1036,7 @@ const registerNetworkIpc = (): void => {
     let completedResponse: (RequestResult & { requestUrl?: string }) | undefined;
 
     try {
+      const environmentUid = typeof environment?.uid === 'string' ? environment.uid : null;
       const envVars = getEnvVars(environment as never);
 
       const request = prepareItemRequest(item, collection);
@@ -1108,7 +1134,9 @@ const registerNetworkIpc = (): void => {
           runtimeVariables: mutableRuntimeVariables, // Shared with parent
           processEnvVars,
           scriptingConfig: { ...(get(_collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(_collection) } as { runtime?: string },
+          environmentUid,
           sendEvent: sendRequestEvent,
+          standalone: true,
           runRequestByItemPathname // Allow nested runRequest calls
         };
 
@@ -1175,21 +1203,7 @@ const registerNetworkIpc = (): void => {
           console.error('Inner request post-response vars error:', varsError);
         }
 
-        try {
-          const postResponseResult = await waitForProxyResolution(
-            () => runPostResponseScript(innerScriptRequest, innerResponse, innerScriptContext), abortController.signal
-          );
-          abortController.signal.throwIfAborted();
-          if (postResponseResult.runtimeVariables) {
-            Object.assign(mutableRuntimeVariables, postResponseResult.runtimeVariables);
-          }
-          if (postResponseResult.envVariables) {
-            Object.assign(envVars, postResponseResult.envVariables as Record<string, string>);
-          }
-        } catch (postResError) {
-          abortController.signal.throwIfAborted();
-          console.error('Inner request post-response script error:', postResError);
-        }
+        await runNestedPostResponse(innerScriptRequest, innerResponse, innerScriptContext, abortController.signal);
 
         return {
           status: result.status,
@@ -1212,6 +1226,7 @@ const registerNetworkIpc = (): void => {
         runtimeVariables: mutableRuntimeVariables,
         processEnvVars,
         scriptingConfig: { ...(get(_collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(_collection) } as { runtime?: string },
+        environmentUid,
         sendEvent: sendRequestEvent,
         standalone: true,
         runRequestByItemPathname
@@ -1910,6 +1925,7 @@ const registerNetworkIpc = (): void => {
     const folderUid = folder ? folder.uid as string : null;
     const cancelTokenUid = uuidv4();
 
+    const environmentUid = typeof environment?.uid === 'string' ? environment.uid : null;
     const envVars = getEnvVars(environment as never);
 
     const runnerRuntimeVariables: Record<string, unknown> = cloneDeep(getRuntimeVariables(collectionUid));
@@ -2116,6 +2132,7 @@ const registerNetworkIpc = (): void => {
                 runtimeVariables: runnerRuntimeVariables, // Shared with parent
                 processEnvVars: runnerProcessEnvVars,
                 scriptingConfig: { ...(get(collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(collection as Record<string, unknown>) } as { runtime?: string },
+                environmentUid,
                 sendEvent: sendRunnerEvent,
                 runRequestByItemPathname: runnerRunRequestByItemPathname // Allow nested runRequest calls
               };
@@ -2183,21 +2200,7 @@ const registerNetworkIpc = (): void => {
                 console.error('Inner request post-response vars error:', varsError);
               }
 
-              try {
-                const postResponseResult = await waitForProxyResolution(
-                  () => runPostResponseScript(innerScriptRequest, innerResponse, innerScriptContext), abortController.signal
-                );
-                abortController.signal.throwIfAborted();
-                if (postResponseResult.runtimeVariables) {
-                  Object.assign(runnerRuntimeVariables, postResponseResult.runtimeVariables);
-                }
-                if (postResponseResult.envVariables) {
-                  Object.assign(envVars, postResponseResult.envVariables as Record<string, string>);
-                }
-              } catch (postResError) {
-                abortController.signal.throwIfAborted();
-                console.error('Inner request post-response script error:', postResError);
-              }
+              await runNestedPostResponse(innerScriptRequest, innerResponse, innerScriptContext, abortController.signal);
 
               return {
                 status: result.status,
@@ -2220,6 +2223,7 @@ const registerNetworkIpc = (): void => {
               runtimeVariables: runnerRuntimeVariables,
               processEnvVars: runnerProcessEnvVars,
               scriptingConfig: { ...(get(collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(collection as Record<string, unknown>) } as { runtime?: string },
+              environmentUid,
               sendEvent: sendRunnerEvent,
               runRequestByItemPathname: runnerRunRequestByItemPathname
             };

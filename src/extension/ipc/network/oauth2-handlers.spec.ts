@@ -573,3 +573,48 @@ it.each([[false, 200], [false, 413], [true, 200], [true, 413]] as const)('retain
   expect(post).not.toHaveBeenCalled();
   expect(tests).not.toHaveBeenCalled();
 });
+
+it.each([false, true])('propagates a nested reset failure after HTTP success (folder=%s)', async (folderRun) => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const { Readable } = await import('node:stream');
+  const network = await import('./axios-instance');
+  const scripts = await import('../../utils/script-runner');
+  vi.spyOn(network, 'createAxiosInstance').mockReturnValue({
+    request: async () => ({ status: 200, statusText: 'OK', headers: {}, data: Readable.from([Buffer.from('ok')]) }),
+    dispose: vi.fn()
+  } as unknown as ReturnType<typeof network.createAxiosInstance>);
+  const outer = requestItem('outer');
+  const inner = { ...requestItem('inner'), request: { url: 'http://127.0.0.1:1', method: 'GET' } };
+  const folder = { uid: 'folder', items: [outer] };
+  const collection = { uid: key.collectionUid, pathname: '/collection', items: [folderRun ? folder : outer, inner] };
+  const nested = vi.fn();
+  const resetError = 'Unable to clear OAuth2 credentials';
+  const post = vi.spyOn(scripts, 'runPostResponseScript')
+    .mockResolvedValueOnce({ success: false, error: resetError, resetError })
+    .mockResolvedValueOnce({ success: true });
+  vi.spyOn(scripts, 'runPreRequestScript').mockImplementationOnce(async (_request, context) => {
+    for (let i = 0; i < 2; i++) {
+      try {
+        nested(await context.runRequestByItemPathname!('inner.bru'));
+      } catch (error) {
+        nested((error as Error).message);
+      }
+    }
+
+    return { success: true, skipRequest: true };
+  });
+  registerNetworkIpc();
+  const environment = { uid: 'origin', variables: [] as unknown[] };
+  if (folderRun) {
+    await handleInvoke('renderer:run-collection-folder', [folder, collection, environment, false]);
+  } else {
+    await handleInvoke('send-http-request', [outer, collection, environment]);
+  }
+  await vi.waitFor(() => expect(nested).toHaveBeenCalledTimes(2));
+  expect(nested).toHaveBeenNthCalledWith(1, resetError);
+  expect(nested).toHaveBeenNthCalledWith(2, expect.objectContaining({ status: 200 }));
+  for (const [, , context] of post.mock.calls) {
+    expect(context.environmentUid).toBe('origin');
+    expect(Boolean(context.standalone)).toBe(!folderRun);
+  }
+});
