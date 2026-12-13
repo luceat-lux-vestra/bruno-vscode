@@ -191,13 +191,26 @@ export const clearOauth2Credentials = async ({ collectionUid, url, credentialsId
   credentialsId: string;
 }): Promise<boolean> => {
   supersedeGrants(collectionUid, url, credentialsId);
+  const completion = Promise.resolve(oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId }))
+    .then(Boolean, () => false);
+  // Keep a staged or failed write hidden until the clear is acknowledged.
+  // The clear replaces its guard, so an older save cannot remove that guard.
+  const clearing: [string, CredentialWrite][] = [];
   for (const [id, write] of credentialWrites) {
     if (write.collectionUid === collectionUid && write.credentialsId === credentialsId && (url === undefined || write.url === url)) {
-      credentialWrites.delete(id);
+      const guard: CredentialWrite = { collectionUid: write.collectionUid, url: write.url, credentialsId: write.credentialsId,
+        failed: false, completion };
+      credentialWrites.set(id, guard);
+      clearing.push([id, guard]);
     }
   }
-
-  return Boolean(await oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId }));
+  const cleared = await completion;
+  for (const [id, guard] of clearing) {
+    if (credentialWrites.get(id) !== guard) continue;
+    if (cleared) credentialWrites.delete(id);
+    else guard.failed = true;
+  }
+  return cleared;
 };
 
 export const getStoredOauth2Credentials = ({ collectionUid, url, credentialsId }: {

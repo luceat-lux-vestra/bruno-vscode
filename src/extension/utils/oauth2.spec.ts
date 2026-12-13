@@ -20,6 +20,7 @@ import {
   refreshOauth2Token,
   clearOauth2Credentials,
   persistOauth2Credentials,
+  getStoredOauth2Credentials,
   oauth2Store
 } from './oauth2';
 
@@ -1318,6 +1319,38 @@ describe('OAuth2 refresh credential lifecycle', () => {
       complete();
       await clearOauth2Credentials(key);
       axios.defaults.adapter = originalAdapter;
+      encrypt.mockRestore();
+      decrypt.mockRestore();
+      setExtensionContext(null);
+    }
+  });
+
+  test.each([false, true])('keeps an unacknowledged token hidden after failed clear (all URLs=%s)', async (allUrls) => {
+    const key = { collectionUid: 'failed-clear-' + allUrls, url: 'https://token.test', credentialsId: 'default' };
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    const encrypt = vi.spyOn(encryption, 'encryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const clear = { ...key, url: allUrls ? undefined : key.url };
+    try {
+      update.mockImplementationOnce(async (_name, value) => { cache = value; throw new Error('save rejected'); });
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'staged' } })).toBe(false);
+      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'staged' });
+      expect(getStoredOauth2Credentials(key)).toBeNull();
+
+      // Reject before changing the readable Memento snapshot.
+      update.mockRejectedValueOnce(new Error('clear rejected'));
+      expect(await clearOauth2Credentials(clear)).toBe(false);
+      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'staged' });
+      expect(getStoredOauth2Credentials(key)).toBeNull();
+
+      expect(await clearOauth2Credentials(clear)).toBe(true);
+      expect(getStoredOauth2Credentials(key)).toBeNull();
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'recovered' } })).toBe(true);
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'recovered' });
+    } finally {
+      await clearOauth2Credentials(key);
       encrypt.mockRestore();
       decrypt.mockRestore();
       setExtensionContext(null);
