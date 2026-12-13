@@ -240,10 +240,10 @@ export const matchesSystemBypass = (
     }
     const normalized = normalizeHost(pattern);
 
-    // KIO matches a bare domain at a label boundary, including subdomains.
+    // KIO 5 revmatch compares bare entries as text suffixes. IPs remain exact.
     if (provider === 'kde') {
       return Boolean(normalized && (host === normalized ||
-        (!net.isIP(host) && !net.isIP(normalized) && host.endsWith('.' + normalized))));
+        (!net.isIP(host) && !net.isIP(normalized) && host.endsWith(normalized))));
     }
 
     return Boolean(normalized && (host === normalized || (!provider && isLoopback(host) && isLoopback(normalized))));

@@ -90,12 +90,11 @@ const environmentBypass = (...values: Array<string | undefined>): string | undef
 
 export const getEnvironmentProxyConfig = (): SystemProxyConfig => {
   const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
-  // ALL_PROXY identifies one proxy endpoint for both destination protocols.
-  // Do not infer TLS to that proxy solely from an HTTPS destination.
-  const fallback = environmentProxy([all_proxy, ALL_PROXY], 'http');
+  // Match the original Axios path (proxy-from-env 2.1.0): a missing
+  // scheme inherits the destination protocol even for ALL_PROXY.
   return {
-    http_proxy: environmentProxy([http_proxy, HTTP_PROXY], 'http') || fallback,
-    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY], 'https') || fallback,
+    http_proxy: environmentProxy([http_proxy, HTTP_PROXY, all_proxy, ALL_PROXY], 'http'),
+    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY], 'https'),
     no_proxy: environmentBypass(no_proxy, NO_PROXY),
     source: 'environment'
   };

@@ -217,9 +217,13 @@ describe('system proxy discovery', () => {
       vi.stubEnv(httpsKey, '   ');
       system = await getSystemProxyConfig();
       expect(system.http_proxy).toBe('http://fallback.example:8888');
-      expect(system.https_proxy).toBe('http://fallback.example:8888');
+      expect(system.https_proxy).toBe('https://fallback.example:8888');
       expect((await resolveProxyUrl(new URL('http://example.test'), 'system', undefined, system))?.protocol).toBe('http:');
-      expect((await resolveProxyUrl(new URL('https://example.test'), 'system', undefined, system))?.protocol).toBe('http:');
+      expect((await resolveProxyUrl(new URL('https://example.test'), 'system', undefined, system))?.protocol).toBe('https:');
+
+      vi.stubEnv(allKey, 'http://fallback.example:8888');
+      system = await getSystemProxyConfig();
+      expect(system.https_proxy).toBe('http://fallback.example:8888');
 
       vi.stubEnv(allKey, 'https://fallback.example:8443');
       system = await getSystemProxyConfig();
@@ -741,14 +745,14 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
-  it.each(['only', 'exclude'] as const)('matches KDE exception domains at label boundaries in %s mode', async (kdeBypass) => {
+  it.each(['only', 'exclude'] as const)('matches bare KDE domain suffixes in %s mode', async (kdeBypass) => {
     const system = { http_proxy: 'http://proxy.test:3128',
       no_proxy: 'internal.test,port.test:8080,<local>,192.0.2.1,https://url.test,http://service.test:8181,http://invalid.test/path', kdeBypass };
     const route = (host: string) => resolveProxyRoute(new URL('http://' + host), 'system', undefined, system, {});
-    for (const host of ['internal.test', 'api.internal.test', 'sub.port.test:8080', 'printer', '192.0.2.1', 'url.test', 'service.test:8181']) {
+    for (const host of ['internal.test', 'api.internal.test', 'notinternal.test', 'sub.port.test:8080', 'myport.test:8080', 'printer', '192.0.2.1', 'url.test', 'service.test:8181']) {
       await expect(route(host)).resolves.toMatchObject({ kind: kdeBypass === 'only' ? 'proxy' : 'direct' });
     }
-    for (const host of ['notinternal.test', 'external.test', 'sub.port.test', '192.0.2.11', 'sub.url.test', 'service.test', 'invalid.test']) {
+    for (const host of ['external.test', 'sub.port.test', '192.0.2.11', 'sub.url.test', 'service.test', 'invalid.test']) {
       await expect(route(host)).resolves.toMatchObject({ kind: kdeBypass === 'only' ? 'direct' : 'proxy' });
     }
     await expect(resolveProxyRoute(new URL('http://api.internal.test'), 'system', undefined,
