@@ -738,7 +738,15 @@ export const getOAuth2TokenUsingAuthorizationCode = trackGrant(async ({ request,
   } catch (cause) {
     if (!resolved.debugInfo && !resolved.invalidated) throw cause;
     const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
-    const error = cause instanceof Error && cause.message === 'Authorization was cancelled by user'
+    // Only fixed host-generated messages may leave the authorization helper.
+    // Provider callback descriptions and arbitrary exception text may contain secrets.
+    const safeBrowserErrors = new Set([
+      'Authorization was cancelled by user',
+      'OAuth2 authorization timed out after 5 minutes',
+      'Failed to open authorization URL in system browser',
+      'OAuth2 state mismatch: the returned state does not match the issued state.'
+    ]);
+    const error = cause instanceof Error && safeBrowserErrors.has(cause.message)
       ? cause.message : 'OAuth2 browser authorization failed';
     // Abort the API call as before, but keep the preceding refresh on its timeline.
     throw new OAuth2AuthorizationError({ ...key, error, credentials: null, debugInfo: resolved.debugInfo,

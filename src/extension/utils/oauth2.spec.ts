@@ -3,6 +3,7 @@ import axios, { AxiosError } from 'axios';
 import http from 'http';
 import { once } from 'events';
 import { preferencesUtil } from '../store/preferences';
+import * as browserAuthorization from '../ipc/network/authorize-user-in-system-browser';
 import {
   isTokenExpired,
   applyAdditionalParameters,
@@ -11,6 +12,7 @@ import {
   placeOAuth2Token,
   getOAuth2TokenUsingClientCredentials,
   getOAuth2TokenUsingPasswordCredentials,
+  getOAuth2TokenUsingAuthorizationCode,
   refreshOauth2Token,
   clearOauth2Credentials,
   persistOauth2Credentials,
@@ -835,6 +837,59 @@ describe('OAuth2 validation failures', () => {
     } finally {
       clear.mockRestore();
       update.mockRestore();
+    }
+  });
+});
+
+describe('OAuth2 browser fallback diagnostics', () => {
+  test.each([
+    ['Authorization was cancelled by user', 'Authorization was cancelled by user', false],
+    ['Failed to open authorization URL in system browser', 'Failed to open authorization URL in system browser', false],
+    ['OAuth2 authorization timed out after 5 minutes', 'OAuth2 authorization timed out after 5 minutes', false],
+    ['OAuth2 state mismatch: the returned state does not match the issued state.', 'OAuth2 state mismatch: the returned state does not match the issued state.', false],
+    ['OAuth2 authorization error: sensitive-provider-description', 'OAuth2 browser authorization failed', false],
+    ['Authorization was cancelled by user', 'Authorization was cancelled by user', true]
+  ] as const)('preserves refresh diagnostics for %s (newer credential=%s)', async (message, expected, newer) => {
+    const key = { collectionUid: 'browser-fallback', url: 'https://token.test', credentialsId: 'default' };
+    let stored: Record<string, unknown> | null = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+    const originalAdapter = axios.defaults.adapter;
+    const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
+    const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
+      stored = null;
+      return undefined;
+    });
+    const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
+      stored = credentials ?? null;
+      return undefined;
+    });
+    const browser = vi.spyOn(browserAuthorization, 'getOAuth2AuthorizationCode').mockImplementation(async () => {
+      if (newer) persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
+      throw new Error(message);
+    });
+    try {
+      axios.defaults.adapter = async (config) => {
+        throw new AxiosError('invalid grant', AxiosError.ERR_BAD_REQUEST, config, undefined, {
+          status: 400, statusText: 'Bad Request', headers: {}, config,
+          data: Buffer.from(JSON.stringify({ error: 'invalid_grant' }))
+        });
+      };
+      const result = getOAuth2TokenUsingAuthorizationCode({
+        collectionUid: key.collectionUid,
+        request: { oauth2: { grantType: 'authorization_code', authorizationUrl: 'https://token.test/authorize',
+          accessTokenUrl: key.url, clientId: 'id', autoRefreshToken: true, autoFetchToken: true } }
+      });
+      await expect(result).rejects.toMatchObject({ message: expected, update: {
+        ...key, error: expected, credentials: null, credentialsRetained: newer,
+        debugInfo: { data: [expect.objectContaining({ response: expect.objectContaining({ status: 400 }) })] }
+      } });
+      if (newer) expect(stored).toMatchObject({ access_token: 'newer' });
+      else expect(stored).toBeNull();
+    } finally {
+      browser.mockRestore();
+      axios.defaults.adapter = originalAdapter;
+      read.mockRestore();
+      clear.mockRestore();
+      write.mockRestore();
     }
   });
 });

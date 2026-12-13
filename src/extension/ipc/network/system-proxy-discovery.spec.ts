@@ -768,6 +768,25 @@ describe('confirmed PAC removal', () => {
     expect(fallback).not.toHaveBeenCalled();
   });
 
+  it('caches absence only after confirmed inactive desktop providers and a completed fallback read', async () => {
+    clearProxyEnvironment();
+    try {
+      const read = async (command: string) => command === 'gsettings' ? "'none'" : '0';
+      const fallback = vi.fn(async () => null);
+      await expect(discoverSystemProxy(undefined, 'linux', read, fallback)).resolves.toMatchObject({
+        source: 'environment', confirmedNoProxy: true
+      });
+      expect(fallback).toHaveBeenCalledOnce();
+      await expect(discoverSystemProxy(undefined, 'linux', read, async () => {
+        throw new Error('fallback unavailable');
+      })).rejects.toThrow('fallback unavailable');
+      const absent = async (command: string) => command === 'gsettings' ? null : '0';
+      await expect(discoverSystemProxy(undefined, 'linux', absent, fallback)).resolves.not.toHaveProperty('confirmedNoProxy');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('checks KDE when GNOME is absent or supplies no route', async () => {
     const discover = async () => candidate;
     for (const gnome of [null, "'none'", "'manual'"]) {

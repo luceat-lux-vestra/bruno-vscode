@@ -651,6 +651,14 @@ const readLowerPrioritySettings = async (
     return null;
   }
   if (!manual) {
+    // Cache only a fully verified cold no-proxy lookup. An unverified
+    // fallback, automatic mode or previous PAC replacement is not absence.
+    if (!confirmation && kde.mode === '0' && after.inactive && finalGnome.inactive &&
+        replacement.source === 'environment' && !replacement.http_proxy && !replacement.https_proxy &&
+        !replacement.pac_url && !replacement.autoDetect && !override.http && !override.https) {
+      return { ...replacement, confirmedNoProxy: true };
+    }
+
     return replacement;
   }
   const [http, https, bypass, reversed] = manual;
@@ -688,7 +696,8 @@ export const confirmSystemProxyReplacement = async (
 };
 
 export const discoverSystemProxy = (
-  resolve = getSystemProxy, platform = process.platform, read: ReadSetting = readNativeSetting
+  resolve = getSystemProxy, platform = process.platform, read: ReadSetting = readNativeSetting,
+  readFallback: () => Promise<SystemProxyConfig | null> = readLinuxFallback
 ): Promise<SystemProxyConfig> => {
   if (platform === 'linux') {
     // The shared Linux lookup drops ReversedException and opens systemd
@@ -696,7 +705,7 @@ export const discoverSystemProxy = (
     // start, cache refresh and verification of a removed PAC.
     const { http, https, bypass } = linuxEnvironment();
 
-    return readLinuxSettings(read, readLinuxFallback).then((current) => {
+    return readLinuxSettings(read, readFallback).then((current) => {
       if (!current) {
         throw new Error('System proxy discovery failed; retry to refresh desktop settings');
       }
