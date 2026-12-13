@@ -3201,21 +3201,52 @@ describe('multipart file stream lifecycle', () => {
           req.on('end', () => res.end('ok'));
         }
       });
-      const open = vi.spyOn(fs.promises, 'open');
+      const nativeOpen = fs.promises.open;
+      let releaseClose!: () => void;
+      const gate = new Promise<void>((resolve) => { releaseClose = resolve; });
+      let closing = false;
+      let replayedBeforeClose = false;
+      let closed = false;
+      const open = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+        if (open.mock.calls.length > 32 && !closed) {
+          replayedBeforeClose = true;
+        }
+        const handle = await nativeOpen(...args);
+
+        return handle;
+      }).mockImplementationOnce(async (...args) => {
+        const handle = await nativeOpen(...args);
+        const close = handle.close.bind(handle);
+        vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+          closing = true;
+          await gate;
+          await close();
+          closed = true;
+        });
+
+        return handle;
+      });
       const fields = [{ name: 'upload', type: 'file', value: [file, ...Array(31).fill(small)] }];
       const form = createFormData(fields, directory);
       const instance = createAxiosInstance({ proxyMode: 'off', collectionPath: directory, timeout: 10000 });
       try {
         local.listen(0, '127.0.0.1');
         await once(local, 'listening');
-        const response = await instance.request({
+        const pending = instance.request({
           url: 'http://127.0.0.1:' + (local.address() as { port: number }).port + '/start',
           method: 'post', data: form, headers: form.getHeaders(), _originalMultipartData: fields, collectionPath: directory
         } as InternalAxiosRequestConfig);
+        void pending.catch((): undefined => undefined);
+        await vi.waitFor(() => expect(closing).toBe(true), { timeout: 5000 });
+        expect(open).toHaveBeenCalledTimes(32);
+        releaseClose();
+        const response = await pending;
+        expect(replayedBeforeClose).toBe(false);
         expect((await readResponseBody(response.data, response.request)).toString()).toBe('ok');
         expect(received).toBeGreaterThan(16 * 1024 * 1024);
         expect(open).toHaveBeenCalledTimes(64);
       } finally {
+        releaseClose();
         instance.dispose();
         await releaseFormData(form);
         open.mockRestore();
