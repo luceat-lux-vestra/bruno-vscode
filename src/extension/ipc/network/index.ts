@@ -1213,6 +1213,7 @@ const registerNetworkIpc = (): void => {
         processEnvVars,
         scriptingConfig: { ...(get(_collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(_collection) } as { runtime?: string },
         sendEvent: sendRequestEvent,
+        standalone: true,
         runRequestByItemPathname
       };
 

@@ -2,7 +2,8 @@ import { describe, test, expect, vi } from 'vitest';
 
 vi.mock('vscode', () => ({}));
 
-const { default: collectionsReducer, runRequestEvent, initRunRequestEvent, runFolderEvent, requestCancelled, responseReceived } = await import('./index');
+const { default: collectionsReducer, runRequestEvent, initRunRequestEvent, runFolderEvent, requestCancelled, responseReceived,
+  testResultsReceived, assertionResultsReceived, preRequestTestResultsReceived, postResponseTestResultsReceived } = await import('./index');
 
 const ERROR_CONTEXT = {
   errorType: 'Error',
@@ -230,5 +231,26 @@ test.each([true, false])('a received response stays available when the test phas
   state = collectionsReducer(state, runFolderEvent({ ...base, type: 'testrun-ended', cancelled }));
   expect(state.collections[0].runnerResult.items[0]).toMatchObject({
     status: cancelled ? 'cancelled' : 'completed', responseReceived: { status: 200 }
+  });
+});
+
+
+describe('request-specific script result identity', () => {
+  test.each([
+    [testResultsReceived, 'testResults'],
+    [assertionResultsReceived, 'assertionResults'],
+    [preRequestTestResultsReceived, 'preRequestTestResults'],
+    [postResponseTestResultsReceived, 'postResponseTestResults']
+  ] as const)('%s ignores stale standalone results and preserves runner results', (receive, field) => {
+    const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+    let state = collectionsReducer(makeState(), initRunRequestEvent({ ...key, requestUid: 'first' }));
+    state = collectionsReducer(state, initRunRequestEvent({ ...key, requestUid: 'second' }));
+    const current = [{ uid: 'current' }];
+    state = collectionsReducer(state, receive({ ...key, requestUid: 'second', standalone: true, results: current }));
+    expect(itemOf(state)[field]).toEqual(current);
+    expect(collectionsReducer(state, receive({ ...key, requestUid: 'first', standalone: true, results: [{ uid: 'old' }] }))).toBe(state);
+    const runner = [{ uid: 'runner' }];
+    state = collectionsReducer(state, receive({ ...key, requestUid: 'runner-id', results: runner }));
+    expect(itemOf(state)[field]).toEqual(runner);
   });
 });

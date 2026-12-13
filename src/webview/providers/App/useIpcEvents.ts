@@ -366,22 +366,22 @@ const useIpcEvents = () => {
     });
 
     const removeTestResultsListener = ipcRenderer.on('main:test-results', (val: unknown) => {
-      const data = val as { collectionUid: string; itemUid: string; results: unknown[] };
+      const data = val as { collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean };
       dispatch(testResultsReceived(data));
     });
 
     const removeAssertionResultsListener = ipcRenderer.on('main:assertion-results', (val: unknown) => {
-      const data = val as { collectionUid: string; itemUid: string; results: unknown[] };
+      const data = val as { collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean };
       dispatch(assertionResultsReceived(data));
     });
 
     const removePreRequestTestResultsListener = ipcRenderer.on('main:pre-request-test-results', (val: unknown) => {
-      const data = val as { collectionUid: string; itemUid: string; results: unknown[] };
+      const data = val as { collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean };
       dispatch(preRequestTestResultsReceived(data));
     });
 
     const removePostResponseTestResultsListener = ipcRenderer.on('main:post-response-test-results', (val: unknown) => {
-      const data = val as { collectionUid: string; itemUid: string; results: unknown[] };
+      const data = val as { collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean };
       dispatch(postResponseTestResultsReceived(data));
     });
 

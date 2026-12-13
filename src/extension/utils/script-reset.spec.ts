@@ -6,11 +6,12 @@ import { getRuntimeVariables, setRuntimeVariables, clearRuntimeVariables } from 
 import { setExtensionContext } from '../store/oauth2';
 import { oauth2Store } from './oauth2';
 import { stateManager } from '../webview/state-manager';
-import { runPreRequestScript, runPostResponseScript, runTests } from './script-runner';
+import { runPreRequestScript, runPostResponseScript, runTests, runAssertions } from './script-runner';
 
 vi.mock('../store/logs', () => ({ default: {}, LogLevel: {} }));
 vi.mock('@usebruno/js', () => ({
   TestRuntime: class { async runTests() { return { results: [] as unknown[] }; } },
+  AssertRuntime: class { runAssertions() { return [{ uid: 'assertion' }]; } },
   ScriptRuntime: class {
     async runRequestScript() {
       return { oauth2CredentialsToReset: ['client'], skipRequest: true };
@@ -149,4 +150,33 @@ it.each([true, false])('suppresses late test results on cancellation (throws=%s)
   await runTests({ tests: 'test' }, {}, { ...context, signal: stopped.signal });
   expect(send).not.toHaveBeenCalled();
   expect(getRuntimeVariables(context.collectionUid)).toEqual({});
+});
+
+
+it.each([false, true])('sends test results only to the captured editor (throws=%s)', async (failed) => {
+  const otherEditor = vi.fn();
+  const sendEvent = vi.fn();
+  setMessageSender(otherEditor);
+  const results = [{ uid: 'test' }];
+  vi.spyOn(TestRuntime.prototype, 'runTests').mockImplementationOnce(async () => {
+    if (failed) throw Object.assign(new Error('test failed'), { partialResults: { results } });
+    return { results } as unknown as Awaited<ReturnType<TestRuntime['runTests']>>;
+  });
+  await runTests({ tests: 'test' }, {}, { ...context, sendEvent, standalone: true });
+  expect(sendEvent).toHaveBeenCalledExactlyOnceWith('main:test-results', expect.objectContaining({
+    requestUid: context.requestUid, itemUid: context.itemUid, standalone: true,
+    results: expect.arrayContaining(results)
+  }));
+  expect(otherEditor).not.toHaveBeenCalledWith('main:test-results', expect.anything());
+});
+
+it('sends assertion results only to the captured editor', () => {
+  const otherEditor = vi.fn();
+  const sendEvent = vi.fn();
+  setMessageSender(otherEditor);
+  runAssertions({ assertions: [{ lhsExpr: 'res.status' }] }, {}, { ...context, sendEvent, standalone: true });
+  expect(sendEvent).toHaveBeenCalledExactlyOnceWith('main:assertion-results', expect.objectContaining({
+    requestUid: context.requestUid, itemUid: context.itemUid, standalone: true, results: [{ uid: 'assertion' }]
+  }));
+  expect(otherEditor).not.toHaveBeenCalled();
 });

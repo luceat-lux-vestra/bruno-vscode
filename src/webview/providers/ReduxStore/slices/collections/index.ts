@@ -2378,45 +2378,45 @@ export const collectionsSlice = createSlice({
       }
     },
 
-    testResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    testResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).testResults = results;
         }
       }
     },
 
-    assertionResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    assertionResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).assertionResults = results;
         }
       }
     },
 
-    preRequestTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    preRequestTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).preRequestTestResults = results;
         }
       }
     },
 
-    postResponseTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    postResponseTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).postResponseTestResults = results;
         }
       }

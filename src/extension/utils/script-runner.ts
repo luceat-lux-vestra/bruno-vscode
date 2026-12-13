@@ -17,6 +17,7 @@ const decomment = (script: string): string => {
 interface ScriptContext {
   signal?: AbortSignal;
   sendEvent?: typeof sendToWebview;
+  standalone?: boolean;
   collectionUid: string;
   collectionPath: string;
   collectionName?: string;
@@ -68,10 +69,11 @@ interface ScriptError extends Error {
   };
 }
 
-const createConsoleLogHandler = (collectionUid: string, requestUid: string, signal?: AbortSignal) => {
+const createConsoleLogHandler = (context: ScriptContext) => {
+  const { collectionUid, requestUid, signal } = context;
   return (type: string, args: unknown[]) => {
     if (signal?.aborted) return;
-    sendToWebview('main:console-log', {
+    (context.sendEvent ?? sendToWebview)('main:console-log', {
       type,
       args,
       collectionUid,
@@ -92,7 +94,8 @@ const emitScriptTestResults = (
     results,
     requestUid: context.requestUid,
     collectionUid: context.collectionUid,
-    itemUid: context.itemUid
+    itemUid: context.itemUid,
+    ...(context.standalone && { standalone: true })
   });
 };
 
@@ -225,7 +228,7 @@ export const runPreRequestScript = async (
       runtime: context.scriptingConfig?.runtime
     });
 
-    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid, context.signal);
+    const onConsoleLog = createConsoleLogHandler(context);
 
     const result = await scriptRuntime.runRequestScript(
       decomment(script),
@@ -362,7 +365,7 @@ export const runPostResponseScript = async (
       runtime: context.scriptingConfig?.runtime
     });
 
-    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid, context.signal);
+    const onConsoleLog = createConsoleLogHandler(context);
 
     const result = await scriptRuntime.runResponseScript(
       decomment(script),
@@ -429,7 +432,7 @@ export const runTests = async (
       runtime: context.scriptingConfig?.runtime
     });
 
-    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid, context.signal);
+    const onConsoleLog = createConsoleLogHandler(context);
 
     const result = await testRuntime.runTests(
       decomment(testsScript),
@@ -450,11 +453,12 @@ export const runTests = async (
     if (context.signal?.aborted) return { success: false, results: [] };
     emitScriptVariableUpdates(result, context, envVarsBefore);
 
-    sendToWebview('main:test-results', {
+    (context.sendEvent ?? sendToWebview)('main:test-results', {
       results: result.results,
       requestUid: context.requestUid,
       collectionUid: context.collectionUid,
-      itemUid: context.itemUid
+      itemUid: context.itemUid,
+      ...(context.standalone && { standalone: true })
     });
 
     return {
@@ -477,11 +481,12 @@ export const runTests = async (
       error: err.message
     }];
 
-    sendToWebview('main:test-results', {
+    (context.sendEvent ?? sendToWebview)('main:test-results', {
       results: errorResults,
       requestUid: context.requestUid,
       collectionUid: context.collectionUid,
-      itemUid: context.itemUid
+      itemUid: context.itemUid,
+      ...(context.standalone && { standalone: true })
     });
 
     return {
@@ -521,11 +526,12 @@ export const runAssertions = (
       context.processEnvVars
     );
 
-    sendToWebview('main:assertion-results', {
+    (context.sendEvent ?? sendToWebview)('main:assertion-results', {
       results: assertionResults,
       requestUid: context.requestUid,
       collectionUid: context.collectionUid,
-      itemUid: context.itemUid
+      itemUid: context.itemUid,
+      ...(context.standalone && { standalone: true })
     });
 
     return { results: assertionResults as unknown[] };
