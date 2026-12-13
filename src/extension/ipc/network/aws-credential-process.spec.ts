@@ -326,3 +326,85 @@ describe('AWS credential_process', () => {
     }
   }, 15000);
 });
+
+it.each([false, true])('uses the extension host for a profile STS request (web identity=%s)', async (webIdentity) => {
+  const { NodeHttpHandler } = await import('@smithy/node-http-handler');
+  const { Readable } = await import('node:stream');
+  const directory = await mkdtemp(join(tmpdir(), 'bruno-aws-sts-'));
+  const config = join(directory, 'config');
+  const token = join(directory, 'token');
+  const operation = webIdentity ? 'AssumeRoleWithWebIdentity' : 'AssumeRole';
+  const handle = vi.spyOn(NodeHttpHandler.prototype, 'handle').mockImplementation(async () => ({
+    response: {
+      statusCode: 200, headers: { 'content-type': 'text/xml' },
+      body: Readable.from([Buffer.from([
+        '<' + operation + 'Response><' + operation + 'Result><Credentials>',
+        '<AccessKeyId>resolved</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>',
+        '<SessionToken>token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>',
+        '</Credentials></' + operation + 'Result></' + operation + 'Response>'
+      ].join(''))])
+    }
+  }));
+  try {
+    vi.stubEnv('AWS_CONFIG_FILE', config);
+    vi.stubEnv('AWS_SHARED_CREDENTIALS_FILE', join(directory, 'credentials'));
+    vi.stubEnv('AWS_ENDPOINT_URL_STS', 'http://127.0.0.1:1');
+    vi.stubEnv('AWS_MAX_ATTEMPTS', '1');
+    await writeFile(token, 'test-token');
+    await writeFile(config, [
+      '[profile target]', 'role_arn = arn:aws:iam::123456789012:role/test', 'region = us-east-1',
+      webIdentity ? 'web_identity_token_file = ' + token : 'source_profile = source',
+      '[profile source]', 'aws_access_key_id = source', 'aws_secret_access_key = test'
+    ].join('\n'));
+    const result = await resolveAwsV4Credentials({ awsv4config: { profileName: 'target' } });
+    expect(handle).toHaveBeenCalledOnce();
+    const [request, options] = handle.mock.calls[0];
+    expect(request.body).toContain('Action=' + operation);
+    if (!webIdentity) {
+      expect(request.headers.authorization).toContain('AWS4-HMAC-SHA256');
+    }
+    expect(options?.abortSignal).toBeDefined();
+    expect(result).toMatchObject({ accessKeyId: 'resolved', secretAccessKey: 'secret', sessionToken: 'token' });
+  } finally {
+    handle.mockRestore();
+    vi.unstubAllEnvs();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it.each(['oversize', 'error', 'cancel'])('bounds profile HTTP work and sanitizes worker replies (%s)', async (mode) => {
+  const { NodeHttpHandler } = await import('@smithy/node-http-handler');
+  const { Readable } = await import('node:stream');
+  const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, send: vi.fn() });
+  const fork = vi.spyOn(childProcess, 'fork').mockReturnValue(child as unknown as childProcess.ChildProcess);
+  const handle = vi.spyOn(NodeHttpHandler.prototype, 'handle').mockImplementation(async (_request, { abortSignal }) => {
+    if (mode === 'cancel') {
+      await new Promise<void>((resolve) => (abortSignal as AbortSignal).addEventListener('abort', () => resolve(), { once: true }));
+    }
+    if (mode !== 'oversize') {
+      throw new Error('private request details');
+    }
+
+    return {
+      response: { statusCode: 200, headers: {}, body: Readable.from([Buffer.alloc(1024 * 1024), Buffer.alloc(1)]) }
+    };
+  });
+  try {
+    const result = expect(resolveAwsV4Credentials({ awsv4config: { profileName: 'failure' } }))
+      .rejects.toMatchObject({ code: 'EAWSPROFILE' });
+    child.emit('message', { kind: 'http', request: { protocol: 'https:' } });
+    expect(handle).toHaveBeenCalledOnce();
+    if (mode !== 'cancel') {
+      await vi.waitFor(() => expect(child.send).toHaveBeenNthCalledWith(2, { errorName: 'Error' }, expect.any(Function)));
+    }
+    child.emit('close', 1);
+    await result;
+    if (mode === 'cancel') {
+      expect(child.send).toHaveBeenCalledOnce();
+    }
+  } finally {
+    child.emit('close', 1);
+    handle.mockRestore();
+    fork.mockRestore();
+  }
+});

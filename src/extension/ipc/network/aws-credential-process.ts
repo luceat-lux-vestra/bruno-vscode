@@ -1,8 +1,36 @@
+import { NodeHttpHandler } from '@smithy/node-http-handler';
 import childProcess from 'child_process';
 import { isAbsolute, join } from 'path';
 import type { AwsV4Config } from './awsv4auth-helper';
 
 type ProfileCredentials = Pick<AwsV4Config, 'accessKeyId' | 'secretAccessKey' | 'sessionToken'>;
+
+type ProfileRequest = { kind: 'http'; request: Parameters<NodeHttpHandler['handle']>[0] };
+
+// Credential responses are small XML or JSON documents. Bound the IPC copy
+// independently of the profile deadline and never forward raw error messages.
+const MAX_PROFILE_RESPONSE_BYTES = 1024 * 1024;
+const requestProfile = async (request: ProfileRequest['request'], abortSignal: AbortSignal) => {
+  const handler = new NodeHttpHandler();
+  try {
+    const { response } = await handler.handle(request, { abortSignal });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > MAX_PROFILE_RESPONSE_BYTES) {
+        throw workerFailure();
+      }
+      chunks.push(chunk);
+    }
+
+    return { response: { ...response, body: Buffer.concat(chunks, size) } };
+  } catch (error) {
+    return { errorName: (error as Error)?.name === 'TimeoutError' ? 'TimeoutError' : 'Error' };
+  } finally {
+    handler.destroy();
+  }
+};
 
 // Preserve the previous helper budget as an outer bound on one shared SDK
 // lookup. The public provider has no AbortSignal for credential_process.
@@ -44,6 +72,7 @@ export const lookupAwsProfile = (
     try {
       child = childProcess.fork(join(__dirname, 'aws-profile.js'), [], {
         detached: !windows,
+        serialization: 'advanced',
         execArgv: [],
         env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
         stdio: ['ignore', 'ignore', 'ignore', 'ipc']
@@ -92,10 +121,13 @@ export const lookupAwsProfile = (
         }
       }
     };
+    const transport = new AbortController();
+    let pendingRequest: Promise<void> | undefined;
     let stopRequested = false;
     const requestStop = () => {
       if (!stopRequested) {
         stopRequested = true;
+        transport.abort();
         stop(true);
       }
     };
@@ -116,7 +148,48 @@ export const lookupAwsProfile = (
       expire();
       requestStop();
     }, Math.max(0, Math.ceil(expiresAt - performance.now())));
-    child.once('message', (result: ProfileCredentials | 'provider-error') => { credentials = result; });
+    child.on('message', (result: ProfileCredentials | 'provider-error' | ProfileRequest) => {
+      if (closed || stopRequested) {
+        return;
+      }
+      if (performance.now() >= expiresAt) {
+        expire();
+        requestStop();
+
+        return;
+      }
+      if (pendingRequest || credentials || !result || (typeof result !== 'object' && result !== 'provider-error')) {
+        dispose();
+
+        return;
+      }
+      if (result === 'provider-error' || !('kind' in result)) {
+        credentials = result;
+
+        return;
+      }
+      if (result.kind !== 'http' || !['http:', 'https:'].includes(result.request?.protocol)) {
+        dispose();
+
+        return;
+      }
+      pendingRequest = requestProfile(result.request, transport.signal).then((reply) => {
+        pendingRequest = undefined;
+        if (closed || stopRequested) {
+          return;
+        }
+        if (performance.now() >= expiresAt) {
+          expire();
+          requestStop();
+        } else {
+          child.send(reply, (error) => {
+            if (error) {
+              dispose();
+            }
+          });
+        }
+      }).catch(dispose);
+    });
     child.on('error', () => { failed = true; });
     child.once('close', async (code) => {
       closed = true;
@@ -125,7 +198,8 @@ export const lookupAwsProfile = (
       }
       clearTimeout(retry);
       clearTimeout(timer);
-      await stopping;
+      transport.abort();
+      await Promise.all([stopping, pendingRequest]);
       activeWorkers.delete(dispose);
       if (failed || code !== 0 || !credentials) {
         reject(workerFailure());
