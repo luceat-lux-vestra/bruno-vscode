@@ -37,7 +37,7 @@ interface TokenRequestConfig {
 
 
 type CredentialKey = Pick<OAuth2TokenResult, 'collectionUid' | 'url' | 'credentialsId'>;
-type ExchangeInput = { request: TokenRequestConfig; transport?: string };
+type ExchangeInput = { request: TokenRequestConfig; transport?: string; systemPolicy?: string };
 type RefreshInput = ExchangeInput & { grant: Pick<OAuth2, 'grantType' | 'clientId' | 'clientSecret' | 'scope' |
   'username' | 'password' | 'authorizationUrl' | 'callbackUrl' | 'pkce' | 'state'>; previous: Record<string, unknown> };
 
@@ -54,6 +54,18 @@ const transportFingerprint = (settings?: CertsAndProxyConfigResult): string =>
 
 const equivalentExchange = (left?: ExchangeInput, right?: ExchangeInput): boolean =>
   !!left?.transport && !!right?.transport && isDeepStrictEqual(left, right);
+
+// Saving this exchange's own rotated grant does not require knowing the
+// host's route. Still require the same request, grant version and TLS policy.
+// Only equivalentExchange can authorize borrowing a peer's credentials.
+const matchesInvalidatedGrant = (refresh: RefreshInput, invalidated?: RefreshInput): boolean => {
+  if (!invalidated || !refresh.systemPolicy || !invalidated.systemPolicy) {
+    return equivalentExchange(refresh, invalidated);
+  }
+
+  return isDeepStrictEqual({ ...refresh, transport: undefined }, { ...invalidated, transport: undefined });
+};
+
 type GrantWrite = { credentials: Record<string, unknown>; refresh?: RefreshInput; exchange?: ExchangeInput };
 type PendingGrant = CredentialKey & {
   cleared?: boolean;
@@ -240,7 +252,7 @@ const safeParseJSONBuffer = (data: unknown): Record<string, unknown> | null => {
 const fetchTokenFromUrl = async (
   requestConfig: TokenRequestConfig,
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig,
-  onResolvedTransport?: (fingerprint: string) => void
+  exchange?: ExchangeInput
 ): Promise<{ credentials: Record<string, unknown> | null; requestDetails: Record<string, unknown> }> => {
   let requestDetails: Record<string, unknown> = { request: {}, response: {} };
   let parsedResponseData: Record<string, unknown> | null = null;
@@ -262,10 +274,10 @@ const fetchTokenFromUrl = async (
     // System mode resolves each hop inside Axios. Only compare completed
     // routes, and never infer equivalence for an opaque host-managed route.
     const system = certsAndProxyConfig?.proxyMode === 'system';
-    const fingerprint = onResolvedTransport && (!resolveCertsAndProxyConfig || certsAndProxyConfig?.httpsAgentRequestFields)
+    const fingerprint = exchange && (!resolveCertsAndProxyConfig || certsAndProxyConfig?.httpsAgentRequestFields)
       ? transportFingerprint(certsAndProxyConfig) : undefined;
-    if (fingerprint && !system) {
-      onResolvedTransport?.(fingerprint);
+    if (exchange && fingerprint && !system) {
+      exchange.transport = fingerprint;
     }
     const routes = system && fingerprint ? crypto.createHmac('sha256', transportFingerprintKey).update(fingerprint) : undefined;
     let routed = false;
@@ -291,8 +303,11 @@ const fetchTokenFromUrl = async (
       }
       response = httpError.response;
     }
-    if (routed && !opaque && routes) {
-      onResolvedTransport?.(routes.digest('hex'));
+    if (exchange && routed && routes) {
+      exchange.systemPolicy = fingerprint;
+      if (!opaque) {
+        exchange.transport = routes.digest('hex');
+      }
     }
     // Buffered responses are already consumed, but the request can still be
     // sending. Bound that remaining wait even if a custom transport detached
@@ -554,8 +569,7 @@ const exchangeToken = async (
   }
   const exchange: ExchangeInput = { request: requestConfig };
   pending.exchange = exchange;
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings,
-    (fingerprint) => { exchange.transport = fingerprint; });
+  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings, exchange);
   debugInfo.data.push(requestDetails);
   if (grantCancelled(pending)) {
     return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
@@ -948,8 +962,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   pendingGrants.add(pending);
   let response: Awaited<ReturnType<typeof fetchTokenFromUrl>>;
   try {
-    response = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig,
-      (fingerprint) => { refresh.transport = fingerprint; });
+    response = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh);
   } finally {
     pendingGrants.delete(pending);
   }
@@ -959,7 +972,8 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   // A manual clear or a newer grant takes precedence over this exchange.
   // Block auto-fetch too, or it could immediately recreate the cleared key.
   const current = getStoredOauth2Credentials(key);
-  const unchanged = current ? sameCredentials(current, credentials) : equivalentExchange(refresh, pending.invalidatedByPeer);
+  const unchanged = current ? sameCredentials(current, credentials)
+    : !!newCredentials?.access_token && !newCredentials.error && matchesInvalidatedGrant(refresh, pending.invalidatedByPeer);
   if (pending.cleared || pending.replaced || !unchanged) {
     const winner = equivalentWinner(pending, current);
     if (!refresh.transport && !newCredentials && !pending.cleared) {

@@ -1147,7 +1147,9 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
-  test.each(['same TLS', 'different TLS', 'same system route', 'opaque system route', 'system failure', 'different system route', 'settings failure', 'manual clear', 'invalid_grant first', 'invalid_grant different TLS'] as const)(
+  test.each(['same TLS', 'different TLS', 'same system route', 'opaque system route', 'system failure', 'different system route', 'settings failure', 'manual clear', 'invalid_grant first', 'invalid_grant different TLS',
+    'invalid_grant opaque system', 'invalid_grant opaque system manual clear', 'invalid_grant opaque system different TLS',
+    'invalid_grant different system route'] as const)(
     'checks refresh equivalence after delayed TLS resolution (%s)', async (mode) => {
       const key = { collectionUid: 'delayed-settings', url: 'https://token.test', credentialsId: 'default' };
       let stored: Record<string, unknown> | null = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
@@ -1169,11 +1171,11 @@ describe('OAuth2 refresh credential lifecycle', () => {
       const system = mode.includes('system');
       const direct = { no_proxy: 'token.test' };
       const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue(direct);
-      if (mode === 'opaque system route') {
+      if (mode.includes('opaque system')) {
         discovery.mockResolvedValue({});
       } else if (mode === 'system failure') {
         discovery.mockResolvedValueOnce(direct).mockRejectedValueOnce(new Error('System proxy unavailable'));
-      } else if (mode === 'different system route') {
+      } else if (mode.includes('different system route')) {
         discovery.mockResolvedValueOnce(direct).mockResolvedValueOnce({ https_proxy: 'http://proxy.test:8080' });
       }
       let calls = 0;
@@ -1209,14 +1211,15 @@ describe('OAuth2 refresh credential lifecycle', () => {
         await ready;
         const first = await send(false);
         expect(first.credentials?.access_token).toBe(rejectFirst ? undefined : 'winner');
-        if (mode === 'manual clear') {
-          clearOauth2Credentials(key);
+        if (mode.includes('manual clear')) {
+          await clearOauth2Credentials(key);
         }
         release();
         const result = await delayed;
-        const expected = mode === 'same TLS' || mode === 'same system route' ? 'winner' : mode === 'invalid_grant first' ? 'late' : undefined;
+        const savedRotation = ['invalid_grant first', 'invalid_grant opaque system', 'invalid_grant different system route'].includes(mode);
+        const expected = mode === 'same TLS' || mode === 'same system route' ? 'winner' : savedRotation ? 'late' : undefined;
         expect(result.credentials?.access_token).toBe(expected);
-        if (mode === 'manual clear' || mode === 'invalid_grant different TLS') {
+        if (mode.includes('manual clear') || (rejectFirst && !savedRotation)) {
           expect(stored).toBeNull();
         } else {
           expect(stored).toMatchObject({ access_token: rejectFirst ? 'late' : 'winner' });
@@ -1225,7 +1228,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
           expect(result.error).toBe('OAuth2 token refresh failed');
           expect(calls).toBe(1);
         }
-        expect(write).toHaveBeenCalledTimes(rejectFirst && mode !== 'invalid_grant first' ? 0 : 1);
+        expect(write).toHaveBeenCalledTimes(rejectFirst && !savedRotation ? 0 : 1);
       } finally {
         discovery.mockRestore();
         release();
