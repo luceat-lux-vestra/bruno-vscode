@@ -24,6 +24,8 @@ export interface ConnectionLogOptions {
   /** Destination TLS options, applied per HTTPS request even when VS Code owns the agent. */
   tlsOptions?: https.AgentOptions;
   useExplicitAgent?: boolean;
+  /** Stock agent-base agents may infer protocol from the Node HTTPS call stack. */
+  callerOwnedAgent?: boolean;
   /** URL destination hostname, independent of the HTTP Host header. */
   destinationHostname?: string;
   /** Origin from the request URL, not the potentially overridden Host header. */
@@ -284,7 +286,7 @@ export const createConnectionLoggingTransport = (options: ConnectionLogOptions) 
     // patch for explicit Bruno routes, including direct connections with proxy disabled.
     // For agent: false, ClientRequest creates a one-use agent from the
     // protocol default. Supply the same HTTPS default as https.request.
-    const request = options.useExplicitAgent && sendOptions.agent != null
+    const request = options.useExplicitAgent && !options.callerOwnedAgent && sendOptions.agent != null
       ? new http.ClientRequest(isHttps && sendOptions.agent === false
         ? { ...sendOptions, _defaultAgent: https.globalAgent } : sendOptions, onResponse)
       : transport.request(sendOptions, onResponse);

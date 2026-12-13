@@ -1007,6 +1007,7 @@ const registerNetworkIpc = (): void => {
     const mutableRuntimeVariables: Record<string, unknown> = cloneDeep(getRuntimeVariables(collectionUid));
     const abortController = new AbortController();
     saveCancelToken(cancelTokenUid, abortController);
+    let completedResponse: (RequestResult & { requestUrl?: string }) | undefined;
 
     try {
       const envVars = getEnvVars(environment as never);
@@ -1300,6 +1301,9 @@ const registerNetworkIpc = (): void => {
       // scriptRequest will be mutated by interpolateVars inside executeRequest
       abortController.signal.throwIfAborted();
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
+      if (result.status !== 0) {
+        completedResponse = { ...result, requestUrl: scriptRequest.url };
+      }
       const oauth2Credentials = scriptRequest.oauth2Credentials;
       if (oauth2Credentials) {
         await publishOAuth2Update(origin, { ...oauth2Credentials, collectionUid, itemUid }, abortController.signal);
@@ -1438,6 +1442,11 @@ const registerNetworkIpc = (): void => {
         error: result.error
       };
     } catch (error) {
+      if (abortController.signal.aborted && completedResponse) {
+        const { rawBuffer: _rawBuffer, ...response } = completedResponse;
+
+        return response;
+      }
       const err = abortController.signal.aborted ? new RequestCancelledError(error) : error as Error;
 
       sendToWebview('main:run-request-event', {

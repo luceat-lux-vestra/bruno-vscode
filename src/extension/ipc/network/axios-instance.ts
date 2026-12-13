@@ -538,6 +538,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           proxyModeMessage: proxy ? proxyModeMessage + ' | ' + proxy.protocol + '//' + proxy.host : proxyModeMessage,
           tlsOptions,
           useExplicitAgent: true,
+          callerOwnedAgent: override != null && override !== false && override !== defaultHttpsAgent && ![...agents.values()].includes(override),
           destinationHostname: target.hostname,
           forwardProxyOrigin: forwardProxy ? target.origin : undefined,
           proxyEndpoint: proxy ? {

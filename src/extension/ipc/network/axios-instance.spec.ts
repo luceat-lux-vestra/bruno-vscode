@@ -1595,7 +1595,7 @@ describe('axios-instance connection log', () => {
     }
   });
 
-  it('enforces the request deadline while a caller-owned proxy agent waits for CONNECT', async () => {
+  it.each(['http', 'https'] as const)('enforces the request deadline while a caller-owned proxy agent waits for CONNECT (%s)', async (scheme) => {
     let received!: () => void;
     const handshake = new Promise<void>((resolve) => { received = resolve; });
     const sockets = new Set<net.Socket>();
@@ -1615,7 +1615,7 @@ describe('axios-instance connection log', () => {
         watchdog = setTimeout(() => reject(new Error('Caller-owned CONNECT did not settle')), 3000);
       });
       vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
-      const failure = expect(instance.get('http://target.test', { httpAgent: agent, timeout: 500, signal: controller.signal }))
+      const failure = expect(instance.get(scheme + '://target.test', { [scheme + 'Agent']: agent, timeout: 500, signal: controller.signal }))
         .rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
       await Promise.race([guard, Promise.all([failure, handshake.then(() => vi.advanceTimersByTimeAsync(500))])]);
     } finally {

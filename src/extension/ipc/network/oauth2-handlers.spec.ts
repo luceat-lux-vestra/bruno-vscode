@@ -318,6 +318,49 @@ const requestItem = (uid: string) => ({
   request: { url: 'http://127.0.0.1:1', method: 'GET', auth: { mode: 'oauth2', oauth2: { grantType: 'authorization_code' } } }
 });
 
+it.each(['script', 'test'] as const)('preserves a completed HTTP response when Stop interrupts the %s phase', async (phase) => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const scripts = await import('../../utils/script-runner');
+  const oauth = await import('./oauth2-handlers');
+  const authorize = vi.spyOn(oauth, 'applyOAuth2ToRequest').mockResolvedValue(undefined);
+  const send = vi.fn();
+  setMessageSender(send);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const post = vi.spyOn(scripts, 'runPostResponseScript').mockImplementation(async () => {
+    if (phase === 'script') {
+      await pending;
+    }
+    return { success: true };
+  });
+  const tests = vi.spyOn(scripts, 'runTests').mockImplementation(async () => {
+    if (phase === 'test') {
+      await pending;
+    }
+    return { success: true, results: [] };
+  });
+  const previous = axios.defaults.adapter;
+  axios.defaults.adapter = async (config) => ({
+    status: 200, statusText: 'OK', headers: { 'content-type': 'text/plain' }, config, data: Buffer.from('completed')
+  });
+  try {
+    registerNetworkIpc();
+    const item = requestItem('completed');
+    const result = handleInvoke('send-http-request', [item, { uid: key.collectionUid, pathname: '/collection', items: [item] }, null]);
+    await vi.waitFor(() => expect(phase === 'script' ? post : tests).toHaveBeenCalled());
+    const queued = send.mock.calls.find(([, event]) => event.type === 'request-queued')![1];
+    await handleInvoke('cancel-http-request', [queued.cancelTokenUid]);
+    await expect(result).resolves.toMatchObject({ status: 200, data: 'completed' });
+    if (phase === 'script') {
+      expect(tests).not.toHaveBeenCalled();
+    }
+    expect(authorize).toHaveBeenCalled();
+  } finally {
+    release();
+    axios.defaults.adapter = previous;
+  }
+});
+
 it('cancels a queued request without waiting for script persistence or sending after it settles', async () => {
   const { default: registerNetworkIpc } = await import('./index');
   const scripts = await import('../../utils/script-runner');

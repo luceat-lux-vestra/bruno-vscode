@@ -95,11 +95,12 @@ describe('Windows effective policy scope', () => {
     clearProxyEnvironment();
     try {
       const read = vi.fn(async (command: string, args: string[]) => {
+        const machine = machineHeader + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    machine.test:3128';
         if (command === 'powershell.exe') {
-          return 'machine:0';
+          return 'machine:0' + (args.at(-1)?.includes('ConvertTo-Json') ? '\n' + JSON.stringify(proxyValues(machine)) : '');
         }
         if (args[1].startsWith('HKLM')) {
-          return machineHeader + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    machine.test:3128';
+          return machine;
         }
         return header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    obsolete.test:8080';
       });
@@ -139,7 +140,7 @@ describe('Windows bypass provenance', () => {
       await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*,10.*', windowsBypass: 'wininet'
       });
-      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(2);
 
       vi.stubEnv('no_proxy', 'other*');
       await expect(discoverWindowsProxy(read)).resolves.toMatchObject({ no_proxy: 'other*', windowsBypass: undefined });
@@ -194,7 +195,7 @@ describe('Windows bypass provenance', () => {
       await expect(discoverWindowsProxy(fallback)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: undefined
       });
-      expect(fallback.mock.calls.filter(([command]) => command === 'netsh')).toHaveLength(2);
+      expect(fallback.mock.calls.filter(([command]) => command === 'netsh')).toHaveLength(3);
       const registryLocal = await discoverWindowsProxy(async (command, args) =>
         command === 'netsh' ? 'reset proxy' :
           args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    <local>,allowed.test' : direct);
@@ -335,6 +336,34 @@ describe('confirmed PAC removal', () => {
       }
     });
 
+  it('rejects a manual WinINet candidate when PAC is restored during final verification', async () => {
+    let reads = 0;
+    const manual = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    manual.test:8080';
+    const read = async (command: string) => {
+      if (command !== 'reg') {
+        throw new Error('Unexpected fallback');
+      }
+      return ++reads === 1 ? manual : manual + '\n    AutoConfigURL    REG_SZ    https://pac.test/script';
+    };
+    await expect(discoverWindowsProxy(read)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
+  });
+
+  it('does not confirm WinHTTP absence when the route changes during the final WinINet query', async () => {
+    let finalRead = false;
+    const read = async (command: string, args: string[]) => {
+      if (command === 'powershell.exe') {
+        if (args.at(-1)?.includes('ConvertTo-Json')) {
+          finalRead = true;
+          return 'user:0\n' + JSON.stringify(proxyValues(header));
+        }
+        return 'user:0';
+      }
+      return command === 'netsh' && finalRead ? 'set proxy proxy-server="new.test:8080"' :
+        command === 'netsh' ? 'reset proxy' : header;
+    };
+    await expect(discoverNativeWindowsProxy(read)).resolves.toMatchObject({ discoveryError: true, winHttpVerified: false });
+  });
+
   it('rejects WinHTTP if the WinINet PAC reappears during the fallback lookup', async () => {
     let restored = false;
     const read = async (command: string) => {
@@ -355,7 +384,7 @@ describe('confirmed PAC removal', () => {
   it('uses the recovered WinINet route instead of caching the provisional WinHTTP fallback', async () => {
     const registry = header + '    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    recovered.test:8080';
     const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('set proxy proxy-server="fallback.test:8080"')
-      .mockResolvedValueOnce(registry);
+      .mockResolvedValue(registry);
     clearProxyEnvironment();
     try {
       const provisional = await discoverWindowsProxy(read);

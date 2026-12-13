@@ -140,7 +140,10 @@ export const getSystemProxyConfig = (_target?: URL): Promise<SystemProxyConfig> 
           kdeBypass: environment.no_proxy ? undefined : system.kdeBypass
         };
         // An environment-only fallback is retryable, even without a known PAC.
-        entry.expiresAt = system.discoveryError || (system.source === 'environment' && !system.confirmedNoProxy) ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
+        // WinINet and WinHTTP cannot establish atomic joint absence.
+        // Share in-flight discovery, but revalidate absence on the next request.
+        const volatileWindowsAbsence = process.platform === 'win32' && system.confirmedNoProxy;
+        entry.expiresAt = system.discoveryError || volatileWindowsAbsence || (system.source === 'environment' && !system.confirmedNoProxy) ? 0 : monotonicNow() + SYSTEM_PROXY_TTL_MS;
         entry.snapshot = snapshot;
         knownPacProvider = system.pac_url || system.autoDetect ? system.pacProvider || 'unknown' : undefined;
         publishSystemProxySnapshot(snapshot);

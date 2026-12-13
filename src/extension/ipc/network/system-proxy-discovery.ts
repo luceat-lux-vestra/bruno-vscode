@@ -247,10 +247,10 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
       ...(pac && { pac_url: pac }) };
   }
   const { provider, config, winHttpFailed, environmentFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
-  if (validRegistry && provider !== 'wininet') {
+  if (validRegistry && (provider !== 'wininet' || !config?.pac_url)) {
     // A direct WinHTTP result must still hold after reading the lower
     // priority environment keys. Never cache a mixed snapshot as direct.
-    const recheck = provider !== 'winhttp' && !winHttpFailed ? await readWinHttpCommands(read) : undefined;
+    const recheck = provider !== 'wininet' && provider !== 'winhttp' && !winHttpFailed ? await readWinHttpCommands(read) : undefined;
     // A lower-priority read can take seconds. Invalidate this candidate
     // if either the active hive or its proxy policy changed during the wait.
     const finalScope = await readWindowsScope(read, true);
@@ -266,6 +266,15 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
     }
     if (recheck && (recheck.length !== 1 || !/^reset proxy$/i.test(recheck[0]))) {
       return { ...environment, source: 'environment', discoveryError: true, winHttpVerified: false, winInetVerified: true };
+    }
+    // Separate Windows providers do not expose a common atomic snapshot.
+    // Recheck WinHTTP after the final registry read as well; absence is
+    // intentionally not TTL-cached by the caller.
+    if (recheck) {
+      const latest = await readWinHttpCommands(read);
+      if (latest.length !== 1 || !/^reset proxy$/i.test(latest[0])) {
+        return { ...environment, source: 'environment', discoveryError: true, winHttpVerified: false, winInetVerified: true };
+      }
     }
   }
   // WinHTTP failures affect display and cache freshness, but a valid
