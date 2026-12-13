@@ -18,6 +18,7 @@ import { interpolateVars } from './interpolate-vars';
 import { createAxiosInstance, axiosOptionsFromCertsAndProxyConfig, AxiosInstanceOptions } from './axios-instance';
 import { resolveAwsV4Credentials, addAwsV4Interceptor, AwsV4Config } from './awsv4auth-helper';
 import { saveCancelToken, deleteCancelToken, cancelTokens } from '../../utils/cancel-token';
+import { stateManager } from '../../webview/state-manager';
 import { cookiesStore } from '../../store/cookies';
 import { getCookieStringForUrl, saveCookies } from '../../utils/cookies';
 import { createFormData, formatMultipartData, releaseFormData } from '../../utils/form-data';
@@ -235,7 +236,10 @@ const handleNetworkFailure = async (
 ): Promise<void> => {
   const networkError = networkErrors.get(result);
   if (networkError && result.error) {
-    result.error = await runOnFailHandler(scriptRequest, toScriptNetworkError(networkError, result.error), result.error, scriptContext);
+    const message = result.error;
+    result.error = await waitForProxyResolution(
+      () => runOnFailHandler(scriptRequest, toScriptNetworkError(networkError, message), message, scriptContext), scriptContext.signal
+    );
   }
 };
 
@@ -972,11 +976,12 @@ const notifyScriptExecution = (
   channel: 'main:run-request-event' | 'main:run-folder-event',
   scriptType: 'pre-request' | 'post-response' | 'test',
   basePayload: Record<string, unknown>,
-  result: { success?: boolean; error?: string; errorContext?: ScriptErrorContext | null }
+  result: { success?: boolean; error?: string; errorContext?: ScriptErrorContext | null },
+  send = sendToWebview
 ): void => {
   const failed = result.success === false;
 
-  sendToWebview(channel, {
+  send(channel, {
     type: `${scriptType}-script-execution`,
     ...basePayload,
     errorMessage: failed ? (result.error || `An error occurred in ${scriptType.replace('-', ' ')} script`) : null,
@@ -1168,7 +1173,10 @@ const registerNetworkIpc = (): void => {
         }
 
         try {
-          const postResponseResult = await runPostResponseScript(innerScriptRequest, innerResponse, innerScriptContext);
+          const postResponseResult = await waitForProxyResolution(
+            () => runPostResponseScript(innerScriptRequest, innerResponse, innerScriptContext), abortController.signal
+          );
+          abortController.signal.throwIfAborted();
           if (postResponseResult.runtimeVariables) {
             Object.assign(mutableRuntimeVariables, postResponseResult.runtimeVariables);
           }
@@ -1176,6 +1184,7 @@ const registerNetworkIpc = (): void => {
             Object.assign(envVars, postResponseResult.envVariables as Record<string, string>);
           }
         } catch (postResError) {
+          abortController.signal.throwIfAborted();
           console.error('Inner request post-response script error:', postResError);
         }
 
@@ -1370,7 +1379,10 @@ const registerNetworkIpc = (): void => {
       }
 
       try {
-        const postResponseResult = await runPostResponseScript(scriptRequest, response, scriptContext);
+        const postResponseResult = await waitForProxyResolution(
+          () => runPostResponseScript(scriptRequest, response, scriptContext), abortController.signal
+        );
+        abortController.signal.throwIfAborted();
 
         notifyScriptExecution('main:run-request-event', 'post-response', { itemUid, requestUid, collectionUid }, postResponseResult);
 
@@ -1379,6 +1391,7 @@ const registerNetworkIpc = (): void => {
           scriptContext.runtimeVariables = mutableRuntimeVariables;
         }
       } catch (postResError) {
+        abortController.signal.throwIfAborted();
         console.error('Post-response script error:', postResError);
       }
 
@@ -1389,10 +1402,14 @@ const registerNetworkIpc = (): void => {
       }
 
       try {
-        const testResult = await runTests(scriptRequest, response, scriptContext);
+        const testResult = await waitForProxyResolution(
+          () => runTests(scriptRequest, response, scriptContext), abortController.signal
+        );
+        abortController.signal.throwIfAborted();
 
         notifyScriptExecution('main:run-request-event', 'test', { itemUid, requestUid, collectionUid }, testResult);
       } catch (testError) {
+        abortController.signal.throwIfAborted();
         console.error('Tests error:', testError);
       }
 
@@ -1884,10 +1901,11 @@ const registerNetworkIpc = (): void => {
     const abortController = new AbortController();
     saveCancelToken(cancelTokenUid, abortController);
 
-    // The handler returns immediately with the cancelTokenUid
-    // Progress is communicated via events
+    // Folder runs outlive their IPC invocation. Keep delivering results to
+    // the initiating editor even if another editor takes focus or stops a run.
+    const sendRunnerEvent = origin ? stateManager.sendTo.bind(stateManager, origin) : sendToWebview;
     const runCollection = async () => {
-      sendToWebview('main:run-folder-event', {
+      sendRunnerEvent('main:run-folder-event', {
         type: 'testrun-started',
         isRecursive: recursive,
         collectionUid,
@@ -1976,20 +1994,22 @@ const registerNetworkIpc = (): void => {
           const item = cloneDeep(folderRequests[currentRequestIndex]);
           const itemUid = item.uid as string;
           const eventData = {
+            cancelTokenUid,
             collectionUid,
             folderUid,
             itemUid
           };
 
-          sendToWebview('main:run-folder-event', {
+          sendRunnerEvent('main:run-folder-event', {
             type: 'request-queued',
             ...eventData
           });
 
           await hydrateItemRequestFromDisk(item, collectionPath);
+          abortController.signal.throwIfAborted();
 
           if (item.type === 'grpc-request') {
-            sendToWebview('main:run-folder-event', {
+            sendRunnerEvent('main:run-folder-event', {
               type: 'runner-request-skipped',
               error: 'gRPC requests are skipped in folder/collection runs',
               responseReceived: {
@@ -2147,7 +2167,10 @@ const registerNetworkIpc = (): void => {
               }
 
               try {
-                const postResponseResult = await runPostResponseScript(innerScriptRequest, innerResponse, innerScriptContext);
+                const postResponseResult = await waitForProxyResolution(
+                  () => runPostResponseScript(innerScriptRequest, innerResponse, innerScriptContext), abortController.signal
+                );
+                abortController.signal.throwIfAborted();
                 if (postResponseResult.runtimeVariables) {
                   Object.assign(runnerRuntimeVariables, postResponseResult.runtimeVariables);
                 }
@@ -2155,6 +2178,7 @@ const registerNetworkIpc = (): void => {
                   Object.assign(envVars, postResponseResult.envVariables as Record<string, string>);
                 }
               } catch (postResError) {
+                abortController.signal.throwIfAborted();
                 console.error('Inner request post-response script error:', postResError);
               }
 
@@ -2191,17 +2215,17 @@ const registerNetworkIpc = (): void => {
               );
               abortController.signal.throwIfAborted();
 
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'test-results-pre-request',
                 preRequestTestResults: [],
                 error: preRequestResult.error || null,
                 ...eventData
               });
 
-              notifyScriptExecution('main:run-folder-event', 'pre-request', eventData, preRequestResult);
+              notifyScriptExecution('main:run-folder-event', 'pre-request', eventData, preRequestResult, sendRunnerEvent);
 
               if (!preRequestResult.success) {
-                sendToWebview('main:run-folder-event', {
+                sendRunnerEvent('main:run-folder-event', {
                   type: 'error',
                   error: `Pre-request script error: ${preRequestResult.error}`,
                   errorSource: 'script',
@@ -2227,7 +2251,7 @@ const registerNetworkIpc = (): void => {
             } catch (preReqError) {
               abortController.signal.throwIfAborted();
               const preErr = preReqError as Error;
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'error',
                 error: `Pre-request script error: ${preErr.message}`,
                 errorSource: 'script',
@@ -2239,7 +2263,7 @@ const registerNetworkIpc = (): void => {
             }
 
             if (skipRequest) {
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'runner-request-skipped',
                 error: 'Skipped by pre-request script',
                 responseReceived: {
@@ -2273,7 +2297,7 @@ const registerNetworkIpc = (): void => {
             abortController.signal.throwIfAborted();
             const requestSent = buildRequestSnapshot(scriptRequest);
 
-            sendToWebview('main:run-folder-event', {
+            sendRunnerEvent('main:run-folder-event', {
               type: 'request-sent',
               requestSent,
               ...eventData
@@ -2305,11 +2329,13 @@ const registerNetworkIpc = (): void => {
             if (scriptRequest.oauth2Credentials) {
               publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid });
             }
+            abortController.signal.throwIfAborted();
             await handleNetworkFailure(result, scriptRequest, scriptContext);
+            abortController.signal.throwIfAborted();
 
             // In this case, skip post-processing and report the error
             if (result.error && result.status === 0) {
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'error',
                 error: result.error,
                 responseReceived: {
@@ -2361,7 +2387,7 @@ const registerNetworkIpc = (): void => {
               request: runnerResponseRequest
             };
 
-            sendToWebview('main:run-folder-event', {
+            sendRunnerEvent('main:run-folder-event', {
               type: 'response-received',
               requestSent: result.requestSent,
               responseReceived: {
@@ -2389,16 +2415,19 @@ const registerNetworkIpc = (): void => {
             }
 
             try {
-              const postResponseResult = await runPostResponseScript(scriptRequest, response, scriptContext);
+              const postResponseResult = await waitForProxyResolution(
+                () => runPostResponseScript(scriptRequest, response, scriptContext), abortController.signal
+              );
+              abortController.signal.throwIfAborted();
 
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'test-results-post-response',
                 postResponseTestResults: [],
                 error: postResponseResult.error || null,
                 ...eventData
               });
 
-              notifyScriptExecution('main:run-folder-event', 'post-response', eventData, postResponseResult);
+              notifyScriptExecution('main:run-folder-event', 'post-response', eventData, postResponseResult, sendRunnerEvent);
 
               if (postResponseResult.runtimeVariables) {
                 Object.assign(runnerRuntimeVariables, postResponseResult.runtimeVariables);
@@ -2413,8 +2442,9 @@ const registerNetworkIpc = (): void => {
                 stopRunnerExecution = true;
               }
             } catch (postResError) {
+              abortController.signal.throwIfAborted();
               console.error('Post-response script error:', postResError);
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'test-results-post-response',
                 postResponseTestResults: [],
                 error: (postResError as Error).message,
@@ -2427,7 +2457,7 @@ const registerNetworkIpc = (): void => {
               const assertResult = runAssertions(scriptRequest, response, scriptContext);
               assertionResults = assertResult.results || [];
 
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'assertion-results',
                 assertionResults,
                 ...eventData
@@ -2442,7 +2472,7 @@ const registerNetworkIpc = (): void => {
                 error: (assertError as Error).message,
                 status: 'fail'
               }];
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'assertion-results',
                 assertionResults,
                 ...eventData
@@ -2451,20 +2481,24 @@ const registerNetworkIpc = (): void => {
 
             let testResults: Array<unknown> = [];
             try {
-              const testResult = await runTests(scriptRequest, response, scriptContext);
+              const testResult = await waitForProxyResolution(
+                () => runTests(scriptRequest, response, scriptContext), abortController.signal
+              );
+              abortController.signal.throwIfAborted();
               testResults = testResult.results || [];
               if (testResult.stopExecution) {
                 stopRunnerExecution = true;
               }
 
-              notifyScriptExecution('main:run-folder-event', 'test', eventData, testResult);
+              notifyScriptExecution('main:run-folder-event', 'test', eventData, testResult, sendRunnerEvent);
 
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'test-results',
                 testResults,
                 ...eventData
               });
             } catch (testError) {
+              abortController.signal.throwIfAborted();
               console.error('Tests error:', testError);
               testResults = [{
                 uid: 'error',
@@ -2472,7 +2506,7 @@ const registerNetworkIpc = (): void => {
                 passed: false,
                 error: (testError as Error).message
               }];
-              sendToWebview('main:run-folder-event', {
+              sendRunnerEvent('main:run-folder-event', {
                 type: 'test-results',
                 testResults,
                 ...eventData
@@ -2495,7 +2529,7 @@ const registerNetworkIpc = (): void => {
             abortController.signal.throwIfAborted();
             const err = error as Error;
 
-            sendToWebview('main:run-folder-event', {
+            sendRunnerEvent('main:run-folder-event', {
               type: 'error',
               error: err.message || 'An error occurred while running the request',
               responseReceived: {},
@@ -2509,8 +2543,10 @@ const registerNetworkIpc = (): void => {
           currentRequestIndex++;
         }
 
-        sendToWebview('main:run-folder-event', {
+        abortController.signal.throwIfAborted();
+        sendRunnerEvent('main:run-folder-event', {
           type: 'testrun-ended',
+          cancelTokenUid,
           collectionUid,
           folderUid,
           ...(stopRunnerExecution ? { statusText: 'collection run was terminated!' } : {}),
@@ -2518,12 +2554,13 @@ const registerNetworkIpc = (): void => {
         });
 
       } catch (error) {
-        sendToWebview('main:run-folder-event', {
+        sendRunnerEvent('main:run-folder-event', {
           type: 'testrun-ended',
+          cancelTokenUid,
           collectionUid,
           folderUid,
           runCompletionTime: new Date().toISOString(),
-          ...(abortController.signal.aborted ? { statusText: 'Runner execution cancelled' } : {}),
+          ...(abortController.signal.aborted ? { cancelled: true, statusText: 'Runner execution cancelled' } : {}),
           error: !abortController.signal.aborted && error && !(error as { isCancel?: boolean }).isCancel ? error : null
         });
       } finally {

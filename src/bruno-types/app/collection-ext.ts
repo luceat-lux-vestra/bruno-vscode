@@ -64,7 +64,7 @@ export interface RunnerConfiguration {
 
 export interface RunnerResultItem {
   uid: UID;
-  status: 'pass' | 'fail' | 'error' | 'skipped';
+  status: 'pass' | 'fail' | 'error' | 'skipped' | 'queued' | 'running' | 'completed' | 'cancelled';
   testResults?: TestResult[];
   assertionResults?: AssertionResult[];
   error?: string | null;

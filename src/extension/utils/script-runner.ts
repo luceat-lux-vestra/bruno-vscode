@@ -67,8 +67,9 @@ interface ScriptError extends Error {
   };
 }
 
-const createConsoleLogHandler = (collectionUid: string, requestUid: string) => {
+const createConsoleLogHandler = (collectionUid: string, requestUid: string, signal?: AbortSignal) => {
   return (type: string, args: unknown[]) => {
+    if (signal?.aborted) return;
     sendToWebview('main:console-log', {
       type,
       args,
@@ -205,7 +206,7 @@ export const runPreRequestScript = async (
       runtime: context.scriptingConfig?.runtime
     });
 
-    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid);
+    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid, context.signal);
 
     const result = await scriptRuntime.runRequestScript(
       decomment(script),
@@ -342,7 +343,7 @@ export const runPostResponseScript = async (
       runtime: context.scriptingConfig?.runtime
     });
 
-    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid);
+    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid, context.signal);
 
     const result = await scriptRuntime.runResponseScript(
       decomment(script),
@@ -409,7 +410,7 @@ export const runTests = async (
       runtime: context.scriptingConfig?.runtime
     });
 
-    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid);
+    const onConsoleLog = createConsoleLogHandler(context.collectionUid, context.requestUid, context.signal);
 
     const result = await testRuntime.runTests(
       decomment(testsScript),
@@ -427,6 +428,7 @@ export const runTests = async (
       context.collectionName
     );
 
+    if (context.signal?.aborted) return { success: false, results: [] };
     emitScriptVariableUpdates(result, context, envVarsBefore);
 
     sendToWebview('main:test-results', {
@@ -442,6 +444,7 @@ export const runTests = async (
       stopExecution: result.stopExecution
     };
   } catch (error) {
+    if (context.signal?.aborted) return { success: false, results: [] };
     const err = error as ScriptError;
     if (err.partialResults) {
       emitScriptVariableUpdates(err.partialResults, context, envVarsBefore);

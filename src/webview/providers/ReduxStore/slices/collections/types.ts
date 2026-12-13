@@ -570,6 +570,7 @@ export interface RunFolderEventPayload extends CollectionUidPayload {
   errorMessage?: string | null;
   errorContext?: ScriptErrorContext | null;
   runCompletionTime?: number;
+  cancelled?: boolean;
   statusText?: string;
   [key: string]: unknown;
 }

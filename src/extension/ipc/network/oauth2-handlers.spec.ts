@@ -8,7 +8,11 @@ import { clearCurrentWebview, clearHandlers, handleInvoke, setCurrentWebview, se
 
 vi.mock('../../utils/script-runner', () => ({
   runPreRequestScript: async () => ({ success: true }),
-  runOnFailHandler: vi.fn()
+  runOnFailHandler: vi.fn(),
+  runPostResponseVars: vi.fn(),
+  runPostResponseScript: async () => ({ success: true }),
+  runAssertions: () => ({ results: [] as unknown[] }),
+  runTests: async () => ({ success: true, results: [] as unknown[] })
 }));
 
 const key = { collectionUid: 'collection', url: 'https://token.test', credentialsId: 'client' };
@@ -248,7 +252,7 @@ it('stops a folder during its pre-request script without marking the item as a s
     variables.setRuntimeVariables(key.collectionUid, { newer: true });
     await handleInvoke('renderer:cancel-request', [cancelTokenUid]);
     await vi.waitFor(() => expect(send).toHaveBeenCalledWith('main:run-folder-event', expect.objectContaining({
-      type: 'testrun-ended', statusText: 'Runner execution cancelled', error: null
+      type: 'testrun-ended', cancelled: true, cancelTokenUid, statusText: 'Runner execution cancelled', error: null
     })));
     expect(pre.mock.calls[0][1].signal?.aborted).toBe(true);
     expect(variables.getRuntimeVariables(key.collectionUid)).toEqual({ newer: true });
@@ -258,4 +262,65 @@ it('stops a folder during its pre-request script without marking the item as a s
   }
   await new Promise<void>((resolve) => setImmediate(resolve));
   expect(send.mock.calls.map(([, event]) => event.type)).toEqual(['testrun-started', 'request-queued', 'testrun-ended']);
+});
+
+it('finishes a cancelled delay in the initiating editor after focus changes', async () => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const origin = open(key.collectionUid);
+  const peer = open(key.collectionUid);
+  registerNetworkIpc();
+  setCurrentWebview(origin.view);
+  const folder = { uid: 'folder', items: [requestItem('outer')] };
+  const collection = { uid: key.collectionUid, pathname: '/collection', items: [folder] };
+  const { cancelTokenUid } = await handleInvoke('renderer:run-collection-folder', [folder, collection, null, false, 60000]) as { cancelTokenUid: string };
+  setCurrentWebview(peer.view);
+  const events = () => origin.postMessage.mock.calls.map(([message]) => message.args[0]);
+  try {
+    await vi.waitFor(() => expect(events()).toContainEqual(expect.objectContaining({ type: 'request-sent', cancelTokenUid })));
+  } finally {
+    await handleInvoke('renderer:cancel-request', [cancelTokenUid]);
+  }
+  await vi.waitFor(() => expect(events()).toContainEqual(expect.objectContaining({
+    type: 'testrun-ended', cancelled: true, cancelTokenUid, error: null
+  })));
+  expect(events().some((event) => event.type === 'error')).toBe(false);
+  expect(peer.postMessage).not.toHaveBeenCalled();
+});
+
+it.each(['runPostResponseScript', 'runTests'] as const)('ends a folder immediately during %s on its last item', async (phase) => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const { Readable } = await import('node:stream');
+  const axios = await import('./axios-instance');
+  vi.spyOn(axios, 'createAxiosInstance').mockReturnValue({
+    request: async () => ({ status: 200, statusText: 'OK', headers: {}, data: Readable.from([Buffer.from('ok')]) }),
+    dispose: vi.fn()
+  } as unknown as ReturnType<typeof axios.createAxiosInstance>);
+  const scripts = await import('../../utils/script-runner');
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const active = vi.spyOn(scripts, phase).mockImplementationOnce(async () => {
+    await pending;
+    throw new Error('late failure');
+  });
+  const send = vi.fn();
+  setMessageSender(send);
+  registerNetworkIpc();
+  const item = { ...requestItem('last'), request: { url: 'http://127.0.0.1:1', method: 'GET' } };
+  const folder = { uid: 'folder', items: [item] };
+  const collection = { uid: key.collectionUid, pathname: '/collection', items: [folder] };
+  const { cancelTokenUid } = await handleInvoke('renderer:run-collection-folder', [folder, collection, null, false]) as { cancelTokenUid: string };
+  const events = () => send.mock.calls.map(([, event]) => event);
+  try {
+    await vi.waitFor(() => expect(active).toHaveBeenCalled());
+    await handleInvoke('renderer:cancel-request', [cancelTokenUid]);
+    await vi.waitFor(() => expect(events()).toContainEqual(expect.objectContaining({
+      type: 'testrun-ended', cancelled: true, cancelTokenUid, error: null
+    })));
+  } finally {
+    release();
+  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(events().filter((event) => event.type === 'testrun-ended')).toHaveLength(1);
+  expect(events().some((event) => event.type === 'test-results' || event.type === 'error')).toBe(false);
+  expect(events().at(-1).type).toBe('testrun-ended');
 });

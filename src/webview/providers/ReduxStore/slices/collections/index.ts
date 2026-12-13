@@ -2204,6 +2204,11 @@ export const collectionsSlice = createSlice({
       if (collection) {
         const request = itemUid ? findItemInCollection(collection, itemUid) : null;
 
+        // A late event from a stopped run must not end a retry or recreate reset results.
+        if (type !== 'testrun-started' && cancelTokenUid &&
+            (collection.runnerResult?.info as { cancelTokenUid?: string } | undefined)?.cancelTokenUid !== cancelTokenUid) {
+          return;
+        }
         if (!collection.runnerResult) {
           collection.runnerResult = { info: {}, items: [] } as any;
         }
@@ -2220,6 +2225,13 @@ export const collectionsSlice = createSlice({
 
         if (type === 'testrun-ended') {
           runnerResult.info.status = 'ended';
+          if (action.payload.cancelled) {
+            for (const item of runnerResult.items) {
+              if (item.status === 'queued' || item.status === 'running') {
+                item.status = 'cancelled';
+              }
+            }
+          }
           if (action.payload.runCompletionTime) {
             runnerResult.info.runCompletionTime = action.payload.runCompletionTime;
           }
@@ -2246,7 +2258,8 @@ export const collectionsSlice = createSlice({
         if (type === 'response-received' && request) {
           const item = runnerResult.items.findLast((i: any) => i.uid === request.uid);
           if (item) {
-            item.status = 'completed';
+            // Tokenized runs still have post-response scripts and tests to finish.
+            item.status = cancelTokenUid ? 'running' : 'completed';
             item.responseReceived = action.payload.responseReceived;
             // The request-sent event fires before interpolation; this one carries what was actually sent.
             if (action.payload.requestSent) {
@@ -2259,6 +2272,9 @@ export const collectionsSlice = createSlice({
           const item = runnerResult.items.findLast((i: any) => i.uid === request.uid);
           if (item) {
             item.testResults = action.payload.testResults;
+            if (cancelTokenUid && item.status === 'running') {
+              item.status = 'completed';
+            }
           }
         }
 

@@ -1,14 +1,15 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ExtensionContext, Webview } from 'vscode';
-import { ScriptRuntime } from '@usebruno/js';
+import { ScriptRuntime, TestRuntime } from '@usebruno/js';
 import { clearHandlers, setMessageSender } from '../ipc/handlers';
 import { getRuntimeVariables, setRuntimeVariables, clearRuntimeVariables } from '../store/runtime-variables';
 import { setExtensionContext } from '../store/oauth2';
 import { stateManager } from '../webview/state-manager';
-import { runPreRequestScript, runPostResponseScript } from './script-runner';
+import { runPreRequestScript, runPostResponseScript, runTests } from './script-runner';
 
 vi.mock('../store/logs', () => ({ default: {}, LogLevel: {} }));
 vi.mock('@usebruno/js', () => ({
+  TestRuntime: class { async runTests() { return { results: [] as unknown[] }; } },
   ScriptRuntime: class {
     async runRequestScript() {
       return { oauth2CredentialsToReset: ['client'], skipRequest: true };
@@ -117,4 +118,19 @@ it('reconciles an in-flight clear without resetting the next grant or publishing
     collectionUid: context.collectionUid, credentialsId: 'client', url: undefined
   });
   expect(send.mock.calls.some(([channel]) => channel === 'main:pre-request-test-results')).toBe(false);
+});
+
+it.each([true, false])('suppresses late test results on cancellation (throws=%s)', async (failed) => {
+  const stopped = new AbortController();
+  const send = vi.fn();
+  setMessageSender(send);
+  vi.spyOn(TestRuntime.prototype, 'runTests').mockImplementationOnce(async () => {
+    stopped.abort();
+    const late = { runtimeVariables: { value: 'old' }, results: [{ uid: 'late' }] };
+    if (failed) throw Object.assign(new Error('late'), { partialResults: late });
+    return late as unknown as Awaited<ReturnType<TestRuntime['runTests']>>;
+  });
+  await runTests({ tests: 'test' }, {}, { ...context, signal: stopped.signal });
+  expect(send).not.toHaveBeenCalled();
+  expect(getRuntimeVariables(context.collectionUid)).toEqual({});
 });
