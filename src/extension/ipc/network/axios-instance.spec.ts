@@ -2911,6 +2911,51 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
+  it('waits for all 64 previous multipart descriptors before replaying an early 307', async () => {
+    await withFile(async (directory, file) => {
+      await writeFile(file, Buffer.alloc(16 * 1024 * 1024, 97));
+      const small = join(directory, 'small.txt');
+      await writeFile(small, 'small');
+      let firstRequest: http.IncomingMessage | undefined;
+      let received = 0;
+      const local = http.createServer((req, res) => {
+        if (req.url === '/start') {
+          firstRequest = req;
+          req.once('data', () => {
+            req.pause();
+            res.writeHead(307, { Location: '/next', 'Content-Length': 0 });
+            res.end();
+          });
+        } else {
+          req.on('data', (chunk) => { received += chunk.length; });
+          req.on('end', () => res.end('ok'));
+        }
+      });
+      const open = vi.spyOn(fs.promises, 'open');
+      const fields = [{ name: 'upload', type: 'file', value: [file, ...Array(63).fill(small)] }];
+      const form = createFormData(fields, directory);
+      const instance = createAxiosInstance({ proxyMode: 'off', collectionPath: directory, timeout: 10000 });
+      try {
+        local.listen(0, '127.0.0.1');
+        await once(local, 'listening');
+        const response = await instance.request({
+          url: 'http://127.0.0.1:' + (local.address() as { port: number }).port + '/start',
+          method: 'post', data: form, headers: form.getHeaders(), _originalMultipartData: fields, collectionPath: directory
+        } as InternalAxiosRequestConfig);
+        expect((await readResponseBody(response.data, response.request)).toString()).toBe('ok');
+        expect(received).toBeGreaterThan(16 * 1024 * 1024);
+        expect(open).toHaveBeenCalledTimes(128);
+      } finally {
+        instance.dispose();
+        await releaseFormData(form);
+        open.mockRestore();
+        firstRequest?.destroy();
+        local.closeAllConnections?.();
+        await new Promise<void>((resolve) => local.close(() => resolve()));
+      }
+    });
+  }, 20000);
+
   it.each([false, true])('releases original and recreated parts after a 307 redirect (fails=%s)', async (fails) => {
     await withFile(async (directory, file) => {
       const bodies: string[] = [];

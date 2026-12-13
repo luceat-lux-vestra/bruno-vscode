@@ -691,7 +691,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           if (!previousRequest.destroyed) {
             previousRequest.destroy();
           }
-          releaseFormData(originalRequest.data);
+          void releaseFormData(originalRequest.data);
         }
 
         if ([301, 302, 303].includes(statusCode) && originalMethod !== 'head') {
@@ -710,6 +710,14 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
             const formData = requestConfig.data as { _released?: boolean; _streams?: unknown[] };
             if (unfinishedUpload || formData._released || (formData._streams && formData._streams.length === 0)) {
               if (originalRequest._originalMultipartData && (originalRequest.collectionPath || collectionPath)) {
+                // The replay owns a fresh per-hop budget, including waiting
+                // for its predecessor's descriptor reservations to settle.
+                const replayDeadline = createRequestDeadline(
+                  (originalRequest as TimedRequestConfig).metadata?.requestedTimeout ?? originalRequest.timeout,
+                  { timeoutErrorMessage: originalRequest.timeoutErrorMessage, transitional: originalRequest.transitional }
+                );
+                await waitForProxyResolution(() => releaseFormData(originalRequest.data), originalRequest.signal, replayDeadline);
+                Object.assign(requestConfig, { initialDeadline: replayDeadline });
                 log('info', `Recreating consumed FormData for ${statusCode} redirect`);
                 const recreatedForm = createFormData(
                   originalRequest._originalMultipartData as Array<{ name: string; type: string; value: string; contentType?: string }>,

@@ -11,8 +11,9 @@ const { isPacResourceError } = require('./pac-resource-error.js');
 // evaluation only; never modify DNS behavior on the extension host.
 let resourceCode;
 const recordResourceFailure = (error) => {
-  if (isPacResourceError(error) || error?.code === 'EAI_AGAIN') {
-    resourceCode ??= error.code;
+  const code = error?.code === 'ERR_SYSTEM_ERROR' ? error.info?.code : error?.code;
+  if (isPacResourceError({ code }) || code === 'EAI_AGAIN') {
+    resourceCode ??= code;
   }
 };
 const lookup = dns.lookup;

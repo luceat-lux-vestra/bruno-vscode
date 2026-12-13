@@ -96,15 +96,17 @@ type FilePart = Readable & {
   start?: number;
   end?: number;
   prepare: (signal: AbortSignal) => Promise<void>;
-  closeFile: () => Promise<void>;
+  settleFile: () => Promise<void>;
 };
 const ownedFileStreams = new WeakMap<FormData, FilePart[]>();
+const releasedForms = new WeakMap<FormData, Promise<void>>();
 
 // Keep the descriptor we measured. Replacing the pathname while a previous
 // part uploads cannot change this part's length or switch its contents.
 const filePart = (filePath: string): FilePart => {
   let file: FileHandle | undefined;
   let closing: Promise<void> | undefined;
+  let preparing: Promise<void> | undefined;
   let size = 0;
   const readController = new AbortController();
   const closeFile = async () => {
@@ -114,7 +116,7 @@ const filePart = (filePath: string): FilePart => {
 
     return closing;
   };
-  const prepare = async (signal: AbortSignal) => {
+  const openFile = async (signal: AbortSignal) => {
     signal.throwIfAborted();
     if (file) {
       if (closing) {
@@ -154,6 +156,16 @@ const filePart = (filePath: string): FilePart => {
       }
     });
   };
+  const prepare = (signal: AbortSignal) => {
+    preparing ??= openFile(signal);
+
+    return preparing;
+  };
+  const settleFile = async () => {
+    // An asynchronous open may not have assigned its handle yet.
+    await preparing?.catch(() => undefined);
+    await closeFile();
+  };
   async function* chunks() {
     try {
       if (!file) {
@@ -174,7 +186,7 @@ const filePart = (filePath: string): FilePart => {
     }
   }
   const part: FilePart = Object.assign(Readable.from(chunks(), { objectMode: false, highWaterMark: 1 }), {
-    path: filePath, fd: null, prepare, closeFile
+    path: filePath, fd: null, prepare, settleFile
   });
 
   // Readable.from waits for the generator to settle during destruction.
@@ -212,20 +224,28 @@ export const measureMultipartFiles = async (form: FormData, signal: AbortSignal)
 };
 
 /** Release owned file parts once the entire request chain is finished. */
-export const releaseFormData = (data: unknown): void => {
+export const releaseFormData = (data: unknown): Promise<void> => {
   if (!(data instanceof FormData)) {
-    return;
+    return Promise.resolve();
+  }
+  const previous = releasedForms.get(data);
+  if (previous) {
+    return previous;
   }
   const streams = ownedFileStreams.get(data);
   if (!streams) {
-    return;
+    return Promise.resolve();
   }
   ownedFileStreams.delete(data);
   for (const stream of streams) {
     stream.destroy();
-    // A part that was never consumed has no active generator to close it.
-    void stream.closeFile().catch((): undefined => undefined);
   }
+  // Wait for native opens, reads and closes, including unconsumed parts.
+  // Disposal remains best-effort; the redirect separately bounds its wait.
+  const settled = Promise.allSettled(streams.map((stream) => stream.settleFile())).then(() => undefined);
+  releasedForms.set(data, settled);
+
+  return settled;
 };
 
 export const createFormData = (data: MultipartField[], collectionPath: string): FormData => {

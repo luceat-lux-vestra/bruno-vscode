@@ -52,7 +52,7 @@ vi.mock('worker_threads', async (importOriginal) => {
       const gate = url === evaluationGate.url ? evaluationGate.buffer : undefined;
       const wasmFailure = url === 'http://wasm-failure.test/';
       const dnsFailure = /^http:\/\/pac-dns-(ENOMEM|EAI_MEMORY|EAI_AGAIN|ENOTFOUND)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
-      const interfaceResult = /^http:\/\/pac-interface-(EMFILE|ENOBUFS|success)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
+      const interfaceResult = /^http:\/\/pac-interface-(EMFILE|ENOBUFS|wrapped-EMFILE|wrapped-ENOBUFS|success)\.test\/$/i.exec(url)?.[1]?.toUpperCase();
       const prelude = gate ? 'Atomics.wait(new Int32Array(workerData.gate), 0, 0);' : wasmFailure ? [
         'const fs = require("node:fs");',
         'const read = fs.readFileSync;',
@@ -69,7 +69,10 @@ vi.mock('worker_threads', async (importOriginal) => {
         'const os = require("node:os");',
         interfaceResult === 'SUCCESS'
           ? 'os.networkInterfaces = () => ({ test: [{ family: "IPv4", internal: false, address: "192.0.2.123" }] });'
-          : 'os.networkInterfaces = () => { throw Object.assign(new Error("mock interface failure"), { code: ' + JSON.stringify(interfaceResult) + ' }); };'
+          : 'os.networkInterfaces = () => { throw Object.assign(new Error("mock interface failure"), ' +
+            JSON.stringify(interfaceResult.startsWith('WRAPPED-')
+              ? { code: 'ERR_SYSTEM_ERROR', info: { code: interfaceResult.slice('WRAPPED-'.length) } }
+              : { code: interfaceResult }) + '); };'
       ].join('\n') : '';
       super(prelude ? 'const { workerData } = require("worker_threads");' + prelude + 'require(workerData.filename);' : filename,
         prelude ? { ...options, eval: true, workerData: { ...options?.workerData, gate, filename: String(filename) } } : options);
@@ -1282,7 +1285,7 @@ describe('proxy routing using the shared requests package', () => {
     }
   }, 10000);
 
-  it.each(['EMFILE', 'ENOBUFS', 'success'])('observes the shared PAC myIpAddress interface lookup (%s)', async (code) => {
+  it.each(['EMFILE', 'ENOBUFS', 'wrapped-EMFILE', 'wrapped-ENOBUFS', 'success'])('observes the shared PAC myIpAddress interface lookup (%s)', async (code) => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-interface-'));
     try {
       const file = join(directory, 'proxy.pac');
