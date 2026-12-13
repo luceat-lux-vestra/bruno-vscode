@@ -124,7 +124,8 @@ class Oauth2Store {
     url: string;
     credentialsId: string;
     credentials?: Record<string, unknown>;
-  }): OAuth2DataForCollection | undefined {
+  }): (OAuth2DataForCollection & { persistence?: Promise<boolean> }) | undefined {
+    if (!extensionContext) return undefined;
     try {
       const serialized = safeStringifyJSON(credentials);
       if (!serialized) {
@@ -135,7 +136,8 @@ class Oauth2Store {
         return undefined;
       }
       const encryptedCredentialsData = encryptionResult.value;
-      const oauth2DataForCollection = this.getOauth2DataOfCollection({ collectionUid, url });
+      const collections = this.getAllOauth2Data();
+      const oauth2DataForCollection = collections.find((entry) => entry.collectionUid === collectionUid) ?? { collectionUid };
       let filteredCredentials = oauth2DataForCollection?.credentials?.filter((c) => c?.url !== url || c?.credentialsId !== credentialsId);
       if (!filteredCredentials) filteredCredentials = [];
       filteredCredentials.push({
@@ -147,8 +149,12 @@ class Oauth2Store {
         ...oauth2DataForCollection,
         credentials: filteredCredentials
       };
-      this.updateOauth2DataOfCollection({ collectionUid, data: newOauth2DataForCollection });
-      return newOauth2DataForCollection;
+      const others = collections.filter((entry) => entry.collectionUid !== collectionUid);
+      // Memento updates its readable cache before its disk write settles.
+      // Expose the acknowledgement separately from the staged collection.
+      const persistence = Promise.resolve(extensionContext.globalState.update('oauth2.collections', [...others, newOauth2DataForCollection]))
+        .then(() => true, () => false);
+      return { ...newOauth2DataForCollection, persistence };
     } catch (err) {
       console.error('error updating oauth2 credentials from cache', err);
       return undefined;

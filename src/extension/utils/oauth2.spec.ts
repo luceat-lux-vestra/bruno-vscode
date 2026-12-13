@@ -45,6 +45,12 @@ const createMockAdapter = (responseData: any = { access_token: 'test-token', exp
   return { adapter, getCapturedConfig: () => capturedConfig };
 };
 
+beforeEach(() => {
+  let cache: unknown = [];
+  setExtensionContext({ globalState: { get: () => cache, update: async (_name: string, value: unknown) => { cache = value; } } } as unknown as ExtensionContext);
+});
+afterEach(() => setExtensionContext(null));
+
 // ─── Client Credentials Grant ────────────────────────────────────────────────
 //
 // Tests verify how client credentials (clientId/clientSecret) are transmitted.
@@ -868,7 +874,7 @@ describe('OAuth2 browser fallback diagnostics', () => {
     });
     const browser = vi.spyOn(browserAuthorization, 'getOAuth2AuthorizationCode').mockImplementation(async () => {
       if (newer) {
-        persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
+        await persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
       }
       throw new Error(message);
     });
@@ -1252,7 +1258,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
     const adapter = vi.fn(createMockAdapter({ access_token: 'new', refresh_token: 'rotated' }).adapter);
     try {
-      expect(persistOauth2Credentials({ ...key, credentials: {
+      expect(await persistOauth2Credentials({ ...key, credentials: {
         access_token: 'old', refresh_token: 'old-refresh', expires_in: -1
       } })).toBe(true);
       update.mockClear();
@@ -1274,6 +1280,50 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
+  test.each(['reject', 'clear'] as const)('does not publish an unacknowledged rotated token (%s)', async (mode) => {
+    const key = { collectionUid: 'pending-save-' + mode, url: 'https://token.test', credentialsId: 'default' };
+    const originalAdapter = axios.defaults.adapter;
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    const encrypt = vi.spyOn(encryption, 'encryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    let complete!: () => void;
+    let fail!: (error: Error) => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve, reject) => { complete = resolve; fail = reject; });
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const adapter = vi.fn(createMockAdapter({ access_token: 'new', refresh_token: 'rotated' }).adapter);
+    try {
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'old', refresh_token: 'old-refresh', expires_in: -1 } })).toBe(true);
+      update.mockImplementationOnce(async (_name, value) => { cache = value; started(); await gate; });
+      axios.defaults.adapter = adapter;
+      const request = { oauth2: { accessTokenUrl: key.url, clientId: 'id', autoRefreshToken: true, autoFetchToken: true } };
+      const result = getOAuth2TokenUsingClientCredentials({ collectionUid: key.collectionUid, request });
+      await ready;
+      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'new' });
+      if (mode === 'clear') {
+        await clearOauth2Credentials(key);
+        complete();
+        expect(await result).toMatchObject({ credentials: null, credentialsRetained: true });
+        expect(oauth2Store.getCredentialsForCollection(key)).toBeNull();
+      } else {
+        const peer = getOAuth2TokenUsingClientCredentials({ collectionUid: key.collectionUid, request });
+        fail(new Error('storage unavailable'));
+        expect(await result).toMatchObject({ credentials: null, credentialsRetained: true, error: 'Unable to save OAuth2 credentials' });
+        expect(await peer).toMatchObject({ credentials: null, credentialsRetained: true, error: 'Unable to save OAuth2 credentials' });
+      }
+      expect(adapter).toHaveBeenCalledOnce();
+    } finally {
+      complete();
+      await clearOauth2Credentials(key);
+      axios.defaults.adapter = originalAdapter;
+      encrypt.mockRestore();
+      decrypt.mockRestore();
+      setExtensionContext(null);
+    }
+  });
+
   test('preserves a rotated refresh when a concurrent manual write fails encryption', async () => {
     const key = { collectionUid: 'encryption-failure', url: 'https://token.test', credentialsId: 'default' };
     const originalAdapter = axios.defaults.adapter;
@@ -1287,7 +1337,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const ready = new Promise<void>((resolve) => { started = resolve; });
     try {
-      persistOauth2Credentials({ ...key, credentials: { access_token: 'old', refresh_token: 'old-refresh' } });
+      await persistOauth2Credentials({ ...key, credentials: { access_token: 'old', refresh_token: 'old-refresh' } });
       axios.defaults.adapter = async (config) => {
         started();
         await gate;
@@ -1299,7 +1349,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
       await ready;
       update.mockClear();
       encrypt.mockReturnValueOnce({ success: false, value: '', error: 'encryption failed' });
-      persistOauth2Credentials({ ...key, credentials: { access_token: 'manual' } });
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'manual' } })).toBe(false);
       expect(update).not.toHaveBeenCalled();
       expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'old' });
       release();
@@ -1388,7 +1438,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
           }
           expect(stored).toBeNull();
           if (mutation === 'replace') {
-            persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
+            await persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
           } else {
             clearOauth2Credentials({ ...key, url: mutation === 'clear-all-urls' ? undefined :
               mutation === 'unrelated' ? 'https://other.test' : key.url });

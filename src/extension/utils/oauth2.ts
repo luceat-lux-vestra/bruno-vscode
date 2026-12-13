@@ -88,6 +88,22 @@ type GrantOptions = {
 // pending grants even if invalid_grant already removed the entry. Internal
 // expiry/invalidation clears use the store directly to allow their fallback.
 const pendingGrants = new Set<PendingGrant>();
+
+// The readable Memento cache can contain an unacknowledged write. Block its
+// use until persistence completes, and quarantine a rejected write until an
+// explicit clear or a new successful save replaces it.
+type CredentialWrite = CredentialKey & { completion: Promise<boolean>; failed: boolean };
+const credentialWrites = new Map<string, CredentialWrite>();
+const credentialKey = ({ collectionUid, url, credentialsId }: CredentialKey): string => JSON.stringify([collectionUid, url, credentialsId]);
+export const waitForCredentialPersistence = async (key: CredentialKey): Promise<boolean> => {
+  const id = credentialKey(key);
+  for (;;) {
+    const write = credentialWrites.get(id);
+    if (!write) return true;
+    if (write.failed) return false;
+    await write.completion;
+  }
+};
 const trackGrant = (
   run: (options: GrantOptions, pending: PendingGrant) => Promise<OAuth2TokenResult>,
   urlField: 'accessTokenUrl' | 'authorizationUrl' = 'accessTokenUrl'
@@ -109,10 +125,10 @@ const trackGrant = (
 // of the same grant with the same inputs may reuse a winning token.
 const supersedeGrants = (
   collectionUid: string, url: string | undefined, credentialsId: string,
-  write?: GrantWrite
+  write?: GrantWrite, owner?: PendingGrant
 ) => {
   for (const grant of pendingGrants) {
-    if (grant.collectionUid !== collectionUid || grant.credentialsId !== credentialsId ||
+    if (grant === owner || grant.collectionUid !== collectionUid || grant.credentialsId !== credentialsId ||
         (url !== undefined && grant.url !== url) || grant.cleared) {
       continue;
     }
@@ -141,22 +157,32 @@ const equivalentWinner = (pending: PendingGrant, current: Record<string, unknown
 // concurrent write. A fallback belongs to the old grant and must stop.
 const grantCancelled = (pending: PendingGrant) => pending.cleared || (pending.renewing && pending.replaced);
 
-export const persistOauth2Credentials = ({ collectionUid, url, credentials, credentialsId }: {
+export const persistOauth2Credentials = async ({ collectionUid, url, credentials, credentialsId }: {
   collectionUid: string;
   url: string;
   credentials: Record<string, unknown>;
   credentialsId: string;
-}, refresh?: RefreshInput, exchange?: ExchangeInput): boolean => {
+}, refresh?: RefreshInput, exchange?: ExchangeInput, owner?: PendingGrant): Promise<boolean> => {
   if (credentials.error || !credentials.access_token) return false;
   const enhancedCredentials = {
     ...credentials,
     created_at: Date.now()
   };
   const saved = oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId });
-  if (saved) {
-    supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange });
+  if (!saved) return false;
+  const key = { collectionUid, url, credentialsId };
+  const id = credentialKey(key);
+  // Mark peers synchronously, in the same turn as the readable cache update.
+  // A delayed acknowledgement must never supersede a later clear or write.
+  supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange }, owner);
+  const write: CredentialWrite = { ...key, failed: false, completion: Promise.resolve(saved.persistence ?? true) };
+  credentialWrites.set(id, write);
+  const persisted = await write.completion;
+  if (credentialWrites.get(id) === write) {
+    if (persisted) credentialWrites.delete(id);
+    else write.failed = true;
   }
-  return Boolean(saved);
+  return persisted;
 };
 
 export const clearOauth2Credentials = async ({ collectionUid, url, credentialsId }: {
@@ -165,6 +191,11 @@ export const clearOauth2Credentials = async ({ collectionUid, url, credentialsId
   credentialsId: string;
 }): Promise<boolean> => {
   supersedeGrants(collectionUid, url, credentialsId);
+  for (const [id, write] of credentialWrites) {
+    if (write.collectionUid === collectionUid && write.credentialsId === credentialsId && (url === undefined || write.url === url)) {
+      credentialWrites.delete(id);
+    }
+  }
 
   return Boolean(await oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId }));
 };
@@ -174,6 +205,7 @@ export const getStoredOauth2Credentials = ({ collectionUid, url, credentialsId }
   url: string;
   credentialsId: string;
 }): Record<string, unknown> | null => {
+  if (credentialWrites.has(credentialKey({ collectionUid, url, credentialsId }))) return null;
   try {
     return oauth2Store.getCredentialsForCollection({ collectionUid, url, credentialsId }) as Record<string, unknown> | null;
   } catch {
@@ -495,8 +527,12 @@ const resolveStoredCredentials = async ({
   invalidated?: Record<string, unknown>;
   debugInfo?: OAuth2TokenResult['debugInfo'];
 }> => {
+  const persisted = await waitForCredentialPersistence({ collectionUid, url, credentialsId });
   if (forceFetch) {
     return { shouldFetch: true };
+  }
+  if (!persisted) {
+    return { shouldFetch: false, result: { collectionUid, url, credentialsId, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR } };
   }
 
   const storedCredentials = getStoredOauth2Credentials({ collectionUid, url, credentialsId });
@@ -575,6 +611,7 @@ const exchangeToken = async (
   pending.exchange = exchange;
   const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings, exchange);
   debugInfo.data.push(requestDetails);
+  await waitForCredentialPersistence(key);
   if (grantCancelled(pending)) {
     return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
   }
@@ -588,7 +625,12 @@ const exchangeToken = async (
   if (pending.replaced) {
     return { ...result, credentials, credentialsRetained: true };
   }
-  if (!persistOauth2Credentials({ collectionUid, url, credentials, credentialsId }, undefined, exchange)) {
+  const saved = await persistOauth2Credentials({ ...key, credentials }, undefined, exchange, pending);
+  if (pending.cleared || pending.replaced) {
+    await waitForCredentialPersistence(key);
+    return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
+  }
+  if (!saved) {
     return { ...result, credentials: null, error: CREDENTIAL_STORAGE_ERROR,
       credentialsRetained: !invalidated || credentialsReplaced(key, invalidated) };
   }
@@ -858,6 +900,11 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
     return { error: 'Authorization URL is required for OAuth2 implicit flow', credentials: null, credentialsRetained: true, url: authorizationUrl || '', credentialsId: credentialsId || 'default', collectionUid };
   }
 
+  const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
+  const persisted = await waitForCredentialPersistence(key);
+  if (!forceFetch && !persisted) {
+    return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
+  }
   // Check stored credentials
   let invalidated: Record<string, unknown> | undefined;
   if (!forceFetch) {
@@ -889,8 +936,9 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
     additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined
   });
 
+  await waitForCredentialPersistence(key);
   if (grantCancelled(pending)) {
-    return supersededGrant({ collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' }, undefined);
+    return supersededGrant(key, undefined);
   }
   if (!authResult.implicitTokens?.access_token) {
     const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
@@ -911,8 +959,9 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
   if (pending.replaced) {
     return { collectionUid, url: authorizationUrl, credentials, credentialsId: credentialsId || 'default', credentialsRetained: true };
   }
-  const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
-  if (!persistOauth2Credentials({ ...key, credentials })) {
+  const saved = await persistOauth2Credentials({ ...key, credentials }, undefined, undefined, pending);
+  if (pending.cleared || pending.replaced) return supersededGrant(key, undefined);
+  if (!saved) {
     return { ...key, credentials: null, error: CREDENTIAL_STORAGE_ERROR,
       credentialsRetained: !invalidated || credentialsReplaced(key, invalidated) };
   }
@@ -936,6 +985,9 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   }
 
   const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
+  if (!await waitForCredentialPersistence(key)) {
+    return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
+  }
   const credentials = getStoredOauth2Credentials(key);
   if (!credentials?.refresh_token) {
     oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId: credentialsId || 'default' });
@@ -971,58 +1023,62 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   };
   const pending: PendingGrant = { ...key, refresh };
   pendingGrants.add(pending);
-  let response: Awaited<ReturnType<typeof fetchTokenFromUrl>>;
   try {
-    response = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh);
+    const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh);
+    await waitForCredentialPersistence(key);
+    const debugInfo = { data: [requestDetails] };
+
+    // A manual clear or a newer grant takes precedence over this exchange.
+    // Block auto-fetch too, or it could immediately recreate the cleared key.
+    const current = getStoredOauth2Credentials(key);
+    const unchanged = current ? sameCredentials(current, credentials)
+      : !!newCredentials?.access_token && !newCredentials.error && matchesInvalidatedGrant(refresh, pending.invalidatedByPeer);
+    if (pending.cleared || pending.replaced || !unchanged) {
+      const winner = equivalentWinner(pending, current);
+      if (!refresh.transport && !newCredentials && !pending.cleared) {
+        return { ...key, credentials: null, credentialsRetained: true, error: 'OAuth2 token refresh failed', debugInfo, superseded: true };
+      }
+
+      return { ...supersededGrant(key, debugInfo, winner), superseded: true };
+    }
+    if (!newCredentials?.access_token || newCredentials.error) {
+      // A failed exchange (including timeout) does not establish that the
+      // stored refresh token is invalid. Only invalid_grant confirms that.
+      const credentialsRetained = newCredentials?.error !== 'invalid_grant';
+      if (!credentialsRetained) {
+        // A rotating provider can reject the second use of the same token
+        // before the first successful response arrives. Only a matching
+        // exchange may outlive this internal clear. Manual clears still win.
+        for (const peer of pendingGrants) {
+          if (peer.collectionUid === collectionUid && peer.url === url && peer.credentialsId === key.credentialsId &&
+              peer.refresh) {
+            // A peer still loading its settings must prove equivalence before
+            // restoring a credential removed by this internal invalidation.
+            peer.invalidatedByPeer = refresh;
+          }
+        }
+        oauth2Store.clearCredentialsForCollection(key);
+      }
+
+      return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained,
+        error: tokenError(newCredentials?.error, 'OAuth2 token refresh failed'), debugInfo };
+    }
+
+    // A refresh response need not rotate the refresh token. Keep it on the
+    // same grant so the next expiry can use it again.
+    const refreshed = { ...newCredentials, refresh_token: newCredentials.refresh_token || credentials.refresh_token };
+    const saved = await persistOauth2Credentials({ ...key, credentials: refreshed }, refresh, undefined, pending);
+    if (pending.cleared || pending.replaced) {
+      await waitForCredentialPersistence(key);
+      return { ...supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key))), superseded: true };
+    }
+    if (!saved) {
+      return { ...key, credentials: null, credentialsRetained: Boolean(current), error: CREDENTIAL_STORAGE_ERROR, debugInfo };
+    }
+    return { ...key, credentials: refreshed, debugInfo };
   } finally {
     pendingGrants.delete(pending);
   }
-  const { credentials: newCredentials, requestDetails } = response;
-  const debugInfo = { data: [requestDetails] };
-
-  // A manual clear or a newer grant takes precedence over this exchange.
-  // Block auto-fetch too, or it could immediately recreate the cleared key.
-  const current = getStoredOauth2Credentials(key);
-  const unchanged = current ? sameCredentials(current, credentials)
-    : !!newCredentials?.access_token && !newCredentials.error && matchesInvalidatedGrant(refresh, pending.invalidatedByPeer);
-  if (pending.cleared || pending.replaced || !unchanged) {
-    const winner = equivalentWinner(pending, current);
-    if (!refresh.transport && !newCredentials && !pending.cleared) {
-      return { ...key, credentials: null, credentialsRetained: true, error: 'OAuth2 token refresh failed', debugInfo, superseded: true };
-    }
-
-    return { ...supersededGrant(key, debugInfo, winner), superseded: true };
-  }
-  if (!newCredentials?.access_token || newCredentials.error) {
-    // A failed exchange (including timeout) does not establish that the
-    // stored refresh token is invalid. Only invalid_grant confirms that.
-    const credentialsRetained = newCredentials?.error !== 'invalid_grant';
-    if (!credentialsRetained) {
-      // A rotating provider can reject the second use of the same token
-      // before the first successful response arrives. Only a matching
-      // exchange may outlive this internal clear. Manual clears still win.
-      for (const peer of pendingGrants) {
-        if (peer.collectionUid === collectionUid && peer.url === url && peer.credentialsId === key.credentialsId &&
-            peer.refresh) {
-          // A peer still loading its settings must prove equivalence before
-          // restoring a credential removed by this internal invalidation.
-          peer.invalidatedByPeer = refresh;
-        }
-      }
-      oauth2Store.clearCredentialsForCollection(key);
-    }
-
-    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained,
-      error: tokenError(newCredentials?.error, 'OAuth2 token refresh failed'), debugInfo };
-  }
-
-  // A refresh response need not rotate the refresh token. Keep it on the
-  // same grant so the next expiry can use it again.
-  const refreshed = { ...newCredentials, refresh_token: newCredentials.refresh_token || credentials.refresh_token };
-  if (!persistOauth2Credentials({ ...key, credentials: refreshed }, refresh)) {
-    return { ...key, credentials: null, credentialsRetained: Boolean(current), error: CREDENTIAL_STORAGE_ERROR, debugInfo };
-  }
-  return { ...key, credentials: refreshed, debugInfo };
 };
 
 

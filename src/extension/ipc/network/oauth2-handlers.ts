@@ -10,6 +10,7 @@ import {
   clearOauth2Credentials,
   oauth2Store,
   getStoredOauth2Credentials,
+  waitForCredentialPersistence,
   isTokenExpired,
   placeOAuth2Token,
   OAuth2TokenResult,
@@ -301,6 +302,9 @@ export async function applyOAuth2ToRequest(
   if (!url && grantType !== 'implicit') {
     result = { collectionUid, url, credentialsId: effectiveCredentialsId, credentials: null,
       credentialsRetained: true, error: 'Access Token URL is required for OAuth2' };
+  } else if (!await waitForCredentialPersistence({ collectionUid, url: grantType === 'implicit' ? oauth2.authorizationUrl || '' : url, credentialsId: effectiveCredentialsId })) {
+    result = { collectionUid, url: grantType === 'implicit' ? oauth2.authorizationUrl || '' : url, credentialsId: effectiveCredentialsId,
+      credentials: null, credentialsRetained: true, error: 'Unable to save OAuth2 credentials' };
   } else if (grantType === 'client_credentials' || grantType === 'password') {
     const stored = getStoredOauth2Credentials({ collectionUid, url, credentialsId: effectiveCredentialsId });
 
