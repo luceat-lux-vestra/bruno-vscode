@@ -2880,7 +2880,7 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
-  it.each([3, 65])('uploads %i parts using measured or streaming framing', async (count) => {
+  it.each([3, 65])('uploads %i parts with measured Content-Length and bounded descriptors', async (count) => {
     await withFile(async (directory, file) => {
       const open = vi.spyOn(fs.promises, 'open');
       const chunks: Buffer[] = [];
@@ -2898,9 +2898,9 @@ describe('multipart file stream lifecycle', () => {
         await once(local, 'listening');
         const response = await instance.post('http://127.0.0.1:' + (local.address() as net.AddressInfo).port, form, { headers: form.getHeaders() });
         await readResponseBody(response.data, response.request);
-        expect(open).toHaveBeenCalledTimes(count);
+        expect(open).toHaveBeenCalledTimes(count > 64 ? count * 2 : count);
         expect(Buffer.concat(chunks).toString().match(/multipart payload/g)).toHaveLength(count);
-        expect(declaredLength).toBe(count === 3 ? String(Buffer.concat(chunks).length) : undefined);
+        expect(declaredLength).toBe(String(Buffer.concat(chunks).length));
         const handles = await Promise.all(open.mock.results.map(({ value }) => value));
         expect(handles.every((handle) => handle.fd === -1)).toBe(true);
       } finally {
@@ -2911,6 +2911,35 @@ describe('multipart file stream lifecycle', () => {
         if (local.listening) {
           await new Promise<void>((resolve) => local.close(() => resolve()));
         }
+      }
+    });
+  });
+
+  it.each(['replacement', 'resize'])('rejects a changed large-form file before streaming it (%s)', async (mode) => {
+    await withFile(async (directory, file) => {
+      const open = vi.spyOn(fs.promises, 'open');
+      const form = createFormData([{ name: 'upload', type: 'file', value: Array(65).fill(file) }], directory);
+      try {
+        expect(await measureMultipartFiles(form, new AbortController().signal)).toBeGreaterThan(0);
+        expect(open).toHaveBeenCalledTimes(65);
+        const measuredHandles = await Promise.all(open.mock.results.map(({ value }) => value));
+        expect(measuredHandles.every((handle) => handle.fd === -1)).toBe(true);
+        if (mode === 'replacement') {
+          await rename(file, join(directory, 'original.txt'));
+          await writeFile(file, 'multipart payload');
+        } else {
+          await writeFile(file, 'changed size');
+        }
+        const complete = new Promise<void>((resolve, reject) => {
+          form.once('end', resolve);
+          form.once('error', reject);
+        });
+        const failure = expect(complete).rejects.toThrow('Multipart file changed after measurement');
+        form.resume();
+        await failure;
+      } finally {
+        await releaseFormData(form);
+        open.mockRestore();
       }
     });
   });

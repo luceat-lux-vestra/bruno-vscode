@@ -95,19 +95,20 @@ type FilePart = Readable & {
   path: string;
   start?: number;
   end?: number;
-  prepare: (signal: AbortSignal) => Promise<void>;
+  prepare: (signal: AbortSignal, measureOnly?: boolean) => Promise<void>;
   settleFile: () => Promise<void>;
 };
 const ownedFileStreams = new WeakMap<FormData, FilePart[]>();
 const releasedForms = new WeakMap<FormData, Promise<void>>();
 
-// Keep the descriptor we measured. Replacing the pathname while a previous
-// part uploads cannot change this part's length or switch its contents.
+// Retain measured descriptors for small forms. Large forms measure and
+// close each file, then validate the same file identity when streaming.
 const filePart = (filePath: string): FilePart => {
   let file: FileHandle | undefined;
   let closing: Promise<void> | undefined;
   let preparing: Promise<void> | undefined;
   let size = 0;
+  let measured: fs.Stats | undefined;
   const readController = new AbortController();
   const closeFile = async () => {
     if (file && !closing) {
@@ -116,8 +117,9 @@ const filePart = (filePath: string): FilePart => {
 
     return closing;
   };
-  const openFile = async (signal: AbortSignal) => {
+  const openFile = async (signal: AbortSignal, measureOnly: boolean) => {
     signal.throwIfAborted();
+    readController.signal.throwIfAborted();
     if (file) {
       if (closing) {
         throw new Error('Multipart file is already closed');
@@ -142,10 +144,24 @@ const filePart = (filePath: string): FilePart => {
         if (part.destroyed || !stat.isFile()) {
           throw new Error('Multipart upload requires an open regular file');
         }
+        // For large forms the measurement descriptor was closed. Refuse
+        // replacement or modification before opening that part for upload;
+        // never send a body with a different length from the measured form.
+        if (measured && (stat.dev !== measured.dev || stat.ino !== measured.ino ||
+            stat.size !== measured.size || stat.mtimeMs !== measured.mtimeMs ||
+            stat.ctimeMs !== measured.ctimeMs)) {
+          throw new Error('Multipart file changed after measurement');
+        }
         size = stat.size;
         // form-data uses an inclusive range when the stream has an fd.
         part.start = 0;
         part.end = size - 1;
+        if (measureOnly) {
+          measured = stat;
+          await closeFile();
+          file = undefined;
+          closing = undefined;
+        }
       } catch (error) {
         if (file) {
           await closeFile();
@@ -156,10 +172,13 @@ const filePart = (filePath: string): FilePart => {
       }
     });
   };
-  const prepare = (signal: AbortSignal) => {
-    preparing ??= openFile(signal);
-
-    return preparing;
+  const prepare = async (signal: AbortSignal, measureOnly = false): Promise<void> => {
+    preparing ??= openFile(signal, measureOnly);
+    const operation = preparing;
+    await operation;
+    if (measureOnly && preparing === operation) {
+      preparing = undefined;
+    }
   };
   const settleFile = async () => {
     // An asynchronous open may not have assigned its handle yet.
@@ -201,16 +220,17 @@ const filePart = (filePath: string): FilePart => {
   return part;
 };
 
-// Measure sequentially before Axios dispatch. Very large forms stream with
-// chunked framing so they need only one descriptor at a time.
+// Measure sequentially before dispatch. Small forms retain descriptors;
+// large forms reopen each measured file individually, checking its identity.
 export const measureMultipartFiles = async (form: FormData, signal: AbortSignal): Promise<number | undefined> => {
   const parts = ownedFileStreams.get(form);
-  if (!parts?.length || parts.length > MAX_MULTIPART_HANDLES) {
+  if (!parts?.length) {
     return undefined;
   }
   try {
+    const measureOnly = parts.length > MAX_MULTIPART_HANDLES;
     for (const part of parts) {
-      await part.prepare(signal);
+      await part.prepare(signal, measureOnly);
     }
     signal.throwIfAborted();
 
@@ -296,11 +316,6 @@ export const createFormData = (data: MultipartField[], collectionPath: string): 
     // Release earlier parts if a later field fails validation.
     releaseFormData(form);
     throw error;
-  }
-
-  if (streams.length > MAX_MULTIPART_HANDLES) {
-    // Axios tolerates unknown lengths and lets Node choose stream framing.
-    form.getLength = (callback) => callback(new Error('Unknown stream length'), 0);
   }
 
   return form;
