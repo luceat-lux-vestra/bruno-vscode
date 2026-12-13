@@ -38,7 +38,8 @@ const readSnapshot = (state: StorageState): OAuth2DataForCollection[] => {
 // mutations and build each write from the last acknowledged snapshot.
 type MutationResult = boolean | 'superseded';
 const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[] | undefined,
-  verify?: (observed: OAuth2DataForCollection[], previous: OAuth2DataForCollection[]) => boolean): Promise<MutationResult> => {
+  verify?: (observed: OAuth2DataForCollection[], previous: OAuth2DataForCollection[]) => boolean,
+  replaced?: (observed: OAuth2DataForCollection[], previous: OAuth2DataForCollection[]) => boolean): Promise<MutationResult> => {
   const run = async (): Promise<MutationResult> => {
     try {
       const previous = readSnapshot(state);
@@ -79,7 +80,9 @@ const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]
         } else {
           state.snapshot = observed;
           state.rejected = undefined;
-          if (local && !isDeepStrictEqual(observed, previous)) return 'superseded';
+          if (local && (replaced ? replaced(observed, previous) : !isDeepStrictEqual(observed, previous))) {
+            return 'superseded';
+          }
         }
         return false;
       } finally {
@@ -205,6 +208,13 @@ class Oauth2Store {
         const current = observed.find((item) => item.collectionUid === collectionUid)?.credentials
           ?.find((item) => item.url === url && item.credentialsId === credentialsId);
         return isDeepStrictEqual(current, entry);
+      }, (observed, previous) => {
+        const target = (collections: OAuth2DataForCollection[]) => collections.find((item) => item.collectionUid === collectionUid)
+          ?.credentials?.find((item) => item.url === url && item.credentialsId === credentialsId);
+        const current = target(observed);
+        // A change to an unrelated grant, or a clone of our rejected entry,
+        // is not evidence that the target was superseded.
+        return !isDeepStrictEqual(current, target(previous)) && !isDeepStrictEqual(current, entry);
       });
       return { collectionUid, persistence };
     } catch (err) {

@@ -70,6 +70,7 @@ const matchesInvalidatedGrant = (refresh: RefreshInput, invalidated?: RefreshInp
 type GrantWrite = { credentials: Record<string, unknown>; refresh?: RefreshInput; exchange?: ExchangeInput };
 type PendingGrant = CredentialKey & {
   signal?: AbortSignal;
+  manualFetch?: boolean;
   cleared?: boolean;
   replaced?: boolean;
   renewing?: boolean;
@@ -141,9 +142,10 @@ const trackGrant = (
   urlField: 'accessTokenUrl' | 'authorizationUrl' = 'accessTokenUrl'
 ) => async (options: GrantOptions): Promise<OAuth2TokenResult> => {
   const oauth = options.request.oauth2 as OAuth2 | undefined;
-  const pending = {
+  const pending: PendingGrant = {
     collectionUid: options.collectionUid, url: oauth?.[urlField] || '',
-    credentialsId: oauth?.credentialsId || 'default', signal: options.signal
+    credentialsId: oauth?.credentialsId || 'default', signal: options.signal,
+    manualFetch: options.forceFetch
   };
   pendingGrants.add(pending);
   try {
@@ -777,12 +779,12 @@ const exchangeToken = async (
     return { ...result, credentials: null, error, credentialsRetained };
   }
   if (pending.replaced) {
-    return { ...result, credentials, credentialsRetained: true };
+    return pending.manualFetch ? supersededGrant(key, debugInfo) : { ...result, credentials, credentialsRetained: true };
   }
   const saved = await persistOauth2Credentials({ ...key, credentials }, undefined, exchange, pending);
   if (pending.cleared || pending.replaced) {
     await waitForCredentialPersistence(key, pending.signal);
-    return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
+    return supersededGrant(key, debugInfo, pending.manualFetch ? undefined : equivalentWinner(pending, getStoredOauth2Credentials(key)));
   }
   if (!saved) {
     return { ...result, credentials: null, error: CREDENTIAL_STORAGE_ERROR,
@@ -1127,7 +1129,7 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
   };
 
   if (pending.replaced) {
-    return { collectionUid, url: authorizationUrl, credentials, credentialsId: credentialsId || 'default', credentialsRetained: true };
+    return pending.manualFetch ? supersededGrant(key, undefined) : { ...key, credentials, credentialsRetained: true };
   }
   const saved = await persistOauth2Credentials({ ...key, credentials }, undefined, undefined, pending);
   if (pending.cleared || pending.replaced) return supersededGrant(key, undefined);

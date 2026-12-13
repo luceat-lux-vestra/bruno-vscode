@@ -40,6 +40,21 @@ const helperStopped = async (pid: number) => {
   }
 };
 
+// credential_process is executed by the platform shell, not spawn(argv).
+const fixtureCommand = (helper: string): string => {
+  if (process.platform === 'win32') {
+    // Expand each variable exactly once in cmd.exe, preserving literal
+    // percent signs in the paths as well as spaces.
+    vi.stubEnv('BRUNO_TEST_NODE_PATH', process.execPath);
+    vi.stubEnv('BRUNO_TEST_CREDENTIAL_HELPER', helper);
+
+    return '"%BRUNO_TEST_NODE_PATH%" "%BRUNO_TEST_CREDENTIAL_HELPER%"';
+  }
+  const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+
+  return quote(process.execPath) + ' ' + quote(helper);
+};
+
 describe('AWS credential_process', () => {
   it('rejects Windows lookup before forking when SystemRoot is missing', async () => {
     const fork = vi.spyOn(childProcess, 'fork');
@@ -88,7 +103,7 @@ describe('AWS credential_process', () => {
     const marker = join(directory, 'started');
     let worker: childProcess.ChildProcess | undefined;
     try {
-      await writeFile(config, '[profile disconnect]\ncredential_process = "' + process.execPath + '" "' + helper + '"\n');
+      await writeFile(config, '[profile disconnect]\ncredential_process = ' + fixtureCommand(helper) + '\n');
       await writeFile(helper, [
         'require("fs").writeFileSync(' + JSON.stringify(marker) + ', String(process.pid));',
         'setTimeout(() => process.exit(1), 10000);'
@@ -248,7 +263,7 @@ describe('AWS credential_process', () => {
     try {
       vi.stubEnv('AWS_CONFIG_FILE', config);
       vi.stubEnv('AWS_SHARED_CREDENTIALS_FILE', join(directory, 'credentials'));
-      await writeFile(config, '[profile helper]\ncredential_process = "' + process.execPath + '" "' + helper + '"\n');
+      await writeFile(config, '[profile helper]\ncredential_process = ' + fixtureCommand(helper) + '\n');
       await writeFile(helper, [
         'require("fs").writeFileSync(' + JSON.stringify(marker) + ', String(process.pid));',
         'setTimeout(() => process.exit(1), 8000);'
@@ -292,6 +307,16 @@ describe('AWS credential_process', () => {
           expect(outstanding.size).toBe(0);
           expect(workers.size).toBe(0);
         }, { timeout: 6000 });
+      } catch (error) {
+        // Preserve the bounded failure while arranging fixture removal only
+        // once all outstanding workers have actually closed.
+        const closed = [...workers].map((worker) => new Promise<void>((resolve) => {
+          worker.once('close', () => resolve());
+        }));
+        void Promise.allSettled([...outstanding, ...closed])
+          .then(() => rm(directory, { recursive: true, force: true, maxRetries: 5 }))
+          .catch(() => undefined);
+        throw error;
       } finally {
         activateAwsProfileWorkers();
         fork.mockRestore();

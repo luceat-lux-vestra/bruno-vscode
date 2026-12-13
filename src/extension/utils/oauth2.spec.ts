@@ -1532,6 +1532,40 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
+  test.each([true, false])('reports superseded manual fetches without changing automatic exchange behavior (manual=%s)', async (manual) => {
+    const key = { collectionUid: 'manual-exchange-race', url: 'https://token.test', credentialsId: 'default' };
+    const previous = axios.defaults.adapter;
+    let start!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { start = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    axios.defaults.adapter = async (config) => {
+      start();
+      await gate;
+      return createMockAdapter({ access_token: 'late' }).adapter(config);
+    };
+    try {
+      const result = getOAuth2TokenUsingClientCredentials({
+        collectionUid: key.collectionUid,
+        request: { oauth2: { accessTokenUrl: key.url, clientId: 'id', autoFetchToken: true } },
+        forceFetch: manual
+      });
+      await ready;
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'winner' } })).toBe(true);
+      release();
+      if (manual) {
+        await expect(result).resolves.toMatchObject({ credentials: null, credentialsRetained: true, error: 'OAuth2 credentials changed during token exchange' });
+      } else {
+        await expect(result).resolves.toMatchObject({ credentials: { access_token: 'late' }, credentialsRetained: true });
+      }
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'winner' });
+    } finally {
+      release();
+      axios.defaults.adapter = previous;
+      await clearOauth2Credentials(key);
+    }
+  });
+
   test('a superseded save leaves the external replacement readable', async () => {
     const key = { collectionUid: 'external-save', url: 'https://token.test', credentialsId: 'default' };
     let cache: unknown = [];

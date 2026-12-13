@@ -321,8 +321,8 @@ const requestItem = (uid: string) => ({
 it.each(['script', 'test'] as const)('preserves a completed HTTP response when Stop interrupts the %s phase', async (phase) => {
   const { default: registerNetworkIpc } = await import('./index');
   const scripts = await import('../../utils/script-runner');
-  const oauth = await import('./oauth2-handlers');
-  const authorize = vi.spyOn(oauth, 'applyOAuth2ToRequest').mockResolvedValue(undefined);
+  const network = await import('./axios-instance');
+  const { Readable } = await import('node:stream');
   const send = vi.fn();
   setMessageSender(send);
   let release!: () => void;
@@ -339,14 +339,20 @@ it.each(['script', 'test'] as const)('preserves a completed HTTP response when S
     }
     return { success: true, results: [] };
   });
-  const previous = axios.defaults.adapter;
-  axios.defaults.adapter = async (config) => ({
-    status: 200, statusText: 'OK', headers: { 'content-type': 'text/plain' }, config, data: Buffer.from('completed')
-  });
+  vi.spyOn(network, 'createAxiosInstance').mockReturnValue({
+    request: async (config: any) => ({
+      status: 200, statusText: 'OK', headers: { 'content-type': 'text/plain' },
+      config, data: Readable.from([Buffer.from('completed')])
+    }),
+    dispose: vi.fn()
+  } as unknown as ReturnType<typeof network.createAxiosInstance>);
   try {
     registerNetworkIpc();
-    const item = requestItem('completed');
+    const item = { ...requestItem('completed'), request: { url: 'http://127.0.0.1:1', method: 'GET' } };
     const result = handleInvoke('send-http-request', [item, { uid: key.collectionUid, pathname: '/collection', items: [item] }, null]);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith('main:run-request-event', expect.objectContaining({
+      type: 'response-received', response: expect.objectContaining({ status: 200, data: 'completed' })
+    })));
     await vi.waitFor(() => expect(phase === 'script' ? post : tests).toHaveBeenCalled());
     const queued = send.mock.calls.find(([, event]) => event.type === 'request-queued')![1];
     await handleInvoke('cancel-http-request', [queued.cancelTokenUid]);
@@ -354,10 +360,8 @@ it.each(['script', 'test'] as const)('preserves a completed HTTP response when S
     if (phase === 'script') {
       expect(tests).not.toHaveBeenCalled();
     }
-    expect(authorize).toHaveBeenCalled();
   } finally {
     release();
-    axios.defaults.adapter = previous;
   }
 });
 
