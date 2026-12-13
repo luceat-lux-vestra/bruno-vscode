@@ -112,6 +112,8 @@ it('cancels OAuth preparation during a shared credential write without cancellin
 });
 
 it.each(['success', 'invalid_grant', 'clear'] as const)('stops the caller but reconciles an issued refresh outcome (%s)', async (mode) => {
+  const grants = await import('../../utils/oauth2');
+  const acquire = vi.spyOn(grants, 'getOAuth2TokenUsingClientCredentials');
   const tokenKey = { ...key, collectionUid: 'cancel-rotation-' + mode };
   const peer = open(tokenKey.collectionUid);
   let cache: unknown = [];
@@ -149,7 +151,11 @@ it.each(['success', 'invalid_grant', 'clear'] as const)('stops the caller but re
         credentials: mode === 'success' ? { access_token: 'rotated', refresh_token: 'new-refresh' } : null
       });
     } else {
-      await vi.waitFor(() => expect(adapter).toHaveBeenCalledTimes(1));
+      expect(acquire).toHaveBeenCalledOnce();
+      await acquire.mock.results[0].value;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(grants.getStoredOauth2Credentials(tokenKey)).toBeNull();
+      expect(peer.postMessage).not.toHaveBeenCalled();
     }
     expect(adapter).toHaveBeenCalledTimes(1);
     expect(request).not.toHaveProperty('headers');
@@ -616,5 +622,51 @@ it.each([false, true])('propagates a nested reset failure after HTTP success (fo
   for (const [, , context] of post.mock.calls) {
     expect(context.environmentUid).toBe('origin');
     expect(Boolean(context.standalone)).toBe(!folderRun);
+  }
+});
+
+it('reconciles a committed removal when Stop cancels fallback before dispatch', async () => {
+  const tokenKey = { ...key, collectionUid: 'cancel-fallback' };
+  const peer = open(tokenKey.collectionUid);
+  let cache: unknown = [];
+  setExtensionContext({ globalState: { get: () => cache, update: async (_name: string, value: unknown) => { cache = value; } } } as unknown as ExtensionContext);
+  const controller = new AbortController();
+  const settings = vi.fn(() => new Promise<never>(() => {}));
+  try {
+    expect(await persistOauth2Credentials({ ...tokenKey, credentials: { access_token: 'expired', expires_in: -1 } })).toBe(true);
+    const request = { oauth2: { grantType: 'client_credentials', accessTokenUrl: key.url, credentialsId: key.credentialsId,
+      clientId: 'id', autoFetchToken: true, autoRefreshToken: false } };
+    const result = applyOAuth2ToRequest(request, tokenKey.collectionUid, undefined, settings, controller.signal);
+    const stopped = expect(result).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+    await vi.waitFor(() => expect(settings).toHaveBeenCalledOnce());
+    controller.abort();
+    await stopped;
+    await vi.waitFor(() => expect(peer.postMessage).toHaveBeenCalledOnce());
+    expect(peer.postMessage.mock.calls[0][0].args[0]).toEqual({
+      ...tokenKey, credentials: null, credentialsRetained: false, folderUid: null
+    });
+  } finally {
+    controller.abort();
+    await clearOauth2Credentials(tokenKey);
+  }
+});
+
+it('publishes a confirmed clear when a newer rejected save leaves the slot empty', async () => {
+  const tokenKey = { ...key, collectionUid: 'clear-before-rejected-save' };
+  const peer = open(tokenKey.collectionUid);
+  let cache: unknown = [];
+  const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+  setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+  try {
+    expect(await persistOauth2Credentials({ ...tokenKey, credentials: { access_token: 'old' } })).toBe(true);
+    expect(await clearOauth2Credentials(tokenKey)).toBe(true);
+    update.mockImplementationOnce(async (_name, value) => { cache = value; throw new Error('write rejected'); });
+    const failed = persistOauth2Credentials({ ...tokenKey, credentials: { access_token: 'rejected' } });
+    await publishOAuth2Update(null, { ...tokenKey, credentials: null, credentialsRetained: false });
+    expect(await failed).toBe(false);
+    expect(peer.postMessage).toHaveBeenCalledOnce();
+    expect(peer.postMessage.mock.calls[0][0].args[0]).toMatchObject({ credentials: null, credentialsRetained: false });
+  } finally {
+    await clearOauth2Credentials(tokenKey);
   }
 });

@@ -210,15 +210,19 @@ export const persistOauth2Credentials = async ({ collectionUid, url, credentials
     ...credentials,
     created_at: Date.now()
   };
+  const key = { collectionUid, url, credentialsId };
+  // A manual exchange does not rotate the previous refresh token. Only
+  // a verified rollback to that exact readable grant permits reuse.
+  const previous = owner?.manualFetch && !refresh ? getStoredOauth2Credentials(key) : null;
   const saved = oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId,
     ...(expected !== undefined && { expected }) });
   if (!saved) return false;
-  const key = { collectionUid, url, credentialsId };
   const id = credentialKey(key);
   const outcome = Promise.resolve(saved.persistence ?? true);
   const write: CredentialWrite = { ...key, failed: false,
     completion: outcome.then((result) => result === true),
-    quarantine: outcome.then((result) => result === false) };
+    quarantine: outcome.then((result) => result === false &&
+      (!previous || !isDeepStrictEqual(previous, oauth2Store.getCredentialsForCollection(key)))) };
   credentialWrites.set(id, write);
   const persisted = await write.completion;
   const quarantine = await write.quarantine;
@@ -669,6 +673,10 @@ const resolveStoredCredentials = async ({
     return { shouldFetch: false, result: supersededGrant(key, undefined) };
   }
   if (forceFetch) {
+    // A write that finished during admission precedes this exchange.
+    pending.replaced = false;
+    pending.winner = undefined;
+
     return { shouldFetch: true };
   }
   if (hasFailedCredentialWrite(key)) {
@@ -1065,6 +1073,10 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
     await waitForCredentialPersistence(key, pending.signal);
   }
   if (grantCancelled(pending)) return supersededGrant(key, undefined);
+  if (forceFetch) {
+    pending.replaced = false;
+    pending.winner = undefined;
+  }
   if (!forceFetch && hasFailedCredentialWrite(key)) {
     return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
   }

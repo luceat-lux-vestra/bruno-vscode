@@ -2035,3 +2035,37 @@ describe('OAuth2 cancellation at adapter handoff', () => {
     }
   });
 });
+
+test.each([false, true])('uses a completed save as the manual fetch baseline (replacement fails=%s)', async (fails) => {
+  const key = { collectionUid: 'manual-baseline-' + fails, url: 'https://token.test', credentialsId: 'default' };
+  const originalAdapter = axios.defaults.adapter;
+  let cache: unknown = [];
+  let complete!: () => void;
+  const gate = new Promise<void>((resolve) => { complete = resolve; });
+  const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+  setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+  try {
+    update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+    if (fails) {
+      update.mockImplementationOnce(async (_name, value) => { cache = value; throw new Error('write rejected'); });
+    }
+    const save = persistOauth2Credentials({ ...key, credentials: { access_token: 'initial', refresh_token: 'initial-refresh' } });
+    const request = { oauth2: { accessTokenUrl: key.url, clientId: 'id' } };
+    axios.defaults.adapter = createMockAdapter({ access_token: 'replacement' }).adapter;
+    const fetch = getOAuth2TokenUsingClientCredentials({ collectionUid: key.collectionUid, request, forceFetch: true });
+    complete();
+    expect(await save).toBe(true);
+    if (fails) {
+      expect(await fetch).toMatchObject({ credentials: null, error: 'Unable to save OAuth2 credentials' });
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'initial', refresh_token: 'initial-refresh' });
+    } else {
+      expect(await fetch).toMatchObject({ credentials: { access_token: 'replacement' } });
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'replacement' });
+    }
+  } finally {
+    complete();
+    axios.defaults.adapter = originalAdapter;
+    await clearOauth2Credentials(key);
+    setExtensionContext(null);
+  }
+});

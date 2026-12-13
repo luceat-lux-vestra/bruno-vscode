@@ -69,8 +69,11 @@ const reconcileOAuth2Update = async (origin: Webview | null, update: OAuth2Crede
     await waitForCredentialPersistence(key);
   }
   const current = changed ? getStoredOauth2Credentials(key) : null;
-  // A quarantined credential is masked, not proof of revocation.
-  const credentialsRetained = !current && (hasFailedCredentialWrite(key) || update.credentialsRetained !== false);
+  // A failed replacement can mask a prior successful clear. Require a
+  // readable snapshot confirming absence before broadcasting that clear.
+  const uncertain = !current && hasFailedCredentialWrite(key) &&
+    oauth2Store.credentialUrls(collectionUid, credentialsId)?.has(url) !== false;
+  const credentialsRetained = !current && (uncertain || update.credentialsRetained !== false);
   for (const view of stateManager.collectionWebviews(collectionUid)) {
     if (view !== origin && credentialsRetained) {
       continue;
@@ -324,7 +327,7 @@ export async function applyOAuth2ToRequest(
   let result: OAuth2TokenResult | null = null;
   // The operation honors cancellation during preparation and browser auth.
   // A started token exchange owns its bounded completion and storage guards.
-  const acquire = async (start: () => Promise<OAuth2TokenResult>): Promise<OAuth2TokenResult> => {
+  const acquire = async (stored: Record<string, unknown> | null, start: () => Promise<OAuth2TokenResult>): Promise<OAuth2TokenResult> => {
     if (signal?.aborted) {
       throw new CanceledError();
     }
@@ -333,8 +336,16 @@ export async function applyOAuth2ToRequest(
       return await waitForProxyResolution(() => operation, signal);
     } catch (error) {
       if (signal?.aborted) {
-        void operation.then((settled) => publishOAuth2Update(null, settled))
-          .catch(() => { /* A cancelled exchange may reject before dispatch. */ });
+        void operation.then((settled) => publishOAuth2Update(null, settled), async () => {
+          // Expiry or invalid_grant can commit a removal before Stop
+          // interrupts the fallback. Never broadcast a stopped request's diagnostics.
+          while (stored && hasPendingCredentialWrite(key)) {
+            await waitForCredentialPersistence(key);
+          }
+          if (stored && oauth2Store.credentialUrls(collectionUid, effectiveCredentialsId)?.has(key.url) === false) {
+            await publishOAuth2Update(null, { ...key, credentials: null, credentialsRetained: false });
+          }
+        }).catch(() => console.error('Unable to reconcile OAuth2 credential state'));
       }
       throw error;
     }
@@ -366,9 +377,9 @@ export async function applyOAuth2ToRequest(
 
     // Expired or missing — delegate to grant type function (handles auto-refresh/auto-fetch)
     if (grantType === 'client_credentials') {
-      result = await acquire(() => getOAuth2TokenUsingClientCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
+      result = await acquire(stored, () => getOAuth2TokenUsingClientCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
     } else {
-      result = await acquire(() => getOAuth2TokenUsingPasswordCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
+      result = await acquire(stored, () => getOAuth2TokenUsingPasswordCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
     }
   } else if (grantType === 'authorization_code' || grantType === 'implicit') {
     const storedUrl = grantType === 'implicit' ? (oauth2.authorizationUrl || '') : url;
@@ -383,9 +394,9 @@ export async function applyOAuth2ToRequest(
     // Auto-fetch for browser flows when autoFetchToken is true
     if (autoFetchToken) {
       if (grantType === 'authorization_code') {
-        result = await acquire(() => getOAuth2TokenUsingAuthorizationCode({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
+        result = await acquire(stored, () => getOAuth2TokenUsingAuthorizationCode({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
       } else {
-        result = await acquire(() => getOAuth2TokenUsingImplicitGrant({ request: interpolatedRequest, collectionUid, signal }));
+        result = await acquire(stored, () => getOAuth2TokenUsingImplicitGrant({ request: interpolatedRequest, collectionUid, signal }));
       }
     } else if (stored) {
       // Return expired token if autoFetchToken is disabled
