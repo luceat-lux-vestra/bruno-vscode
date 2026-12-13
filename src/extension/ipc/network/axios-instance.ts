@@ -252,7 +252,8 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
   const dispatchWithDeadline = (config: InternalAxiosRequestConfig, adapter: (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>): Promise<AxiosResponse> => {
     const transportOptions = managedTransports.get(config.transport?.request);
     const budget = transportOptions?.deadline;
-    if (!transportOptions || !budget) {
+    const customAdapter = adapter !== axios.getAdapter('http');
+    if (!transportOptions || (!budget && !customAdapter)) {
       if (config.signal?.aborted) {
         throw new axios.CanceledError(undefined, config);
       }
@@ -260,7 +261,6 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       return adapter(config);
     }
     let cancel: (() => void) | undefined;
-    const customAdapter = adapter !== axios.getAdapter('http');
     const callerSignal = config.signal;
     const controller = customAdapter ? new AbortController() : undefined;
     // Axios checks the original config's signal after adapter settlement.
@@ -300,10 +300,15 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
       transportOptions.onPendingTimeout = reject;
       // Native Axios can await metadata before constructing a ClientRequest.
       // Hand the deadline to the transport only once its timer is armed.
-      remainingRequestTime(budget);
+      if (budget) {
+        remainingRequestTime(budget);
+      }
       let expired = false;
       const expire = () => {
         expired = true;
+        if (!budget) {
+          return;
+        }
         const error = requestTimeoutError(budget.timeout, budget.policy);
         reject(error);
         controller?.abort(error);
@@ -326,19 +331,21 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           return;
         }
       }
-      cancel = scheduleRequestDeadline(budget, expire);
-      if (expired || monotonicNow() >= budget.expiresAt) {
-        if (!expired) {
-          expire();
-        }
+      if (budget) {
+        cancel = scheduleRequestDeadline(budget, expire);
+        if (expired || monotonicNow() >= budget.expiresAt) {
+          if (!expired) {
+            expire();
+          }
 
-        return;
+          return;
+        }
       }
       if (!customAdapter) {
         transportOptions.onDispatch = cancel;
       }
       const rejectLateCustomResponse = (response?: AxiosResponse): boolean => {
-        if (!customAdapter || (!controller?.signal.aborted && monotonicNow() < budget.expiresAt)) {
+        if (!customAdapter || (!controller?.signal.aborted && (!budget || monotonicNow() < budget.expiresAt))) {
           return false;
         }
         if (response?.data instanceof Readable) {
@@ -618,7 +625,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         requestConfig.headers.setContentLength(length);
       }
     }
-    if ((transportOptions?.deadline || options.onAdapterDispatch) && !(ntlmConfig && requestConfig.adapter === instance.defaults.adapter)) {
+    if ((transportOptions?.deadline || (transportOptions && requestConfig.signal) || options.onAdapterDispatch) && !(ntlmConfig && requestConfig.adapter === instance.defaults.adapter)) {
       // The NTLM adapter dispatches multiple HTTP attempts internally. Its
       // individual attempts own their watchdogs instead of the outer call.
       const adapter = requestConfig.adapter;

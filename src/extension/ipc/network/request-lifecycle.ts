@@ -300,7 +300,7 @@ export const getRequestDeadlineFailure = (request: ClientRequest, observedAt?: n
 // Adapters that bypass the managed transport can still return streaming
 // responses. Keep their original budget even between headers and consumption.
 type AdapterBodyState = {
-  deadline: RequestDeadline;
+  deadline?: RequestDeadline;
   settledAt?: number;
   timeout?: AxiosError;
   silentClose?: boolean;
@@ -308,7 +308,7 @@ type AdapterBodyState = {
 };
 const adapterBodies = new WeakMap<Readable, AdapterBodyState>();
 export const trackAdapterResponseBody = (
-  stream: Readable, request: unknown, deadline: RequestDeadline, onTimeout?: (error: AxiosError) => void,
+  stream: Readable, request: unknown, deadline: RequestDeadline | undefined, onTimeout?: (error: AxiosError) => void,
   onSettled?: () => void
 ): void => {
   // A custom adapter may return its own stream after the raw HTTP body ended.
@@ -335,6 +335,9 @@ export const trackAdapterResponseBody = (
   stream.prependOnceListener('end', settle);
   stream.prependOnceListener('error', settle);
   stream.prependOnceListener('close', settle);
+  if (!deadline) {
+    return;
+  }
   cancel = scheduleRequestDeadline(deadline, () => {
     if (state.settledAt === undefined) {
       // A stream that silently closed before this callback no longer owns

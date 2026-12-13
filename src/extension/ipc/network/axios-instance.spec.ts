@@ -1155,9 +1155,9 @@ describe('axios-instance connection log', () => {
     }
   });
 
-  it.each([true, false])('settles on caller cancellation and aborts the private adapter signal (cooperative=%s)', async (cooperative) => {
+  it.each([[true, 10000], [false, 10000], [true, 0], [false, 0]] as const)('settles on caller cancellation and aborts the private adapter signal (cooperative=%s, timeout=%i)', async (cooperative, timeout) => {
     const caller = new AbortController();
-    const instance = createAxiosInstance({ timeout: 10000 });
+    const instance = createAxiosInstance({ timeout });
     let started!: () => void;
     const ready = new Promise<void>((resolve) => { started = resolve; });
     let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -1330,8 +1330,8 @@ describe('axios-instance connection log', () => {
     }
   });
 
-  it('closes an unread custom adapter response when the caller cancels', async () => {
-    const instance = createAxiosInstance({ timeout: 5000 });
+  it.each([5000, 0])('closes an unread custom adapter response when the caller cancels (timeout=%i)', async (timeout) => {
+    const instance = createAxiosInstance({ timeout });
     const controller = new AbortController();
     const stream = new PassThrough();
     try {
