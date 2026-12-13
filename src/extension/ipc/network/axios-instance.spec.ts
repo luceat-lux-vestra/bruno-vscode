@@ -3074,6 +3074,41 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
+  it.each(['resume', 'cancel', 'release'])('queues multipart measurement before opening files (%s)', async (mode) => {
+    await withFile(async (directory, file) => {
+      const form = createFormData([{ name: 'upload', type: 'file', value: [file] }], directory);
+      const controller = new AbortController();
+      const first = reserveLocalReadSlot();
+      const second = reserveLocalReadSlot();
+      const open = vi.spyOn(fs.promises, 'open');
+      try {
+        const pending = measureMultipartFiles(form, controller.signal);
+        expect(open).not.toHaveBeenCalled();
+        if (mode === 'resume') {
+          first();
+          await expect(pending).resolves.toBeGreaterThan(0);
+          expect(open).toHaveBeenCalledOnce();
+        } else {
+          const aborted = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+          if (mode === 'cancel') {
+            controller.abort();
+          } else {
+            await releaseFormData(form);
+          }
+          await aborted;
+          first();
+          expect(open).not.toHaveBeenCalled();
+        }
+      } finally {
+        controller.abort();
+        first();
+        second();
+        await releaseFormData(form);
+        open.mockRestore();
+      }
+    });
+  });
+
   it.each([false, true])('shares capacity and queues streaming reopens (cancel=%s)', async (cancel) => {
     await withFile(async (directory, file) => {
       const open = vi.spyOn(fs.promises, 'open');

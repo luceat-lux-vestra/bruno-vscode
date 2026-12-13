@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { withLocalReadSlot } from '../ipc/network/request-lifecycle';
+import { withLocalReadSlot, withUploadPreparationSlot } from '../ipc/network/request-lifecycle';
 
 export interface FileBodyEntry {
   filePath?: string | null;
@@ -41,7 +41,7 @@ export const readFileBody = async (
 
   signal?.throwIfAborted();
 
-  return withLocalReadSlot(async () => {
+  const read = async () => {
     const stats = await fs.promises.stat(resolvedPath).catch((error: NodeJS.ErrnoException): null => {
       if (error.code === 'EBUSY') {
         throw error;
@@ -58,5 +58,7 @@ export const readFileBody = async (
       data: await fs.promises.readFile(resolvedPath, { signal }),
       contentType: (entry.contentType || '').trim() || DEFAULT_FILE_BODY_CONTENT_TYPE
     };
-  });
+  };
+
+  return signal ? withUploadPreparationSlot(read, signal) : withLocalReadSlot(read);
 };

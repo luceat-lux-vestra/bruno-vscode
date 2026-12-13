@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
 import type { FileHandle } from 'fs/promises';
-import { withLocalReadSlot, withStreamingReadSlot } from './request-lifecycle';
+import { withUploadPreparationSlot, withStreamingReadSlot } from './request-lifecycle';
 import type { MultipartField } from '../../utils/form-data';
 
 interface FormDataOptions {
@@ -71,12 +71,11 @@ const filePart = (filePath: string): FilePart => {
 
       return;
     }
-    // Reopens belong to an admitted upload and may wait for native I/O.
-    // Preparation remains fail-fast. Never hold a native read reservation
-    // while waiting for descriptor capacity.
+    // Preserve stream priority for reopens. Preparation waits before
+    // reserving a descriptor and can be cancelled by either owner.
     const admit = measured && !measureOnly
       ? (work: () => Promise<void>) => withStreamingReadSlot(work, signal)
-      : withLocalReadSlot<void>;
+      : (work: () => Promise<void>) => withUploadPreparationSlot(work, signal, readController.signal);
     await admit(async () => {
       signal.throwIfAborted();
       readController.signal.throwIfAborted();

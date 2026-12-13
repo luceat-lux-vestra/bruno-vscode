@@ -60,3 +60,31 @@ describe('file body cancellation', () => {
     }
   });
 });
+
+it('queues request-owned file reads up to capacity and drops cancelled waiters', async () => {
+  const { reserveLocalReadSlot } = await import('../ipc/network/request-lifecycle');
+  const first = reserveLocalReadSlot();
+  const second = reserveLocalReadSlot();
+  const stat = vi.spyOn(fs.promises, 'stat').mockResolvedValue({ isFile: () => true } as fs.Stats);
+  const read = vi.spyOn(fs.promises, 'readFile').mockResolvedValue(Buffer.from('body'));
+  const controllers = Array.from({ length: 32 }, () => new AbortController());
+  const body = (signal: AbortSignal) => readFileBody([{ selected: true, filePath: 'body.txt' }], '.', signal);
+  const pending = Promise.allSettled(controllers.map(({ signal }) => body(signal)));
+  try {
+    await expect(body(new AbortController().signal)).rejects.toMatchObject({ code: 'EBUSY' });
+    controllers.forEach((controller) => controller.abort());
+    expect((await pending).every((result) => result.status === 'rejected')).toBe(true);
+    const waiting = body(new AbortController().signal);
+    expect(stat).not.toHaveBeenCalled();
+    first();
+    await expect(waiting).resolves.toMatchObject({ data: Buffer.from('body') });
+    expect(stat).toHaveBeenCalledOnce();
+  } finally {
+    controllers.forEach((controller) => controller.abort());
+    first();
+    second();
+    await pending;
+    stat.mockRestore();
+    read.mockRestore();
+  }
+});

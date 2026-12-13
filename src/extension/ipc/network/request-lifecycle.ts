@@ -140,13 +140,12 @@ export const waitForProxyResolution = <T>(
 
 // Limit PAC, certificate and file-body reads to half the default four libuv
 // workers. Even a cancelled read still owns its slot until native
-// I/O settles. Do not queue more work behind a stalled filesystem.
+// I/O settles. PAC and certificate discovery still fail fast on saturation.
 const MAX_PENDING_LOCAL_READS = 2;
 let pendingLocalReads = 0;
-// Only admitted streaming parts may wait for capacity; preparation remains
-// fail-fast. Bound the queue independently of the libuv reservation count.
-const MAX_WAITING_STREAM_READS = 64;
-const waitingStreamReads = new Set<() => void>();
+// Keep preparation from filling the queue needed by uploads already in flight.
+const streamingReads = { limit: 64, waiting: new Set<() => void>() };
+const uploadPreparation = { limit: 32, waiting: new Set<() => void>() };
 export const reserveLocalReadSlot = (): (() => void) => {
   if (pendingLocalReads >= MAX_PENDING_LOCAL_READS) {
     throw Object.assign(new Error('Local file reads are busy, retry the request'), { code: 'EBUSY' });
@@ -158,7 +157,8 @@ export const reserveLocalReadSlot = (): (() => void) => {
     if (!released) {
       released = true;
       pendingLocalReads--;
-      waitingStreamReads.values().next().value?.();
+      const next = streamingReads.waiting.values().next().value ?? uploadPreparation.waiting.values().next().value;
+      next?.();
     }
   };
 };
@@ -172,43 +172,55 @@ export const withLocalReadSlot = async <T>(read: () => Promise<T>): Promise<T> =
   }
 };
 
-/** Wait only for an admitted stream's next native read, never for network I/O. */
-export const withStreamingReadSlot = async <T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> => {
+/** Queue native upload work only. A released form may cancel separately from its request. */
+const withUploadSlot = async <T>(
+  read: () => Promise<T>, signal: AbortSignal, queue: typeof streamingReads, disposed?: AbortSignal
+): Promise<T> => {
   signal.throwIfAborted();
+  disposed?.throwIfAborted();
   const release = pendingLocalReads < MAX_PENDING_LOCAL_READS
     ? reserveLocalReadSlot()
     : await new Promise<() => void>((resolve, reject) => {
-        if (waitingStreamReads.size >= MAX_WAITING_STREAM_READS) {
-          reject(Object.assign(new Error('Streaming file reads are busy, retry the request'), { code: 'EBUSY' }));
+        if (queue.waiting.size >= queue.limit) {
+          reject(Object.assign(new Error('Upload file reads are busy, retry the request'), { code: 'EBUSY' }));
 
           return;
         }
         const cleanup = () => {
-          waitingStreamReads.delete(admit);
+          queue.waiting.delete(admit);
+          disposed?.removeEventListener('abort', abort);
           signal.removeEventListener('abort', abort);
         };
         const abort = () => {
           cleanup();
-          reject(signal.reason);
+          reject(signal.aborted ? signal.reason : disposed?.reason);
         };
         const admit = () => {
           cleanup();
           resolve(reserveLocalReadSlot());
         };
-        waitingStreamReads.add(admit);
+        queue.waiting.add(admit);
+        disposed?.addEventListener('abort', abort, { once: true });
         signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) {
+        if (signal.aborted || disposed?.aborted) {
           abort();
         }
       });
   try {
     signal.throwIfAborted();
+    disposed?.throwIfAborted();
 
     return await read();
   } finally {
     release();
   }
 };
+
+export const withStreamingReadSlot = <T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> =>
+  withUploadSlot(read, signal, streamingReads);
+
+export const withUploadPreparationSlot = <T>(read: () => Promise<T>, signal: AbortSignal, disposed?: AbortSignal): Promise<T> =>
+  withUploadSlot(read, signal, uploadPreparation, disposed);
 
 // File and certificate reads belong to a single preparation step. Stop
 // their I/O when the caller's deadline or cancellation ends the wait.
