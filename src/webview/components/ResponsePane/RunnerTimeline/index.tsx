@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import TimelineItem from '../Timeline/TimelineItem';
+import { oauth2DebugCalls } from '../Timeline/buildEntries';
 
 const RunnerTimeline = ({
   request = {},
@@ -11,14 +12,7 @@ const RunnerTimeline = ({
     () =>
       (collection?.timeline || [])
         .filter((event: any) => event.type === 'oauth2' && event.itemUid === item.uid)
-        .flatMap((event: any) => {
-          const calls = event.data?.debugInfo || [];
-          if (calls.length) return calls;
-          return event.data?.error ? [{
-            request: { url: event.data.url || '' },
-            response: { status: '-', statusText: event.data.error }
-          }] : [];
-        }),
+        .flatMap((event: any) => oauth2DebugCalls(event.data)),
     [collection?.timeline, item.uid]
   );
 

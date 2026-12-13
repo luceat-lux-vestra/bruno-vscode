@@ -1593,6 +1593,49 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
+  test.each([true, false])('keeps a rotated refresh only when explicit clear fails (clear succeeds=%s)', async (succeeds) => {
+    const key = { collectionUid: 'refresh-clear-outcome-' + succeeds, url: 'https://token.test', credentialsId: 'default' };
+    const originalAdapter = axios.defaults.adapter;
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    try {
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'old', refresh_token: 'old-refresh' } })).toBe(true);
+      axios.defaults.adapter = async (config) => {
+        started();
+        await gate;
+        return createMockAdapter({ access_token: 'rotated', refresh_token: 'new-refresh' }).adapter(config);
+      };
+      const refresh = refreshOauth2Token({
+        collectionUid: key.collectionUid, requestCopy: { oauth2: { accessTokenUrl: key.url, clientId: 'id' } }
+      });
+      await ready;
+      if (!succeeds) {
+        update.mockImplementationOnce(async (_name, value) => { cache = value; throw new Error('clear rejected'); });
+      }
+      const clearing = clearOauth2Credentials(key);
+      release();
+      expect(await clearing).toBe(succeeds);
+      const result = await refresh;
+      if (succeeds) {
+        expect(result).toMatchObject({ credentials: null, superseded: true });
+        expect(getStoredOauth2Credentials(key)).toBeNull();
+      } else {
+        expect(result.credentials).toMatchObject({ access_token: 'rotated', refresh_token: 'new-refresh' });
+        expect(getStoredOauth2Credentials(key)).toMatchObject({ refresh_token: 'new-refresh' });
+      }
+    } finally {
+      release();
+      await clearOauth2Credentials(key);
+      axios.defaults.adapter = originalAdapter;
+      setExtensionContext(null);
+    }
+  });
+
   test('preserves a rotated refresh when a concurrent manual write fails encryption', async () => {
     const key = { collectionUid: 'encryption-failure', url: 'https://token.test', credentialsId: 'default' };
     const originalAdapter = axios.defaults.adapter;

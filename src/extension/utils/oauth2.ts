@@ -166,7 +166,9 @@ const supersedeGrants = (
       continue;
     }
     if (!write) {
-      grant.cleared = true;
+      // An already dispatched refresh may have rotated the provider's token.
+      // Defer its clear decision until the explicit deletion is acknowledged.
+      if (!grant.refresh) grant.cleared = true;
     } else {
       grant.replaced = true;
       // The peer may still be resolving TLS settings. Retain the candidate
@@ -230,7 +232,8 @@ export const persistOauth2Credentials = async ({ collectionUid, url, credentials
   return persisted;
 };
 
-const clearCredentialWrite = async (scope: Omit<ClearScope, 'completion'>, expected?: Record<string, unknown> | null): Promise<boolean> => {
+const clearCredentialWrite = async (scope: Omit<ClearScope, 'completion'>, expected?: Record<string, unknown> | null,
+  onSettled?: (cleared: boolean) => void): Promise<boolean> => {
   const { collectionUid, url, credentialsId } = scope;
   const completion = Promise.resolve(oauth2Store.clearCredentialsForCollection(
     expected === undefined ? scope : { ...scope, expected })).then(Boolean, () => false);
@@ -270,6 +273,7 @@ const clearCredentialWrite = async (scope: Omit<ClearScope, 'completion'>, expec
         credentialWrites.delete(id);
       }
     }
+    onSettled?.(cleared);
     return cleared;
   } finally {
     activeClears.delete(clear);
@@ -286,8 +290,18 @@ const automaticClearFailure = (key: CredentialKey, expected: Record<string, unkn
 };
 
 export const clearOauth2Credentials = (scope: Omit<ClearScope, 'completion'>): Promise<boolean> => {
+  const refreshing = [...pendingGrants].filter((grant) => grant.refresh && matchesClear(scope, grant));
   supersedeGrants(scope.collectionUid, scope.url, scope.credentialsId);
-  return clearCredentialWrite(scope);
+  return clearCredentialWrite(scope, undefined, (cleared) => {
+    for (const grant of refreshing) {
+      // A confirmed clear wins, even if a different token arrives later.
+      // A failed clear must not resurrect an absent grant, but an unchanged
+      // acknowledged grant can still accept its own rotated refresh response.
+      if (cleared || !oauth2Store.getCredentialsForCollection(grant)) {
+        grant.cleared = true;
+      }
+    }
+  });
 };
 
 export const getStoredOauth2Credentials = ({ collectionUid, url, credentialsId }: {
@@ -1134,8 +1148,8 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     const credentials = getStoredOauth2Credentials(key);
     if (!credentials?.refresh_token) {
       const cleared = await clearCredentialWrite(key, credentials);
-      return { ...key, credentials: null, credentialsRetained: !cleared,
-        ...(!cleared && { error: CREDENTIAL_STORAGE_ERROR }) };
+      if (!cleared) return automaticClearFailure(key, credentials);
+      return { ...key, credentials: null, credentialsRetained: false };
     }
 
     const requestConfig = buildBaseRequestConfig(oAuth.refreshTokenUrl || url);
@@ -1218,6 +1232,10 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     // same grant so the next expiry can use it again.
     const refreshed = { ...newCredentials, refresh_token: newCredentials.refresh_token || credentials.refresh_token };
     const saved = await persistOauth2Credentials({ ...key, credentials: refreshed }, refresh, undefined, pending);
+    // Clear may have started while the rotated token was being persisted.
+    while (hasPendingCredentialWrite(key)) {
+      await waitForCredentialPersistence(key, pending.signal);
+    }
     if (pending.cleared || pending.replaced) {
       await waitForCredentialPersistence(key, pending.signal);
       return { ...supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key))), superseded: true };

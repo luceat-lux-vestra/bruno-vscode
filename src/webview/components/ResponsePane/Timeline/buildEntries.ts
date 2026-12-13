@@ -49,13 +49,13 @@ const isVisibleEntry = (entry: TimelineDisplayEntry, itemUid: string, authSource
   return false;
 };
 
-/** Token calls are placed just before the request they authorized, in the order they were made. */
-const expandOauthEntry = (entry: TimelineDisplayEntry, paired?: number): TimelineDisplayEntry[] => {
-  const debugInfo = (entry.data?.debugInfo || []) as OAuth2DebugCall[];
-  const error = typeof entry.data?.error === 'string' ? entry.data.error : undefined;
+/** Both timelines must retain grant errors alongside HTTP exchange details. */
+export const oauth2DebugCalls = (data: TimelineEntry['data']): OAuth2DebugCall[] => {
+  const debugInfo = (data?.debugInfo || []) as OAuth2DebugCall[];
+  const error = typeof data?.error === 'string' ? data.error : undefined;
   // A validation failure has no network exchange, but still needs an OAuth row.
   const calls = debugInfo.length ? [...debugInfo] : error ? [{
-    request: { url: entry.data?.url || '' }, response: { status: '-' }
+    request: { url: data?.url || '' }, response: { status: '-' }
   }] : [];
   if (calls.length === 0) {
     return [];
@@ -69,6 +69,12 @@ const expandOauthEntry = (entry: TimelineDisplayEntry, paired?: number): Timelin
       statusText: statusText && statusText !== error ? statusText + ': ' + error : error
     } };
   }
+  return calls;
+};
+
+/** Token calls are placed just before the request they authorized, in the order they were made. */
+const expandOauthEntry = (entry: TimelineDisplayEntry, paired?: number): TimelineDisplayEntry[] => {
+  const calls = oauth2DebugCalls(entry.data);
   const n = calls.length;
   const mainAnchor = paired != null ? paired : entry.timestamp + n;
 
