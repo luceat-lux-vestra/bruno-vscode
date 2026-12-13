@@ -35,7 +35,8 @@ export const toSystemProxyDisplay = (config: SystemProxyConfig): SystemProxyEnvV
   const bypass = displayBypass(config);
   const entries = config.windowsBypass === 'wininet' ? bypass?.split(/[,;\s]+/) : undefined;
   const exclusions = entries?.filter((entry) => entry.toLowerCase() !== '<-loopback>');
-  const override = exclusions?.length !== entries?.length;
+  const override = config.windowsBypass === 'wininet' &&
+    Boolean(config.no_proxy?.split(/[,;\s]+/).some((entry) => entry.toLowerCase() === '<-loopback>'));
 
   return {
     http_proxy: displayEndpoint(config.http_proxy),

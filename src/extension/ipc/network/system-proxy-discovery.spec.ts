@@ -278,17 +278,22 @@ describe('confirmed PAC removal', () => {
   });
 
   it.each([true, false])('rejects a changed WinHTTP route after environment reads (configured=%s)', async (configured) => {
-    let dumps = 0;
-    const result = await discoverWindowsProxy(async (command, args) => {
-      if (command === 'netsh') {
-        return ++dumps === 1 ? 'reset proxy' : 'set proxy proxy-server="new.test:8080"';
-      }
-
-      return configured && args[1].endsWith('Environment') ? '    HTTP_PROXY    REG_SZ    stale.test:8888' : header;
-    });
-    expect(result).toMatchObject({ discoveryError: true, winHttpVerified: false, winInetVerified: true });
-    expect(result).not.toHaveProperty('confirmedNoProxy');
-    expect(result.http_proxy).not.toBe('http://stale.test:8888');
+    clearProxyEnvironment();
+    try {
+      let dumps = 0;
+      const result = await discoverWindowsProxy(async (command, args) => {
+        if (command === 'netsh') {
+          return ++dumps === 1 ? 'reset proxy' : 'set proxy proxy-server="new.test:8080"';
+        }
+  
+        return configured && args[1].endsWith('Environment') ? '    HTTP_PROXY    REG_SZ    stale.test:8888' : header;
+      });
+      expect(result).toMatchObject({ discoveryError: true, winHttpVerified: false, winInetVerified: true });
+      expect(result).not.toHaveProperty('confirmedNoProxy');
+      expect(result.http_proxy).not.toBe('http://stale.test:8888');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('rejects WinHTTP if the WinINet PAC reappears during the fallback lookup', async () => {

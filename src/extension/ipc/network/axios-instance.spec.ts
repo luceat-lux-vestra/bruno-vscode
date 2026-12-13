@@ -503,7 +503,7 @@ describe('axios-instance connection log', () => {
       connections.add(socket);
       socket.once('close', () => connections.delete(socket));
     });
-    const instance = createAxiosInstance({ proxyMode: 'off' });
+    const instance = createAxiosInstance({ proxyMode: 'off', timeout: 2000 });
     const defaultAgent = instance.defaults.httpsAgent as https.Agent;
     const destroy = vi.spyOn(http.Agent.prototype, 'destroy');
     try {
@@ -512,9 +512,7 @@ describe('axios-instance connection log', () => {
       const origin = 'http://127.0.0.1:' + (local.address() as { port: number }).port;
       const response = await instance.get(origin + '/redirect');
       const agent = response.config.httpAgent as http.Agent;
-      const chunks: Buffer[] = [];
-      for await (const chunk of response.data as Readable) chunks.push(Buffer.from(chunk));
-      expect(Buffer.concat(chunks).toString()).toBe('body');
+      expect((await readResponseBody(response.data, response.request)).toString()).toBe('body');
       expect(destroy.mock.contexts).not.toContain(agent);
       expect(destroy.mock.contexts).not.toContain(defaultAgent);
       instance.dispose();
@@ -569,7 +567,7 @@ describe('axios-instance connection log', () => {
       connections.add(socket);
       socket.once('close', () => connections.delete(socket));
     });
-    const instance = createAxiosInstance({ proxyMode: 'off' });
+    const instance = createAxiosInstance({ proxyMode: 'off', timeout: 2000 });
     const destroy = vi.spyOn(http.Agent.prototype, 'destroy');
     try {
       local.listen(0, '127.0.0.1');
@@ -583,9 +581,7 @@ describe('axios-instance connection log', () => {
         ? await pending.catch((error: AxiosError) => error.response!)
         : await pending;
       expect(response.status).toBe(status);
-      const chunks: Buffer[] = [];
-      for await (const chunk of response.data as Readable) chunks.push(Buffer.from(chunk));
-      expect(Buffer.concat(chunks).toString()).toBe('body');
+      expect((await readResponseBody(response.data, response.request)).toString()).toBe('body');
       await waitForResponseUpload(response.request, undefined);
       const agent = response.config.httpAgent as http.Agent;
       expect(destroy.mock.contexts).not.toContain(agent);

@@ -344,7 +344,7 @@ const resolvePacProxy = async (
       activePacWorkers += 1;
       worker.once('exit', () => { activePacWorkers -= 1; });
       worker.once('message', (message: PacWorkerResult) => {
-        if (message.kind === 'resolution-failed' && message.code === 'EAI_AGAIN') {
+        if (message.kind !== 'directive' && message.code === 'EAI_AGAIN') {
           reject(Object.assign(new Error('Temporary PAC DNS failure, retry the request'), { code: message.code }));
 
           return;

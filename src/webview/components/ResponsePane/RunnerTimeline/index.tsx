@@ -11,7 +11,14 @@ const RunnerTimeline = ({
     () =>
       (collection?.timeline || [])
         .filter((event: any) => event.type === 'oauth2' && event.itemUid === item.uid)
-        .flatMap((event: any) => event.data?.debugInfo || []),
+        .flatMap((event: any) => {
+          const calls = event.data?.debugInfo || [];
+          if (calls.length) return calls;
+          return event.data?.error ? [{
+            request: { url: event.data.url || '' },
+            response: { status: '-', statusText: event.data.error }
+          }] : [];
+        }),
     [collection?.timeline, item.uid]
   );
 

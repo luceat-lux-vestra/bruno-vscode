@@ -31,11 +31,11 @@ const evaluationGate = vi.hoisted(() => ({ url: '', buffer: undefined as SharedA
 const terminationGate = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined, started: false }));
 const startupFailure = vi.hoisted(() => ({ code: '' }));
 const beforeTerminationGate = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined, started: false }));
-const boundedAssertion = async (assertion: PromiseLike<unknown>): Promise<void> => {
+const boundedAssertion = async (assertion: PromiseLike<unknown>, message = 'Cancellation did not settle before termination gate release'): Promise<void> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([assertion, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('Cancellation did not settle before termination gate release')), 1000);
+      timer = setTimeout(() => reject(new Error(message)), 1000);
     })]);
   } finally {
     clearTimeout(timer);
@@ -819,11 +819,11 @@ describe('proxy routing using the shared requests package', () => {
         tunnel.emit('secureConnect');
       }
       if (outcome === 'ready') {
-        await expect(pending).resolves.toBe(tunnel);
+        await boundedAssertion(expect(pending).resolves.toBe(tunnel), 'SOCKS TLS ready fixture did not settle');
         request.emit('socket', tunnel);
       } else {
         const error = outcome === 'cancelled' ? { name: 'AbortError' } : { code: outcome === 'expired' ? 'ECONNABORTED' : 'ECONNRESET' };
-        await expect(pending).rejects.toMatchObject(error);
+        await boundedAssertion(expect(pending).rejects.toMatchObject(error), 'SOCKS TLS failure fixture did not settle');
         expect(socket.destroyed).toBe(true);
         expect(tunnel.destroyed).toBe(true);
       }

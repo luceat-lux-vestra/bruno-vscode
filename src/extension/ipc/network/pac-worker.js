@@ -74,7 +74,7 @@ async function resolve() {
     // Emscripten wraps WASM loader failures (including descriptor
     // exhaustion) in RuntimeError, dropping the OS code. An unavailable
     // engine says nothing about the cached script or the selected route.
-    parentPort.postMessage({ kind: 'initialization-failed', code: failureCode(error) });
+    parentPort.postMessage({ kind: 'initialization-failed', code: resourceCode || failureCode(error) });
 
     return;
   }

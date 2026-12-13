@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ExtensionContext, Webview } from 'vscode';
+import path from 'node:path';
 import { setExtensionContext } from '../../store/oauth2';
 import { stateManager } from '../../webview/state-manager';
 import { OAuth2AuthorizationError, oauth2Store } from '../../utils/oauth2';
@@ -185,7 +186,7 @@ it('does not publish a rejected clear when its previous snapshot is restored', a
 });
 
 const requestItem = (uid: string) => ({
-  uid, type: 'http-request', name: uid, pathname: '/collection/' + uid + '.bru',
+  uid, type: 'http-request', name: uid, pathname: path.join('/collection', uid + '.bru'),
   request: { url: 'http://127.0.0.1:1', method: 'GET', auth: { mode: 'oauth2', oauth2: { grantType: 'authorization_code' } } }
 });
 

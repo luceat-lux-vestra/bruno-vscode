@@ -79,6 +79,7 @@ const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]
         } else {
           state.snapshot = observed;
           state.rejected = undefined;
+          if (local && !isDeepStrictEqual(observed, previous)) return 'superseded';
         }
         return false;
       } finally {

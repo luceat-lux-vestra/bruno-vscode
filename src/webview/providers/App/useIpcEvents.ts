@@ -486,7 +486,7 @@ const useIpcEvents = () => {
         url: credData.url || '',
         credentialsId: credData.credentialsId || 'credentials',
         credentials: credData.credentials ?? null,
-        credentialsRetained: credData.credentialsRetained ?? (Boolean(credData.error) && !credData.credentials),
+        credentialsRetained: credData.credentialsRetained ?? (credData.credentials === undefined || (Boolean(credData.error) && !credData.credentials)),
         error: credData.error,
         debugInfo: credData.debugInfo
       };
