@@ -570,11 +570,11 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     }
 
     const transportOptions = managedTransports.get(requestConfig.transport?.request);
-    if (requestConfig.data instanceof FormData && !requestConfig.headers.hasContentLength()) {
+    if (requestConfig.data instanceof FormData) {
       const length = await waitForRequestRead(
         (signal) => measureMultipartFiles(requestConfig.data, signal), requestConfig.signal, deadline
       );
-      if (length !== undefined) {
+      if (length !== undefined && !requestConfig.headers.hasContentLength()) {
         requestConfig.headers.setContentLength(length);
       }
     }

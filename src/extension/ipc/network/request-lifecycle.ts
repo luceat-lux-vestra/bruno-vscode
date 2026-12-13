@@ -369,13 +369,17 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   // Observe actual termination in that case, not the iterator's early return.
   const prematureClose = () => Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
   // emitClose:false suppresses the only notification for a silent destroy.
-  // Untimed reads have no deadline to break a pending async iterator. Only
-  // watch streams that opt out of close, and leave ordinary EOF alone.
+  // Watch only streams that opt out of close, including bounded reads.
+  // Preserve the deadline while asynchronous destruction is still pending.
   let checkClosed: ReturnType<typeof setInterval> | undefined;
   const state = (stream as Readable & { _readableState?: { emitClose?: boolean } })._readableState;
-  if (!deadline && !stream.destroyed && state?.emitClose === false) {
+  if (state?.emitClose === false && (!stream.destroyed || deadline) && !stream.closed) {
     checkClosed = setInterval(() => {
       if (stream.closed && !stream.readableEnded) {
+        onDecodedSettlement();
+        if (adapterBody) {
+          adapterBody.settledAt ??= decodedAt;
+        }
         rejectRead(stream.errored ?? prematureClose());
       }
     }, 50);

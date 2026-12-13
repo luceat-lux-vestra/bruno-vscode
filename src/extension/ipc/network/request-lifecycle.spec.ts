@@ -327,8 +327,9 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
-  it.each([false, true])('rejects a destroyed body with suppressed close (bounded=%s)', async (bounded) => {
-    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  it.each(['untimed', 'closed', 'pending'] as const)('rejects a destroyed body with suppressed close (%s)', async (mode) => {
+    const bounded = mode !== 'untimed';
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     let releaseDestroy: (() => void) | undefined;
     const stream = new PassThrough({ emitClose: false, destroy(_error, callback) {
       releaseDestroy = () => callback(null);
@@ -342,13 +343,15 @@ describe('waitForOutgoingRequest', () => {
         () => { throw new Error('Unexpected success'); },
         (error: unknown) => { settled = true; return error; }
       );
-      releaseDestroy?.();
-      releaseDestroy = undefined;
-      await vi.advanceTimersByTimeAsync(bounded ? 100 : 0);
-      expect(stream.closed).toBe(true);
+      if (mode !== 'pending') {
+        releaseDestroy?.();
+        releaseDestroy = undefined;
+      }
+      await vi.advanceTimersByTimeAsync(mode === 'pending' ? 100 : bounded ? 50 : 0);
+      expect(stream.closed).toBe(mode !== 'pending');
       expect(settled).toBe(true);
       await expect(result).resolves.toMatchObject({
-        code: bounded ? AxiosError.ECONNABORTED : 'ERR_STREAM_PREMATURE_CLOSE'
+        code: mode === 'pending' ? AxiosError.ECONNABORTED : 'ERR_STREAM_PREMATURE_CLOSE'
       });
     } finally {
       releaseDestroy?.();

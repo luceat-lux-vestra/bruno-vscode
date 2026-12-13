@@ -2638,6 +2638,31 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
+  it('prepares owned file parts before dispatch even with explicit Content-Length', async () => {
+    await withFile(async (directory, file) => {
+      const open = vi.spyOn(fs.promises, 'open');
+      const form = createFormData([{ name: 'upload', type: 'file', value: [file] }], directory);
+      const instance = createAxiosInstance({ proxyMode: 'off' });
+      try {
+        const adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+          expect(open).toHaveBeenCalledOnce();
+          expect(String(config.headers.getContentLength())).toBe('1234');
+
+          return createStubAdapter([{ status: 200 }])(config);
+        });
+        await instance.request({
+          url: 'http://example.test/upload', method: 'post', data: form,
+          headers: { ...form.getHeaders(), 'Content-Length': '1234' }, adapter
+        });
+        expect(adapter).toHaveBeenCalledOnce();
+      } finally {
+        instance.dispose();
+        await releaseFormData(form);
+        open.mockRestore();
+      }
+    });
+  });
+
   it('closes earlier file parts if multipart construction fails', async () => {
     await withFile(async (directory, file) => {
       const open = vi.spyOn(fs.promises, 'open');

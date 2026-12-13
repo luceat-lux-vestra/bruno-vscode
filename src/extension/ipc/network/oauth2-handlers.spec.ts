@@ -150,7 +150,12 @@ it('keeps failed folder-run refresh and browser diagnostics on the initiating vi
       ...key, itemUid: item.uid, debugInfo: diagnostics, error: 'Authorization was cancelled by user'
     })]
   }));
-  expect(peer.postMessage.mock.calls[0][0].args[0]).not.toHaveProperty('debugInfo');
+  const updates = peer.postMessage.mock.calls.map(([message]) => message).filter((message) => message.channel === 'main:credentials-update');
+  expect(updates).toHaveLength(1);
+  const [payload] = updates[0].args;
+  expect(payload).toMatchObject({ ...key, itemUid: item.uid, credentials: null, credentialsRetained: false });
+  expect(payload).not.toHaveProperty('error');
+  expect(payload).not.toHaveProperty('debugInfo');
 });
 
 it('reconciles a rejected write when Memento already applied the deletion', async () => {

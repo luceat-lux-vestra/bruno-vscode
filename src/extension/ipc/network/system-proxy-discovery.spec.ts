@@ -145,7 +145,7 @@ describe('Windows bypass provenance', () => {
       expect(await discover('reset proxy')).not.toHaveProperty('discoveryError');
       const fallback = await discoverWindowsProxy(async (command, args) =>
         command === 'netsh' ? undefined : args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080' : header);
-      expect(fallback).toMatchObject({ http_proxy: 'http://proxy:8080', discoveryError: true });
+      expect(fallback).toMatchObject({ http_proxy: 'http://proxy:8080', discoveryError: true, winHttpVerified: false });
     } finally {
       vi.unstubAllEnvs();
     }
