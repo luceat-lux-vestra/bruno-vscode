@@ -526,7 +526,8 @@ const systemdAssignments = (input: string): string[] => {
 };
 
 // Match the pinned resolver's environment-file and systemd precedence.
-export const parseLinuxFallback = (content: string): SystemProxyConfig | null => {
+type LinuxProxyFile = { content: string; kind: 'environment' | 'systemd' | 'auto' };
+const parseLinuxProxyFiles = (files: LinuxProxyFile[]): SystemProxyConfig | null => {
   const variables: Record<string, string> = {};
   const assign = (key: string, value: string) => {
     const name = key.toLowerCase();
@@ -534,35 +535,46 @@ export const parseLinuxFallback = (content: string): SystemProxyConfig | null =>
       variables[name] = value.trim().replace(/^["']|["']$/g, '');
     }
   };
-  const continued: string[] = [];
-  // Flush a pending continuation at EOF, even after trailing comments.
-  for (const physical of (content + '\n').split(/\r?\n/)) {
-    if (/^\s*[#;]/.test(physical)) {
-      continue;
-    }
-    if (physical.endsWith('\\')) {
-      continued.push(physical.slice(0, -1), ' ');
-      continue;
-    }
-    const line = continued.length ? continued.join('') + physical : physical;
-    continued.length = 0;
-    const directive = line.trim().match(/^(?:Default)?Environment\s*=\s*(.*)$/i);
-    if (directive) {
-      if (!directive[1]) {
-        for (const key of Object.keys(variables)) {
-          delete variables[key];
-        }
+  for (const { content, kind } of files) {
+    let section = '';
+    const continued: string[] = [];
+    // Each file owns its section and continuation state. Only assignments
+    // are shared across systemd drop-ins, in lexical order.
+    for (const physical of (content + '\n').split(/\r?\n/)) {
+      if (/^\s*[#;]/.test(physical)) {
+        continue;
       }
-      for (const item of systemdAssignments(directive[1])) {
-        const separator = item.indexOf('=');
-        if (separator > 0) {
-          assign(item.slice(0, separator), item.slice(separator + 1));
-        }
+      if (physical.endsWith('\\')) {
+        continued.push(physical.slice(0, -1), ' ');
+        continue;
       }
-    } else {
-      const match = line.trim().match(/^(?:export\s+)?([A-Z_]+)\s*=\s*(.+)$/i);
-      if (match) {
-        assign(match[1], match[2]);
+      const line = continued.length ? continued.join('') + physical : physical;
+      continued.length = 0;
+      const heading = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+      if (heading && kind !== 'environment') {
+        section = heading[1];
+        continue;
+      }
+      const directive = kind !== 'environment' && (section === 'Manager' || (kind === 'auto' && !section))
+        ? line.trim().match(kind === 'systemd' ? /^DefaultEnvironment\s*=\s*(.*)$/ : /^(?:Default)?Environment\s*=\s*(.*)$/i)
+        : null;
+      if (directive) {
+        if (!directive[1]) {
+          for (const key of Object.keys(variables)) {
+            delete variables[key];
+          }
+        }
+        for (const item of systemdAssignments(directive[1])) {
+          const separator = item.indexOf('=');
+          if (separator > 0) {
+            assign(item.slice(0, separator), item.slice(separator + 1));
+          }
+        }
+      } else if (kind === 'environment' || (kind === 'auto' && !section)) {
+        const match = line.trim().match(/^(?:export\s+)?([A-Z_]+)\s*=\s*(.*)$/i);
+        if (match) {
+          assign(match[1], match[2]);
+        }
       }
     }
   }
@@ -572,6 +584,10 @@ export const parseLinuxFallback = (content: string): SystemProxyConfig | null =>
   return http_proxy || https_proxy ? { source: 'linux-system', http_proxy, https_proxy,
     no_proxy: normalizeBypass(variables.no_proxy) } : null;
 };
+
+// Retain the standalone parser for callers exercising either syntax.
+export const parseLinuxFallback = (content: string): SystemProxyConfig | null =>
+  parseLinuxProxyFiles([{ content, kind: 'auto' }]);
 
 // Opening a FIFO can block before an AbortSignal reaches readFile. Verify
 // and read the same non-blocking descriptor, keeping the reservation until
@@ -618,7 +634,7 @@ export const readLinuxFallback = (root = '/etc'): Promise<SystemProxyConfig | nu
         return '';
       }
     };
-    const environment = parseLinuxFallback(await readOptional(join(root, 'environment')));
+    const environment = parseLinuxProxyFiles([{ content: await readOptional(join(root, 'environment')), kind: 'environment' }]);
     if (environment) {
       return environment;
     }
@@ -633,13 +649,12 @@ export const readLinuxFallback = (root = '/etc'): Promise<SystemProxyConfig | nu
       }
       return null;
     }
-    const content: string[] = [];
+    const content: LinuxProxyFile[] = [];
     for (const file of files.filter((name) => name.endsWith('.conf')).sort()) {
-      content.push(await readOptional(join(directory, file)));
+      content.push({ content: await readOptional(join(directory, file)), kind: 'systemd' });
     }
 
-    // No continuation may consume the first directive of the next file.
-    return parseLinuxFallback(content.join('\n\n'));
+    return parseLinuxProxyFiles(content);
   }), undefined, createRequestDeadline(5000));
 
 const linuxEnvironment = () => {

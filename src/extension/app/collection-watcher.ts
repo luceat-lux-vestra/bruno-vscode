@@ -281,6 +281,7 @@ const unlinkEnvironmentFile = async (pathname: string, collectionUid: string): P
  */
 class CollectionWatcher {
   private watchers: Map<string, vscode.Disposable[]> = new Map();
+  private watcherFormats = new Map<string, ReturnType<typeof getCollectionFormat>>();
   private loadingStates: Map<string, LoadingState> = new Map();
   private pathToCollectionUid: Map<string, string> = new Map();
   // Tracks collections we've already performed a full tree scan for.
@@ -752,18 +753,9 @@ class CollectionWatcher {
       return;
     }
 
-    if (this.watchers.has(watchPath)) {
-      const existingWatchers = this.watchers.get(watchPath)!;
-      existingWatchers.forEach(w => w.dispose());
-    }
-
+    this.setupWatchersOnly(watchPath, collectionUid);
     this.initializeLoadingState(collectionUid);
     this.startCollectionDiscovery(collectionUid);
-
-    const watchers = this.createWatchers(watchPath, collectionUid);
-
-    this.watchers.set(watchPath, watchers);
-    this.pathToCollectionUid.set(watchPath, collectionUid);
 
     // Initial scan of collection
     this.performInitialScan(watchPath, collectionUid);
@@ -1485,16 +1477,20 @@ class CollectionWatcher {
     watchPath: string,
     collectionUid: string
   ): void {
-    if (this.watchers.has(watchPath)) {
-      const existingWatchers = this.watchers.get(watchPath)!;
-      existingWatchers.forEach(w => w.dispose());
+    const format = getCollectionFormat(watchPath);
+    const existing = this.watchers.get(watchPath);
+    if (existing && this.pathToCollectionUid.get(watchPath) === collectionUid && this.watcherFormats.get(watchPath) === format) {
+      // Opening another request must not invalidate in-flight refreshes.
+      return;
     }
-
-    this.watchers.set(watchPath, this.createWatchers(watchPath, collectionUid));
+    const next = this.createWatchers(watchPath, collectionUid, format);
+    existing?.forEach(w => w.dispose());
+    this.watchers.set(watchPath, next);
+    this.watcherFormats.set(watchPath, format);
+    this.pathToCollectionUid.set(watchPath, collectionUid);
   }
 
-  private createWatchers(watchPath: string, collectionUid: string): vscode.Disposable[] {
-    const format = getCollectionFormat(watchPath);
+  private createWatchers(watchPath: string, collectionUid: string, format: ReturnType<typeof getCollectionFormat>): vscode.Disposable[] {
     const envExt = format === 'yml' ? 'yml' : 'bru';
 
     const requestWatcher = vscode.workspace.createFileSystemWatcher(
@@ -1670,9 +1666,11 @@ class CollectionWatcher {
       const watchers = this.watchers.get(effectivePath)!;
       watchers.forEach(w => w.dispose());
       this.watchers.delete(effectivePath);
+      this.watcherFormats.delete(effectivePath);
     }
 
     // Clean up all possible key formats
+    this.pathToCollectionUid.delete(effectivePath);
     this.pathToCollectionUid.delete(nativePath);
     this.pathToCollectionUid.delete(posixPath);
     this.scannedCollections.delete(nativePath);
@@ -1702,6 +1700,7 @@ class CollectionWatcher {
       const watchers = this.watchers.get(oldPath)!;
       watchers.forEach(w => w.dispose());
       this.watchers.delete(oldPath);
+      this.watcherFormats.delete(oldPath);
     }
     this.pathToCollectionUid.delete(oldPath);
     this.scannedCollections.delete(oldPath);
@@ -1724,6 +1723,7 @@ class CollectionWatcher {
       watchers.forEach(w => w.dispose());
     }
     this.watchers.clear();
+    this.watcherFormats.clear();
     this.loadingStates.clear();
     this.pathToCollectionUid.clear();
     this.scannedCollections.clear();

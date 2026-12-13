@@ -510,11 +510,28 @@ describe('confirmed PAC removal', () => {
     try {
       const directory = join(root, 'systemd/system.conf.d');
       await mkdir(directory, { recursive: true });
-      await writeFile(join(directory, '10-http.conf'), first);
-      await writeFile(join(directory, '20-https.conf'), 'DefaultEnvironment=HTTPS_PROXY=secure:3128\\');
+      await writeFile(join(directory, '10-http.conf'), '[Manager]\n' + first);
+      await writeFile(join(directory, '20-https.conf'), '[Manager]\nDefaultEnvironment=HTTPS_PROXY=secure:3128\\');
       await expect(readLinuxFallback(root)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', https_proxy: 'http://secure:3128'
       });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('applies only Manager directives in each drop-in and retains ordered reset semantics', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'bruno-systemd-section-'));
+    try {
+      const directory = join(root, 'systemd/system.conf.d');
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, '10-http.conf'), '[Manager]\nDefaultEnvironment=HTTP_PROXY=good.test:8080\n[Other]\nDefaultEnvironment=HTTP_PROXY=wrong.test:8080');
+      await writeFile(join(directory, '20-https.conf'), 'DefaultEnvironment=HTTP_PROXY=unscoped.test:8080\n[Manager]\nDefaultEnvironment=HTTPS_PROXY=secure.test:3128');
+      await expect(readLinuxFallback(root)).resolves.toMatchObject({ http_proxy: 'http://good.test:8080', https_proxy: 'http://secure.test:3128' });
+      await writeFile(join(directory, '30-reset.conf'), '[Manager]\nDefaultEnvironment=\nDefaultEnvironment=ALL_PROXY=final.test:3128');
+      await expect(readLinuxFallback(root)).resolves.toMatchObject({ http_proxy: 'http://final.test:3128', https_proxy: 'http://final.test:3128' });
+      await writeFile(join(root, 'environment'), 'DefaultEnvironment=HTTP_PROXY=invalid.test:8080\nHTTP_PROXY=env.test:8080');
+      await expect(readLinuxFallback(root)).resolves.toMatchObject({ http_proxy: 'http://env.test:8080' });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -841,7 +858,7 @@ describe('confirmed PAC removal', () => {
       const directory = join(root, 'systemd/system.conf.d');
       await mkdir(directory, { recursive: true });
       childProcess.execFileSync('mkfifo', [join(directory, '10-pipe.conf')], { timeout: 2000 });
-      await writeFile(join(directory, '20-route.conf'), 'DefaultEnvironment=HTTP_PROXY=proxy.test:8080');
+      await writeFile(join(directory, '20-route.conf'), '[Manager]\nDefaultEnvironment=HTTP_PROXY=proxy.test:8080');
       await expect(readLinuxFallback(root)).resolves.toMatchObject({ http_proxy: 'http://proxy.test:8080' });
       await writeFile(join(root, 'environment'), 'http_proxy=env.test:8081');
       await expect(readLinuxFallback(root)).resolves.toMatchObject({ http_proxy: 'http://env.test:8081' });

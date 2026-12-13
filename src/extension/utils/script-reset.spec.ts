@@ -4,6 +4,7 @@ import { ScriptRuntime, TestRuntime } from '@usebruno/js';
 import { clearHandlers, setMessageSender } from '../ipc/handlers';
 import { getRuntimeVariables, setRuntimeVariables, clearRuntimeVariables } from '../store/runtime-variables';
 import { setExtensionContext } from '../store/oauth2';
+import { oauth2Store } from './oauth2';
 import { stateManager } from '../webview/state-manager';
 import { runPreRequestScript, runPostResponseScript, runTests } from './script-runner';
 
@@ -49,6 +50,8 @@ it('clears only removed URLs when a new grant arrives during a script reset', as
   setExtensionContext({ globalState: {
     get: () => [{ collectionUid: context.collectionUid, credentials }], update
   } } as unknown as ExtensionContext);
+  const replacement = { access_token: 'replacement' };
+  vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(({ url }) => url === 'a' ? replacement : null);
   const request = makeRequest();
   const result = runPreRequestScript(request, context);
   await vi.waitFor(() => expect(update).toHaveBeenCalled());
@@ -56,8 +59,13 @@ it('clears only removed URLs when a new grant arrives during a script reset', as
   release();
   await expect(result).resolves.toMatchObject({ success: true, skipRequest: true });
   expect(request.oauth2Credentials).toBeNull();
-  expect(send).toHaveBeenCalledExactlyOnceWith(view, 'main:credentials-clear', {
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledWith(view, 'main:credentials-clear', {
     collectionUid: context.collectionUid, credentialsId: 'client', url: 'b'
+  });
+  expect(send).toHaveBeenCalledWith(view, 'main:credentials-update', {
+    collectionUid: context.collectionUid, credentialsId: 'client', url: 'a',
+    credentials: replacement, credentialsRetained: false
   });
 });
 
