@@ -89,9 +89,12 @@ const environmentBypass = (...values: Array<string | undefined>): string | undef
 
 export const getEnvironmentProxyConfig = (): SystemProxyConfig => {
   const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
+  // ALL_PROXY identifies one proxy endpoint for both destination protocols.
+  // Do not infer TLS to that proxy solely from an HTTPS destination.
+  const fallback = environmentProxy([all_proxy, ALL_PROXY], 'http');
   return {
-    http_proxy: environmentProxy([http_proxy, HTTP_PROXY], 'http') || environmentProxy([all_proxy, ALL_PROXY], 'http'),
-    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY], 'https') || environmentProxy([all_proxy, ALL_PROXY], 'https'),
+    http_proxy: environmentProxy([http_proxy, HTTP_PROXY], 'http') || fallback,
+    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY], 'https') || fallback,
     no_proxy: environmentBypass(no_proxy, NO_PROXY),
     source: 'environment'
   };

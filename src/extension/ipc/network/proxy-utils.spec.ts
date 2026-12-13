@@ -205,7 +205,9 @@ describe('system proxy discovery', () => {
       vi.stubEnv(httpsKey, '   ');
       system = await getSystemProxyConfig();
       expect(system.http_proxy).toBe('http://fallback.example:8888');
-      expect(system.https_proxy).toBe('https://fallback.example:8888');
+      expect(system.https_proxy).toBe('http://fallback.example:8888');
+      expect((await resolveProxyUrl(new URL('http://example.test'), 'system', undefined, system))?.protocol).toBe('http:');
+      expect((await resolveProxyUrl(new URL('https://example.test'), 'system', undefined, system))?.protocol).toBe('http:');
 
       vi.stubEnv(allKey, 'https://fallback.example:8443');
       system = await getSystemProxyConfig();
