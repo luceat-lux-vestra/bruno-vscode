@@ -27,8 +27,7 @@ const readSnapshot = (state: StorageState): OAuth2DataForCollection[] => {
   const current = readMemento(state);
   // Do not mistake our own staged or rejected write for an external change.
   // Otherwise accept the latest value delivered by VS Code across windows.
-  if (state.snapshot && (state.staged && isDeepStrictEqual(current, state.staged) ||
-      state.rejected && isDeepStrictEqual(current, state.rejected))) {
+  if (state.snapshot && (current === state.staged || current === state.rejected)) {
     return state.snapshot;
   }
   state.snapshot = current;
@@ -37,29 +36,46 @@ const readSnapshot = (state: StorageState): OAuth2DataForCollection[] => {
 };
 // Memento persists the entire value, not individual credentials. Serialize
 // mutations and build each write from the last acknowledged snapshot.
-const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[]): Promise<boolean> => {
+const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[] | undefined): Promise<boolean> => {
   const run = async () => {
     try {
       const previous = readSnapshot(state);
       const next = change(previous);
-      state.staged = next;
+      if (!next) return false;
+      if (next === previous) return true;
+      // VS Code may JSON-clone a value on update. Capture the actual local
+      // cache object, not the argument. External notifications replace it.
+      const expected = JSON.parse(JSON.stringify(next)) as OAuth2DataForCollection[];
+      let local: OAuth2DataForCollection[] | undefined;
       try {
-        await state.context.globalState.update(STORAGE_KEY, next);
-        state.snapshot = next;
+        const writing = state.context.globalState.update(STORAGE_KEY, next);
+        const staged = readMemento(state);
+        if (isDeepStrictEqual(JSON.parse(JSON.stringify(staged)), expected)) {
+          local = staged;
+          state.staged = staged;
+        }
+        await writing;
+        const observed = readMemento(state);
+        state.snapshot = observed;
         state.rejected = undefined;
-        return true;
+        // An external notification can replace the value before the flush.
+        // Acknowledgement alone does not prove this mutation was applied.
+        return isDeepStrictEqual(JSON.parse(JSON.stringify(observed)), expected);
       } catch {
-        // Memento can retain a rejected candidate in its shared in-memory
-        // object. Replace only that candidate, never a delivered external update.
-        if (isDeepStrictEqual(readMemento(state), next)) {
-          state.rejected = next;
-          state.staged = previous;
+        const observed = readMemento(state);
+        if (local && observed === local) {
+          state.rejected = local;
           try {
-            await state.context.globalState.update(STORAGE_KEY, previous);
+            const restoring = state.context.globalState.update(STORAGE_KEY, previous);
+            state.staged = readMemento(state);
+            await restoring;
             state.rejected = undefined;
           } catch {
             // A second rejection cannot make the original candidate valid.
           }
+        } else {
+          state.snapshot = observed;
+          state.rejected = undefined;
         }
         return false;
       } finally {
@@ -190,16 +206,23 @@ class Oauth2Store {
   }
 
   /** Without a url, clears every entry for the credentialsId (bru.resetOauth2Credential). */
-  async clearCredentialsForCollection({ collectionUid, url, credentialsId }: {
+  async clearCredentialsForCollection({ collectionUid, url, credentialsId, expected }: {
     collectionUid: string;
     url?: string;
     credentialsId: string;
+    expected?: Record<string, unknown> | null;
   }): Promise<OAuth2DataForCollection | undefined> {
     const state = storage;
     if (!state) return undefined;
     try {
-      const remove = (collections: OAuth2DataForCollection[]): OAuth2DataForCollection[] => {
+      const remove = (collections: OAuth2DataForCollection[]): OAuth2DataForCollection[] | undefined => {
         const current = collections.find((entry) => entry.collectionUid === collectionUid);
+        if (expected !== undefined) {
+          const entry = current?.credentials?.find((item) => item.url === url && item.credentialsId === credentialsId);
+          if (!entry) return collections;
+          const decoded = decryptStringSafe(entry.data);
+          if (!decoded.success || !isDeepStrictEqual(safeParseJSON(decoded.value), expected)) return undefined;
+        }
         const cleared = { ...current, collectionUid, credentials: current?.credentials?.filter((entry) =>
           entry.credentialsId !== credentialsId || (url !== undefined && entry.url !== url)) };
         return [...collections.filter((entry) => entry.collectionUid !== collectionUid), cleared];

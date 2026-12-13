@@ -215,28 +215,38 @@ export const persistOauth2Credentials = async ({ collectionUid, url, credentials
   return persisted;
 };
 
-const clearCredentialWrite = async (scope: Omit<ClearScope, 'completion'>): Promise<boolean> => {
+const clearCredentialWrite = async (scope: Omit<ClearScope, 'completion'>, expected?: Record<string, unknown> | null): Promise<boolean> => {
   const { collectionUid, url, credentialsId } = scope;
-  const completion = Promise.resolve(oauth2Store.clearCredentialsForCollection(scope)).then(Boolean, () => false);
+  const completion = Promise.resolve(oauth2Store.clearCredentialsForCollection(
+    expected === undefined ? scope : { ...scope, expected })).then(Boolean, () => false);
   const clear = { ...scope, completion };
   activeClears.add(clear);
   const keys = new Set<string>(url === undefined ? oauth2Store.credentialUrls(collectionUid, credentialsId) ?? [] : [url]);
   for (const write of credentialWrites.values()) {
     if (matchesClear(scope, write)) keys.add(write.url);
   }
-  const clearing: [string, CredentialWrite][] = [];
+  const clearing: [string, CredentialWrite, CredentialWrite | undefined][] = [];
   for (const target of keys) {
     const key = { collectionUid, url: target, credentialsId };
     const id = credentialKey(key);
     const guard: CredentialWrite = { ...key, failed: false, completion };
+    const prior = credentialWrites.get(id);
     credentialWrites.set(id, guard);
-    clearing.push([id, guard]);
+    clearing.push([id, guard, prior]);
   }
   try {
     const cleared = await completion;
-    for (const [id, guard] of clearing) {
+    const remaining = cleared ? undefined : oauth2Store.credentialUrls(collectionUid, credentialsId);
+    for (const [id, guard, prior] of clearing) {
       if (credentialWrites.get(id) !== guard) continue;
-      if (cleared || oauth2Store.credentialUrls(collectionUid, credentialsId)?.has(guard.url) === false) {
+      const current = !cleared && expected !== undefined
+        ? oauth2Store.getCredentialsForCollection(guard) as Record<string, unknown> | null
+        : null;
+      // Explicit clear failure preserves an acknowledged grant. Automatic
+      // invalidation must not reuse the same invalid token on failure.
+      if (cleared || remaining?.has(guard.url) === false ||
+          (expected === undefined && !prior) ||
+          (expected !== undefined && current && !sameCredentials(current, expected ?? {}))) {
         credentialWrites.delete(id);
       } else {
         guard.failed = true;
@@ -625,7 +635,7 @@ const resolveStoredCredentials = async ({
       }
     } else if (autoRefreshToken && !storedCredentials.refresh_token) {
       if (autoFetchToken) {
-        if (!await clearCredentialWrite(key)) {
+        if (!await clearCredentialWrite(key, storedCredentials)) {
           return { shouldFetch: false, result: { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR } };
         }
         if (pending.cleared) return { shouldFetch: false, result: supersededGrant(key, undefined) };
@@ -635,7 +645,7 @@ const resolveStoredCredentials = async ({
 
       return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
     } else if (!autoRefreshToken && autoFetchToken) {
-      if (!await clearCredentialWrite(key)) {
+      if (!await clearCredentialWrite(key, storedCredentials)) {
         return { shouldFetch: false, result: { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR } };
       }
       if (pending.cleared) return { shouldFetch: false, result: supersededGrant(key, undefined) };
@@ -990,7 +1000,7 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
       // Expired — implicit flow has no refresh tokens
       if (autoFetchToken) {
         pending.renewing = true;
-        if (!await clearCredentialWrite(key)) {
+        if (!await clearCredentialWrite(key, stored)) {
           return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
         }
         if (pending.cleared) return supersededGrant(key, undefined);
@@ -1080,7 +1090,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
     pending.winner = undefined;
     const credentials = getStoredOauth2Credentials(key);
     if (!credentials?.refresh_token) {
-      const cleared = await clearCredentialWrite(key);
+      const cleared = await clearCredentialWrite(key, credentials);
       return { ...key, credentials: null, credentialsRetained: !cleared,
         ...(!cleared && { error: CREDENTIAL_STORAGE_ERROR }) };
     }
@@ -1148,7 +1158,11 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
             peer.invalidatedByPeer = refresh;
           }
         }
-        if (!await clearCredentialWrite(key)) {
+        if (!await clearCredentialWrite(key, credentials)) {
+          const latest = oauth2Store.getCredentialsForCollection(key) as Record<string, unknown> | null;
+          if (latest && !sameCredentials(latest, credentials)) {
+            return { ...supersededGrant(key, debugInfo), superseded: true };
+          }
           return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR, debugInfo };
         }
         if (pending.cleared) {

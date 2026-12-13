@@ -1358,6 +1358,70 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
+  test.each(['reject-identical-external', 'resolve-overwritten'] as const)('does not misreport a concurrent clear (%s)', async (mode) => {
+    const key = { collectionUid: 'external-clear-' + mode, url: 'https://token.test', credentialsId: 'default' };
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = JSON.parse(JSON.stringify(value)); });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    try {
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'old' } })).toBe(true);
+      const previous = cache;
+      update.mockClear();
+      let settle!: () => void;
+      let reject!: (error: Error) => void;
+      const gate = new Promise<void>((resolve, fail) => { settle = resolve; reject = fail; });
+      update.mockImplementationOnce(async (_name, value) => { cache = JSON.parse(JSON.stringify(value)); await gate; });
+      const clearing = clearOauth2Credentials(key);
+      await vi.waitFor(() => expect(update).toHaveBeenCalledOnce());
+      if (mode === 'reject-identical-external') {
+        cache = JSON.parse(JSON.stringify(cache));
+        reject(new Error('local clear rejected'));
+      } else {
+        cache = JSON.parse(JSON.stringify(previous));
+        settle();
+      }
+      expect(await clearing).toBe(false);
+      expect(update).toHaveBeenCalledOnce();
+      expect(getStoredOauth2Credentials(key)).toEqual(mode === 'reject-identical-external' ? null : expect.objectContaining({ access_token: 'old' }));
+    } finally {
+      await clearOauth2Credentials(key);
+      setExtensionContext(null);
+    }
+  });
+
+  test('a queued conditional clear does not delete an externally replaced credential', async () => {
+    const key = { collectionUid: 'conditional-clear', url: 'https://token.test', credentialsId: 'default' };
+    const other = { ...key, collectionUid: 'queued-write' };
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    const encrypt = vi.spyOn(encryption, 'encryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'old' } })).toBe(true);
+      const expected = getStoredOauth2Credentials(key);
+      update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+      const saving = persistOauth2Credentials({ ...other, credentials: { access_token: 'other' } });
+      const clearing = oauth2Store.clearCredentialsForCollection({ ...key, expected });
+      const external = JSON.parse(JSON.stringify(cache));
+      external.find((entry: { collectionUid: string }) => entry.collectionUid === key.collectionUid).credentials[0].data = JSON.stringify({ access_token: 'new' });
+      cache = external;
+      release();
+      expect(await saving).toBe(false);
+      expect(await clearing).toBeUndefined();
+      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'new' });
+    } finally {
+      release();
+      await clearOauth2Credentials(key);
+      await clearOauth2Credentials(other);
+      encrypt.mockRestore();
+      decrypt.mockRestore();
+      setExtensionContext(null);
+    }
+  });
+
   test('reads a delivered external change before the next credential mutation', async () => {
     const key = { collectionUid: 'external-snapshot', url: 'https://token.test', credentialsId: 'default' };
     const other = { ...key, collectionUid: 'other-external' };
