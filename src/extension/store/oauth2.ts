@@ -15,52 +15,54 @@ interface OAuth2DataForCollection {
 }
 
 let extensionContext: vscode.ExtensionContext | null = null;
+const STORAGE_KEY = 'oauth2.collections';
+type StorageState = { context: vscode.ExtensionContext; snapshot?: OAuth2DataForCollection[]; tail?: Promise<void> };
+let storage: StorageState | undefined;
+const readSnapshot = (state: StorageState): OAuth2DataForCollection[] => {
+  if (!state.snapshot) {
+    const data = state.context.globalState.get<OAuth2DataForCollection[]>(STORAGE_KEY, []);
+    state.snapshot = Array.isArray(data) ? data : [];
+  }
+  return state.snapshot;
+};
+// Memento persists the entire value, not individual credentials. Serialize
+// mutations and build each write from the last acknowledged snapshot.
+const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[]): Promise<boolean> => {
+  const run = async () => {
+    try {
+      const next = change(readSnapshot(state));
+      await state.context.globalState.update(STORAGE_KEY, next);
+      state.snapshot = next;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const operation = state.tail ? state.tail.then(run) : run();
+  const tail = operation.then(() => {});
+  state.tail = tail;
+  void tail.then(() => { if (state.tail === tail) state.tail = undefined; });
+  return operation;
+};
 
 export function setExtensionContext(context: vscode.ExtensionContext | null): void {
   extensionContext = context;
+  storage = context ? { context } : undefined;
 }
 
 class Oauth2Store {
-  private getFromStorage<T>(key: string, defaultValue: T): T {
-    if (!extensionContext) {
-      return defaultValue;
-    }
-    return extensionContext.globalState.get<T>(key, defaultValue);
-  }
-
-  private setInStorage<T>(key: string, value: T): void {
-    if (!extensionContext) {
-      console.error('Extension context not set');
-      return;
-    }
-    extensionContext.globalState.update(key, value);
-  }
-
   getAllOauth2Data(): OAuth2DataForCollection[] {
-    let oauth2Data = this.getFromStorage<OAuth2DataForCollection[]>('oauth2.collections', []);
-    if (!Array.isArray(oauth2Data)) oauth2Data = [];
-    return oauth2Data;
+    return storage ? readSnapshot(storage) : [];
   }
 
   getOauth2DataOfCollection({ collectionUid }: { collectionUid: string; url?: string }): OAuth2DataForCollection {
     const oauth2Data = this.getAllOauth2Data();
-    let oauth2DataForCollection = oauth2Data.find((d) => d?.collectionUid === collectionUid);
-
-    if (!oauth2DataForCollection) {
-      const newOauth2DataForCollection: OAuth2DataForCollection = { collectionUid };
-      const updatedOauth2Data = [...oauth2Data, newOauth2DataForCollection];
-      this.setInStorage('oauth2.collections', updatedOauth2Data);
-      return newOauth2DataForCollection;
-    }
-
-    return oauth2DataForCollection;
+    return oauth2Data.find((d) => d?.collectionUid === collectionUid) ?? { collectionUid };
   }
 
   updateOauth2DataOfCollection({ collectionUid, data }: { collectionUid: string; url?: string; data: OAuth2DataForCollection }): void {
-    const oauth2Data = this.getAllOauth2Data();
-    const updatedOauth2Data = oauth2Data.filter((d) => d.collectionUid !== collectionUid);
-    updatedOauth2Data.push({ ...data });
-    this.setInStorage('oauth2.collections', updatedOauth2Data);
+    if (!storage) return;
+    void mutate(storage, (collections) => [...collections.filter((d) => d.collectionUid !== collectionUid), { ...data }]);
   }
 
   createNewOauth2SessionIdForCollection({ collectionUid, url }: { collectionUid: string; url?: string }): OAuth2DataForCollection {
@@ -92,14 +94,8 @@ class Oauth2Store {
 
   clearSessionIdOfCollection({ collectionUid, url }: { collectionUid: string; url?: string }): void {
     try {
-      const oauth2Data = this.getAllOauth2Data();
-      const oauth2DataForCollection = this.getOauth2DataOfCollection({ collectionUid, url });
-      delete oauth2DataForCollection.sessionId;
-      delete oauth2DataForCollection.credentials;
-
-      const updatedOauth2Data = oauth2Data.filter((d) => d.collectionUid !== collectionUid);
-      updatedOauth2Data.push({ ...oauth2DataForCollection });
-      this.setInStorage('oauth2.collections', updatedOauth2Data);
+      if (!storage) return;
+      void mutate(storage, (collections) => [...collections.filter((d) => d.collectionUid !== collectionUid), { collectionUid }]);
     } catch (err) {
       console.error('error while clearing the oauth2 session cache', err);
     }
@@ -125,7 +121,7 @@ class Oauth2Store {
     credentialsId: string;
     credentials?: Record<string, unknown>;
   }): (OAuth2DataForCollection & { persistence?: Promise<boolean> }) | undefined {
-    if (!extensionContext) return undefined;
+    if (!storage) return undefined;
     try {
       const serialized = safeStringifyJSON(credentials);
       if (!serialized) {
@@ -135,26 +131,14 @@ class Oauth2Store {
       if (!encryptionResult.success || !encryptionResult.value) {
         return undefined;
       }
-      const encryptedCredentialsData = encryptionResult.value;
-      const collections = this.getAllOauth2Data();
-      const oauth2DataForCollection = collections.find((entry) => entry.collectionUid === collectionUid) ?? { collectionUid };
-      let filteredCredentials = oauth2DataForCollection?.credentials?.filter((c) => c?.url !== url || c?.credentialsId !== credentialsId);
-      if (!filteredCredentials) filteredCredentials = [];
-      filteredCredentials.push({
-        url,
-        data: encryptedCredentialsData,
-        credentialsId
+      const entry = { url, data: encryptionResult.value, credentialsId };
+      const persistence = mutate(storage, (collections) => {
+        const current = collections.find((item) => item.collectionUid === collectionUid) ?? { collectionUid };
+        const credentials = (current.credentials ?? []).filter((c) => c.url !== url || c.credentialsId !== credentialsId);
+        return [...collections.filter((item) => item.collectionUid !== collectionUid),
+          { ...current, credentials: [...credentials, entry] }];
       });
-      const newOauth2DataForCollection: OAuth2DataForCollection = {
-        ...oauth2DataForCollection,
-        credentials: filteredCredentials
-      };
-      const others = collections.filter((entry) => entry.collectionUid !== collectionUid);
-      // Memento updates its readable cache before its disk write settles.
-      // Expose the acknowledgement separately from the staged collection.
-      const persistence = Promise.resolve(extensionContext.globalState.update('oauth2.collections', [...others, newOauth2DataForCollection]))
-        .then(() => true, () => false);
-      return { ...newOauth2DataForCollection, persistence };
+      return { collectionUid, persistence };
     } catch (err) {
       console.error('error updating oauth2 credentials from cache', err);
       return undefined;
@@ -183,25 +167,17 @@ class Oauth2Store {
     url?: string;
     credentialsId: string;
   }): Promise<OAuth2DataForCollection | undefined> {
-    if (!extensionContext) {
-      return undefined;
-    }
+    const state = storage;
+    if (!state) return undefined;
     try {
-      // Read once without creating an empty collection via a separate write.
-      // A successful clear must include completion of the Memento update.
-      const collections = this.getAllOauth2Data();
-      const current = collections.find((entry) => entry.collectionUid === collectionUid);
-      const cleared = {
-        ...current,
-        collectionUid,
-        credentials: current?.credentials?.filter((entry) =>
-          entry.credentialsId !== credentialsId || (url !== undefined && entry.url !== url)
-        )
+      const remove = (collections: OAuth2DataForCollection[]): OAuth2DataForCollection[] => {
+        const current = collections.find((entry) => entry.collectionUid === collectionUid);
+        const cleared = { ...current, collectionUid, credentials: current?.credentials?.filter((entry) =>
+          entry.credentialsId !== credentialsId || (url !== undefined && entry.url !== url)) };
+        return [...collections.filter((entry) => entry.collectionUid !== collectionUid), cleared];
       };
-      const others = collections.filter((entry) => entry.collectionUid !== collectionUid);
-      await extensionContext.globalState.update('oauth2.collections', [...others, cleared]);
-
-      return cleared;
+      const success = await mutate(state, remove);
+      return success ? { collectionUid } : undefined;
     } catch (err) {
       console.error('error clearing oauth2 credentials from cache', err);
       return undefined;

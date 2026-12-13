@@ -1302,10 +1302,11 @@ describe('OAuth2 refresh credential lifecycle', () => {
       const request = { oauth2: { accessTokenUrl: key.url, clientId: 'id', autoRefreshToken: true, autoFetchToken: true } };
       const result = getOAuth2TokenUsingClientCredentials({ collectionUid: key.collectionUid, request });
       await ready;
-      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'new' });
+      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'old' });
       if (mode === 'clear') {
-        await clearOauth2Credentials(key);
+        const clearing = clearOauth2Credentials(key);
         complete();
+        expect(await clearing).toBe(true);
         expect(await result).toMatchObject({ credentials: null, credentialsRetained: true });
         expect(oauth2Store.getCredentialsForCollection(key)).toBeNull();
       } else {
@@ -1336,13 +1337,13 @@ describe('OAuth2 refresh credential lifecycle', () => {
     try {
       update.mockImplementationOnce(async (_name, value) => { cache = value; throw new Error('save rejected'); });
       expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'staged' } })).toBe(false);
-      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'staged' });
+      expect(oauth2Store.getCredentialsForCollection(key)).toBeNull();
       expect(getStoredOauth2Credentials(key)).toBeNull();
 
       // Reject before changing the readable Memento snapshot.
       update.mockRejectedValueOnce(new Error('clear rejected'));
       expect(await clearOauth2Credentials(clear)).toBe(false);
-      expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'staged' });
+      expect(oauth2Store.getCredentialsForCollection(key)).toBeNull();
       expect(getStoredOauth2Credentials(key)).toBeNull();
 
       expect(await clearOauth2Credentials(clear)).toBe(true);
@@ -1351,6 +1352,29 @@ describe('OAuth2 refresh credential lifecycle', () => {
       expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'recovered' });
     } finally {
       await clearOauth2Credentials(key);
+      encrypt.mockRestore();
+      decrypt.mockRestore();
+      setExtensionContext(null);
+    }
+  });
+
+  test('a failed save cannot leak into a later whole-cache write', async () => {
+    const key = { collectionUid: 'failed-snapshot', url: 'https://token.test', credentialsId: 'default' };
+    const other = { ...key, collectionUid: 'other-snapshot' };
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    const encrypt = vi.spyOn(encryption, 'encryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    try {
+      update.mockImplementationOnce(async (_name, value) => { cache = value; throw new Error('save rejected'); });
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'rejected' } })).toBe(false);
+      expect(await persistOauth2Credentials({ ...other, credentials: { access_token: 'saved' } })).toBe(true);
+      expect(JSON.stringify(cache)).not.toContain('rejected');
+      expect(oauth2Store.getCredentialsForCollection(other)).toMatchObject({ access_token: 'saved' });
+    } finally {
+      await clearOauth2Credentials(key);
+      await clearOauth2Credentials(other);
       encrypt.mockRestore();
       decrypt.mockRestore();
       setExtensionContext(null);

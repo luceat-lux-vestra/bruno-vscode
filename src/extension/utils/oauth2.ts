@@ -95,6 +95,11 @@ const pendingGrants = new Set<PendingGrant>();
 type CredentialWrite = CredentialKey & { completion: Promise<boolean>; failed: boolean };
 const credentialWrites = new Map<string, CredentialWrite>();
 const credentialKey = ({ collectionUid, url, credentialsId }: CredentialKey): string => JSON.stringify([collectionUid, url, credentialsId]);
+export const hasPendingCredentialWrite = (key: CredentialKey): boolean => {
+  const write = credentialWrites.get(credentialKey(key));
+  return !!write && !write.failed;
+};
+export const hasFailedCredentialWrite = (key: CredentialKey): boolean => credentialWrites.get(credentialKey(key))?.failed === true;
 export const waitForCredentialPersistence = async (key: CredentialKey): Promise<boolean> => {
   const id = credentialKey(key);
   for (;;) {
@@ -102,6 +107,19 @@ export const waitForCredentialPersistence = async (key: CredentialKey): Promise<
     if (!write) return true;
     if (write.failed) return false;
     await write.completion;
+  }
+};
+export const waitForRequestCredential = async (key: CredentialKey): Promise<'ready' | 'failed' | 'cleared'> => {
+  const pending: PendingGrant = { ...key };
+  pendingGrants.add(pending);
+  try {
+    while (hasPendingCredentialWrite(key)) {
+      await waitForCredentialPersistence(key);
+    }
+    if (pending.cleared) return 'cleared';
+    return hasFailedCredentialWrite(key) ? 'failed' : 'ready';
+  } finally {
+    pendingGrants.delete(pending);
   }
 };
 const trackGrant = (
@@ -172,15 +190,16 @@ export const persistOauth2Credentials = async ({ collectionUid, url, credentials
   if (!saved) return false;
   const key = { collectionUid, url, credentialsId };
   const id = credentialKey(key);
-  // Mark peers synchronously, in the same turn as the readable cache update.
-  // A delayed acknowledgement must never supersede a later clear or write.
-  supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange }, owner);
   const write: CredentialWrite = { ...key, failed: false, completion: Promise.resolve(saved.persistence ?? true) };
   credentialWrites.set(id, write);
   const persisted = await write.completion;
   if (credentialWrites.get(id) === write) {
-    if (persisted) credentialWrites.delete(id);
-    else write.failed = true;
+    if (persisted) {
+      supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange }, owner);
+      credentialWrites.delete(id);
+    } else {
+      write.failed = true;
+    }
   }
   return persisted;
 };
@@ -206,9 +225,14 @@ export const clearOauth2Credentials = async ({ collectionUid, url, credentialsId
   }
   const cleared = await completion;
   for (const [id, guard] of clearing) {
-    if (credentialWrites.get(id) !== guard) continue;
-    if (cleared) credentialWrites.delete(id);
-    else guard.failed = true;
+    if (credentialWrites.get(id) !== guard) {
+      continue;
+    }
+    if (cleared) {
+      credentialWrites.delete(id);
+    } else {
+      guard.failed = true;
+    }
   }
   return cleared;
 };
@@ -540,11 +564,17 @@ const resolveStoredCredentials = async ({
   invalidated?: Record<string, unknown>;
   debugInfo?: OAuth2TokenResult['debugInfo'];
 }> => {
-  const persisted = await waitForCredentialPersistence({ collectionUid, url, credentialsId });
+  const key = { collectionUid, url, credentialsId };
+  while (hasPendingCredentialWrite(key)) {
+    await waitForCredentialPersistence(key);
+  }
+  if (pending.cleared) {
+    return { shouldFetch: false, result: supersededGrant(key, undefined) };
+  }
   if (forceFetch) {
     return { shouldFetch: true };
   }
-  if (!persisted) {
+  if (hasFailedCredentialWrite(key)) {
     return { shouldFetch: false, result: { collectionUid, url, credentialsId, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR } };
   }
 
@@ -559,6 +589,9 @@ const resolveStoredCredentials = async ({
     if (autoRefreshToken && storedCredentials.refresh_token && requestCopy) {
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig });
+        if (pending.cleared) {
+          return { shouldFetch: false, result: supersededGrant(key, refreshed.debugInfo) };
+        }
         if (!refreshed.credentials && autoFetchToken && !refreshed.superseded && refreshed.error !== CREDENTIAL_STORAGE_ERROR) {
           const invalidated = refreshed.url === url && refreshed.credentialsRetained === false ? storedCredentials : undefined;
 
@@ -624,7 +657,9 @@ const exchangeToken = async (
   pending.exchange = exchange;
   const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings, exchange);
   debugInfo.data.push(requestDetails);
-  await waitForCredentialPersistence(key);
+  while (hasPendingCredentialWrite(key)) {
+    await waitForCredentialPersistence(key);
+  }
   if (grantCancelled(pending)) {
     return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
   }
@@ -914,8 +949,11 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
   }
 
   const key = { collectionUid, url: authorizationUrl, credentialsId: credentialsId || 'default' };
-  const persisted = await waitForCredentialPersistence(key);
-  if (!forceFetch && !persisted) {
+  while (hasPendingCredentialWrite(key)) {
+    await waitForCredentialPersistence(key);
+  }
+  if (pending.cleared) return supersededGrant(key, undefined);
+  if (!forceFetch && hasFailedCredentialWrite(key)) {
     return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
   }
   // Check stored credentials
@@ -949,7 +987,9 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
     additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined
   });
 
-  await waitForCredentialPersistence(key);
+  while (hasPendingCredentialWrite(key)) {
+    await waitForCredentialPersistence(key);
+  }
   if (grantCancelled(pending)) {
     return supersededGrant(key, undefined);
   }
@@ -998,52 +1038,60 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   }
 
   const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
-  if (!await waitForCredentialPersistence(key)) {
-    return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
-  }
-  const credentials = getStoredOauth2Credentials(key);
-  if (!credentials?.refresh_token) {
-    oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId: credentialsId || 'default' });
-
-    return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: false };
-  }
-
-  const requestConfig = buildBaseRequestConfig(oAuth.refreshTokenUrl || url);
-  if (credentialsPlacement === 'basic_auth_header' && clientId) {
-    applyBasicAuthHeader(requestConfig.headers, clientId, clientSecret);
-  }
-
-  const data: Record<string, string> = {
-    grant_type: 'refresh_token',
-    refresh_token: credentials.refresh_token as string
-  };
-  if (clientId) {
-    applyClientCredentialsToData(data, clientId, clientSecret, credentialsPlacement || 'basic_auth_header');
-  }
-
-  if (additionalParameters?.refresh?.length) {
-    applyAdditionalParameters(requestConfig, data, additionalParameters.refresh as OAuthAdditionalParameter[]);
-  }
-  requestConfig.data = qs.stringify(data);
-
-  const refresh: RefreshInput = {
-    grant: {
-      grantType: oAuth.grantType, clientId: oAuth.clientId, clientSecret: oAuth.clientSecret,
-      scope: oAuth.scope, username: oAuth.username, password: oAuth.password,
-      authorizationUrl: oAuth.authorizationUrl, callbackUrl: oAuth.callbackUrl, pkce: oAuth.pkce, state: oAuth.state
-    },
-    request: requestConfig, previous: credentials
-  };
-  const pending: PendingGrant = { ...key, refresh };
+  const pending: PendingGrant = { ...key };
   pendingGrants.add(pending);
   try {
+    while (hasPendingCredentialWrite(key)) {
+      await waitForCredentialPersistence(key);
+    }
+    if (pending.cleared) return { ...supersededGrant(key, undefined), superseded: true };
+    if (hasFailedCredentialWrite(key)) {
+      return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
+    }
+    const credentials = getStoredOauth2Credentials(key);
+    if (!credentials?.refresh_token) {
+      oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId: credentialsId || 'default' });
+
+      return { collectionUid, url, credentials: null, credentialsId: credentialsId || 'default', credentialsRetained: false };
+    }
+
+    const requestConfig = buildBaseRequestConfig(oAuth.refreshTokenUrl || url);
+    if (credentialsPlacement === 'basic_auth_header' && clientId) {
+      applyBasicAuthHeader(requestConfig.headers, clientId, clientSecret);
+    }
+
+    const data: Record<string, string> = {
+      grant_type: 'refresh_token',
+      refresh_token: credentials.refresh_token as string
+    };
+    if (clientId) {
+      applyClientCredentialsToData(data, clientId, clientSecret, credentialsPlacement || 'basic_auth_header');
+    }
+
+    if (additionalParameters?.refresh?.length) {
+      applyAdditionalParameters(requestConfig, data, additionalParameters.refresh as OAuthAdditionalParameter[]);
+    }
+    requestConfig.data = qs.stringify(data);
+
+    const refresh: RefreshInput = {
+      grant: {
+        grantType: oAuth.grantType, clientId: oAuth.clientId, clientSecret: oAuth.clientSecret,
+        scope: oAuth.scope, username: oAuth.username, password: oAuth.password,
+        authorizationUrl: oAuth.authorizationUrl, callbackUrl: oAuth.callbackUrl, pkce: oAuth.pkce, state: oAuth.state
+      },
+      request: requestConfig, previous: credentials
+    };
+    pending.refresh = refresh;
     const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh);
-    await waitForCredentialPersistence(key);
+    while (hasPendingCredentialWrite(key)) {
+      await waitForCredentialPersistence(key);
+    }
     const debugInfo = { data: [requestDetails] };
 
     // A manual clear or a newer grant takes precedence over this exchange.
     // Block auto-fetch too, or it could immediately recreate the cleared key.
-    const current = getStoredOauth2Credentials(key);
+    // A failed competing save did not replace the last acknowledged grant.
+    const current = oauth2Store.getCredentialsForCollection(key) as Record<string, unknown> | null;
     const unchanged = current ? sameCredentials(current, credentials)
       : !!newCredentials?.access_token && !newCredentials.error && matchesInvalidatedGrant(refresh, pending.invalidatedByPeer);
     if (pending.cleared || pending.replaced || !unchanged) {

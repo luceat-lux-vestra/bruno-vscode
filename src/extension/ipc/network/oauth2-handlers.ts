@@ -10,7 +10,9 @@ import {
   clearOauth2Credentials,
   oauth2Store,
   getStoredOauth2Credentials,
-  waitForCredentialPersistence,
+  waitForRequestCredential,
+  hasPendingCredentialWrite,
+  hasFailedCredentialWrite,
   isTokenExpired,
   placeOAuth2Token,
   OAuth2TokenResult,
@@ -298,13 +300,21 @@ export async function applyOAuth2ToRequest(
   if (!grantType) return;
   let result: OAuth2TokenResult | null = null;
 
+  const key = { collectionUid, url: grantType === 'implicit' ? oauth2.authorizationUrl || '' : url, credentialsId: effectiveCredentialsId };
+  let cleared = false;
+  while (hasPendingCredentialWrite(key)) {
+    if (await waitForRequestCredential(key) === 'cleared') {
+      cleared = true;
+      break;
+    }
+  }
   // A missing URL is a configuration diagnostic, not a credential revocation.
   if (!url && grantType !== 'implicit') {
     result = { collectionUid, url, credentialsId: effectiveCredentialsId, credentials: null,
       credentialsRetained: true, error: 'Access Token URL is required for OAuth2' };
-  } else if (!await waitForCredentialPersistence({ collectionUid, url: grantType === 'implicit' ? oauth2.authorizationUrl || '' : url, credentialsId: effectiveCredentialsId })) {
-    result = { collectionUid, url: grantType === 'implicit' ? oauth2.authorizationUrl || '' : url, credentialsId: effectiveCredentialsId,
-      credentials: null, credentialsRetained: true, error: 'Unable to save OAuth2 credentials' };
+  } else if (cleared || hasFailedCredentialWrite(key)) {
+    result = { ...key, credentials: null, credentialsRetained: true,
+      error: cleared ? 'OAuth2 credentials changed during token exchange' : 'Unable to save OAuth2 credentials' };
   } else if (grantType === 'client_credentials' || grantType === 'password') {
     const stored = getStoredOauth2Credentials({ collectionUid, url, credentialsId: effectiveCredentialsId });
 
