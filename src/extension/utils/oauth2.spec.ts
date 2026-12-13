@@ -933,7 +933,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
       const timeout = vi.spyOn(preferencesUtil, 'getRequestTimeout').mockReturnValue(1000);
       const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(previous);
       const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
-      const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue(undefined);
+      const update = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockReturnValue({ collectionUid: 'refresh-lifecycle' });
       try {
         axios.defaults.adapter = async (config) => {
           if (outcome === 'timeout') {

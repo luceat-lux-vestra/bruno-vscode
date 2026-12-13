@@ -339,7 +339,7 @@ it.each([[false, 200], [false, 413], [true, 200], [true, 413]] as const)('retain
   const { ClientRequest } = await import('node:http');
   const { EventEmitter } = await import('node:events');
   const scripts = await import('../../utils/script-runner');
-  const vars = vi.spyOn(scripts, 'runPostResponseVars');
+  const vars = vi.spyOn(scripts, 'runPostResponseVars').mockClear();
   const post = vi.spyOn(scripts, 'runPostResponseScript');
   const tests = vi.spyOn(scripts, 'runTests');
   const send = vi.fn();
