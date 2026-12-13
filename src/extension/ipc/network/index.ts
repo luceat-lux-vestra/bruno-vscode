@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import qs from 'qs';
 import { Readable } from 'stream';
+import { setTimeout as waitForDelay } from 'node:timers/promises';
 import { v4 as uuidv4 } from 'uuid';
 import { cloneDeep, get, filter, forOwn } from 'lodash';
 import { utils as brunoUtilsRaw } from '@usebruno/common';
@@ -999,6 +1000,8 @@ const registerNetworkIpc = (): void => {
     const cancelTokenUid = uuidv4();
 
     const mutableRuntimeVariables: Record<string, unknown> = { ...getRuntimeVariables(collectionUid) };
+    const abortController = new AbortController();
+    saveCancelToken(cancelTokenUid, abortController);
 
     try {
       const envVars = getEnvVars(environment as never);
@@ -1100,25 +1103,26 @@ const registerNetworkIpc = (): void => {
           runRequestByItemPathname // Allow nested runRequest calls
         };
 
-        try {
-          const preRequestResult = await runPreRequestScript(innerScriptRequest, innerScriptContext);
-          if (preRequestResult.runtimeVariables) {
-            Object.assign(mutableRuntimeVariables, preRequestResult.runtimeVariables);
-          }
-          if (preRequestResult.envVariables) {
-            Object.assign(envVars, preRequestResult.envVariables);
-          }
-          if (preRequestResult.skipRequest) {
-            return {
-              status: 0,
-              statusText: 'Skipped',
-              headers: {},
-              data: null,
-              responseTime: 0
-            };
-          }
-        } catch (preReqError) {
-          console.error('Inner request pre-request script error:', preReqError);
+        const preRequestResult = await waitForProxyResolution(
+          () => runPreRequestScript(innerScriptRequest, innerScriptContext), abortController.signal
+        );
+        if (!preRequestResult.success) {
+          throw new Error(preRequestResult.error || 'Nested pre-request script failed');
+        }
+        if (preRequestResult.runtimeVariables) {
+          Object.assign(mutableRuntimeVariables, preRequestResult.runtimeVariables);
+        }
+        if (preRequestResult.envVariables) {
+          Object.assign(envVars, preRequestResult.envVariables);
+        }
+        if (preRequestResult.skipRequest) {
+          return {
+            status: 0,
+            statusText: 'Skipped',
+            headers: {},
+            data: null,
+            responseTime: 0
+          };
         }
 
         const innerPostScriptContentType = innerScriptRequest.headers['Content-Type'] || innerScriptRequest.headers['content-type'] || '';
@@ -1132,6 +1136,7 @@ const registerNetworkIpc = (): void => {
             .join('&');
         }
 
+        abortController.signal.throwIfAborted();
         const result = await executeRequest(innerScriptRequest as unknown as BrunoRequest, innerContext);
         await handleNetworkFailure(result, innerScriptRequest, innerScriptContext);
 
@@ -1201,7 +1206,9 @@ const registerNetworkIpc = (): void => {
         cancelTokenUid
       });
 
-      const preRequestResult = await runPreRequestScript(scriptRequest, scriptContext);
+      const preRequestResult = await waitForProxyResolution(
+        () => runPreRequestScript(scriptRequest, scriptContext), abortController.signal
+      );
 
       notifyScriptExecution('main:run-request-event', 'pre-request', { itemUid, requestUid, collectionUid }, preRequestResult);
 
@@ -1264,6 +1271,7 @@ const registerNetworkIpc = (): void => {
       }
       // if `data` is of string type - return as-is (assumes already encoded)
 
+      abortController.signal.throwIfAborted();
       sendToWebview('main:run-request-event', {
         type: 'request-sent',
         requestSent: buildRequestSnapshot(scriptRequest),
@@ -1275,6 +1283,7 @@ const registerNetworkIpc = (): void => {
 
       // Use scriptRequest so pre-request script changes are respected
       // scriptRequest will be mutated by interpolateVars inside executeRequest
+      abortController.signal.throwIfAborted();
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
       const oauth2Credentials = scriptRequest.oauth2Credentials;
       if (oauth2Credentials) {
@@ -1402,7 +1411,7 @@ const registerNetworkIpc = (): void => {
         error: result.error
       };
     } catch (error) {
-      const err = error as Error;
+      const err = abortController.signal.aborted ? new RequestCancelledError(error) : error as Error;
 
       sendToWebview('main:run-request-event', {
         type: 'error',
@@ -1423,6 +1432,8 @@ const registerNetworkIpc = (): void => {
         duration: 0,
         error: errorMessage
       };
+    } finally {
+      deleteCancelToken(cancelTokenUid);
     }
   });
 
@@ -2063,25 +2074,26 @@ const registerNetworkIpc = (): void => {
                 runRequestByItemPathname: runnerRunRequestByItemPathname // Allow nested runRequest calls
               };
 
-              try {
-                const preRequestResult = await runPreRequestScript(innerScriptRequest, innerScriptContext);
-                if (preRequestResult.runtimeVariables) {
-                  Object.assign(runnerRuntimeVariables, preRequestResult.runtimeVariables);
-                }
-                if (preRequestResult.envVariables) {
-                  Object.assign(envVars, preRequestResult.envVariables as Record<string, string>);
-                }
-                if (preRequestResult.skipRequest) {
-                  return {
-                    status: 0,
-                    statusText: 'Skipped',
-                    headers: {},
-                    data: null,
-                    responseTime: 0
-                  };
-                }
-              } catch (preReqError) {
-                console.error('Inner request pre-request script error:', preReqError);
+              const preRequestResult = await waitForProxyResolution(
+                () => runPreRequestScript(innerScriptRequest, innerScriptContext), abortController.signal
+              );
+              if (!preRequestResult.success) {
+                throw new Error(preRequestResult.error || 'Nested pre-request script failed');
+              }
+              if (preRequestResult.runtimeVariables) {
+                Object.assign(runnerRuntimeVariables, preRequestResult.runtimeVariables);
+              }
+              if (preRequestResult.envVariables) {
+                Object.assign(envVars, preRequestResult.envVariables as Record<string, string>);
+              }
+              if (preRequestResult.skipRequest) {
+                return {
+                  status: 0,
+                  statusText: 'Skipped',
+                  headers: {},
+                  data: null,
+                  responseTime: 0
+                };
               }
 
               const runnerInnerPostScriptContentType = innerScriptRequest.headers['Content-Type'] || innerScriptRequest.headers['content-type'] || '';
@@ -2095,6 +2107,7 @@ const registerNetworkIpc = (): void => {
                   .join('&');
               }
 
+              abortController.signal.throwIfAborted();
               const result = await executeRequest(innerScriptRequest as unknown as BrunoRequest, innerContext);
               await handleNetworkFailure(result, innerScriptRequest, innerScriptContext);
 
@@ -2160,7 +2173,9 @@ const registerNetworkIpc = (): void => {
             let nextRequestName: string | undefined;
 
             try {
-              const preRequestResult = await runPreRequestScript(scriptRequest, scriptContext);
+              const preRequestResult = await waitForProxyResolution(
+                () => runPreRequestScript(scriptRequest, scriptContext), abortController.signal
+              );
 
               sendToWebview('main:run-folder-event', {
                 type: 'test-results-pre-request',
@@ -2179,6 +2194,10 @@ const registerNetworkIpc = (): void => {
                   responseReceived: {},
                   ...eventData
                 });
+                if (preRequestResult.stopExecution) {
+                  stopRunnerExecution = true;
+                  break;
+                }
                 currentRequestIndex++;
                 continue;
               }
@@ -2236,6 +2255,7 @@ const registerNetworkIpc = (): void => {
                 .join('&');
             }
 
+            abortController.signal.throwIfAborted();
             const requestSent = buildRequestSnapshot(scriptRequest);
 
             sendToWebview('main:run-folder-event', {
@@ -2245,13 +2265,7 @@ const registerNetworkIpc = (): void => {
             });
 
             if (delay && !Number.isNaN(delay) && delay > 0) {
-              await new Promise<void>((resolve, reject) => {
-                const timeout = setTimeout(resolve, delay);
-                abortController.signal.addEventListener('abort', () => {
-                  clearTimeout(timeout);
-                  reject(new Error('Cancelled'));
-                });
-              });
+              await waitForDelay(delay, undefined, { signal: abortController.signal });
             }
 
             const context: RequestContext = {
@@ -2271,6 +2285,7 @@ const registerNetworkIpc = (): void => {
             };
 
             // Use scriptRequest so pre-request script changes are respected
+            abortController.signal.throwIfAborted();
             const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context, { runnerContext: { isRunningFolder: true, delay } });
             if (scriptRequest.oauth2Credentials) {
               publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid });

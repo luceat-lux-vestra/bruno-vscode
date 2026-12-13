@@ -8,6 +8,7 @@ import {
   getOAuth2TokenUsingImplicitGrant,
   refreshOauth2Token,
   clearOauth2Credentials,
+  oauth2Store,
   getStoredOauth2Credentials,
   isTokenExpired,
   placeOAuth2Token,
@@ -124,6 +125,11 @@ export function registerOAuth2Handlers(): void {
   registerHandler('clear-oauth2-cache', async (args) => {
     const [collectionUid, url, credentialsId] = args as [string, string, string];
     if (!await clearOauth2Credentials({ collectionUid, url, credentialsId })) {
+      if (oauth2Store.credentialUrls(collectionUid, credentialsId)?.has(url) === false) {
+        for (const view of stateManager.collectionWebviews(collectionUid)) {
+          stateManager.sendTo(view, 'main:credentials-clear', { collectionUid, url, credentialsId });
+        }
+      }
       throw new Error('Unable to clear OAuth2 credentials');
     }
     publishOAuth2Update(null, { collectionUid, url, credentialsId, credentials: null, credentialsRetained: false });

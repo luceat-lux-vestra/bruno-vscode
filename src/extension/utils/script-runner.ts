@@ -5,7 +5,8 @@ import isEqual from 'lodash/isEqual';
 import { sendToWebview, broadcastToAllWebviews } from '../ipc/handlers';
 import { setRuntimeVariables } from '../store/runtime-variables';
 import logsStore, { LogLevel } from '../store/logs';
-import { clearOauth2Credentials } from './oauth2';
+import { clearOauth2Credentials, oauth2Store } from './oauth2';
+import { stateManager } from '../webview/state-manager';
 import type { ScriptErrorContext } from '@bruno-types';
 
 const decomment = (script: string): string => {
@@ -144,10 +145,26 @@ export interface OAuth2CredentialRequest {
   oauth2CredentialVariables?: Record<string, unknown>;
 }
 
-const resetOauth2Credentials = async (credentialIds: string[], request: OAuth2CredentialRequest, context: ScriptContext): Promise<void> => {
-  for (const credentialsId of credentialIds) {
-    if (!await clearOauth2Credentials({ collectionUid: context.collectionUid, credentialsId })) {
-      throw new Error('Unable to clear OAuth2 credentials');
+const resetOauth2Credentials = async (credentialIds: string[], request: OAuth2CredentialRequest, context: ScriptContext): Promise<string | undefined> => {
+  const { collectionUid } = context;
+  let failure: string | undefined;
+  for (const credentialsId of new Set(credentialIds)) {
+    const before = oauth2Store.credentialUrls(collectionUid, credentialsId);
+    const saved = await clearOauth2Credentials({ collectionUid, credentialsId });
+    const current = oauth2Store.credentialUrls(collectionUid, credentialsId);
+    if (!saved || !current) {
+      failure = 'Unable to clear OAuth2 credentials';
+    }
+    if (!current) {
+      continue;
+    }
+    // A grant issued during persistence belongs to a later version. Never
+    // send a wildcard clear when the host has replacement credentials.
+    const removed = current.size ? [...(before ?? [])].filter((url) => !current.has(url)) : [undefined];
+    for (const view of stateManager.collectionWebviews(collectionUid)) {
+      for (const url of removed) {
+        stateManager.sendTo(view, 'main:credentials-clear', { collectionUid, credentialsId, url });
+      }
     }
     if (request.oauth2Credentials?.credentialsId === credentialsId) {
       request.oauth2Credentials = null;
@@ -159,8 +176,9 @@ const resetOauth2Credentials = async (credentialIds: string[], request: OAuth2Cr
         delete credentialVariables[key];
       }
     }
-    broadcastToAllWebviews('main:credentials-clear', { collectionUid: context.collectionUid, credentialsId });
   }
+
+  return failure;
 };
 
 export const runPreRequestScript = async (
@@ -199,12 +217,13 @@ export const runPreRequestScript = async (
     );
 
     emitScriptVariableUpdates(result, context, envVarsBefore);
-    await resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
+    const resetError = await resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
 
     emitScriptTestResults('main:pre-request-test-results', (result as any).results, context);
 
     return {
-      success: true,
+      success: !resetError,
+      ...(resetError && { error: resetError }),
       skipRequest: result.skipRequest,
       stopExecution: result.stopExecution,
       nextRequestName: result.nextRequestName,
@@ -336,12 +355,13 @@ export const runPostResponseScript = async (
     );
 
     emitScriptVariableUpdates(result, context, envVarsBefore);
-    await resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
+    const resetError = await resetOauth2Credentials(result.oauth2CredentialsToReset ?? [], request, context);
 
     emitScriptTestResults('main:post-response-test-results', (result as any).results, context);
 
     return {
-      success: true,
+      success: !resetError,
+      ...(resetError && { error: resetError }),
       stopExecution: result.stopExecution,
       nextRequestName: result.nextRequestName,
       envVariables: result.envVariables,

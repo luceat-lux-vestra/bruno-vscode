@@ -148,6 +148,22 @@ class Oauth2Store {
     }
   }
 
+  // Memento can update its readable cache before the persistence promise
+  // settles. A failed read must never be interpreted as an empty cache.
+  credentialUrls(collectionUid: string, credentialsId: string): Set<string> | undefined {
+    try {
+      const collections = extensionContext?.globalState.get<OAuth2DataForCollection[]>('oauth2.collections', []);
+      if (!Array.isArray(collections)) {
+        return undefined;
+      }
+      const entries = collections.find((entry) => entry.collectionUid === collectionUid)?.credentials ?? [];
+
+      return new Set(entries.filter((entry) => entry.credentialsId === credentialsId).map((entry) => entry.url));
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Without a url, clears every entry for the credentialsId (bru.resetOauth2Credential). */
   async clearCredentialsForCollection({ collectionUid, url, credentialsId }: {
     collectionUid: string;

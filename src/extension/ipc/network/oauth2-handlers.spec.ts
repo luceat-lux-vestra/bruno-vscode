@@ -4,7 +4,7 @@ import { setExtensionContext } from '../../store/oauth2';
 import { stateManager } from '../../webview/state-manager';
 import { OAuth2AuthorizationError, oauth2Store } from '../../utils/oauth2';
 import { publishOAuth2Update, registerOAuth2Handlers } from './oauth2-handlers';
-import { clearCurrentWebview, clearHandlers, handleInvoke, setCurrentWebview } from '../handlers';
+import { clearCurrentWebview, clearHandlers, handleInvoke, setCurrentWebview, setMessageSender } from '../handlers';
 
 vi.mock('../../utils/script-runner', () => ({
   runPreRequestScript: async () => ({ success: true }),
@@ -147,4 +147,82 @@ it('keeps failed folder-run refresh and browser diagnostics on the initiating vi
     })]
   }));
   expect(peer.postMessage.mock.calls[0][0].args[0]).not.toHaveProperty('debugInfo');
+});
+
+it('reconciles a rejected write when Memento already applied the deletion', async () => {
+  const peer = open(key.collectionUid);
+  const other = open('other');
+  let cache: unknown = [{ collectionUid: key.collectionUid, credentials: [key] }];
+  setExtensionContext({ globalState: {
+    get: () => cache,
+    update: async (_key: string, value: unknown) => {
+      cache = value;
+      throw new Error('write failed');
+    }
+  } } as unknown as ExtensionContext);
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  registerOAuth2Handlers();
+  await expect(handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]))
+    .rejects.toThrow('Unable to clear OAuth2 credentials');
+  expect(peer.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'event', channel: 'main:credentials-clear', args: [key] });
+  expect(other.postMessage).not.toHaveBeenCalled();
+});
+
+const requestItem = (uid: string) => ({
+  uid, type: 'http-request', name: uid, pathname: '/collection/' + uid + '.bru',
+  request: { url: 'http://127.0.0.1:1', method: 'GET', auth: { mode: 'oauth2', oauth2: { grantType: 'authorization_code' } } }
+});
+
+it('cancels a queued request without waiting for script persistence or sending after it settles', async () => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const scripts = await import('../../utils/script-runner');
+  const oauth = await import('./oauth2-handlers');
+  const authorize = vi.spyOn(oauth, 'applyOAuth2ToRequest').mockRejectedValue(new Error('unexpected transport'));
+  const send = vi.fn();
+  setMessageSender(send);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const pre = vi.spyOn(scripts, 'runPreRequestScript').mockImplementationOnce(async () => {
+    await pending;
+    return { success: true };
+  });
+  registerNetworkIpc();
+  const item = requestItem('outer');
+  const result = handleInvoke('send-http-request', [item, { uid: key.collectionUid, pathname: '/collection', items: [item] }, null]);
+  await vi.waitFor(() => expect(pre).toHaveBeenCalled());
+  const queued = send.mock.calls.find(([, event]) => event.type === 'request-queued')![1];
+  await handleInvoke('cancel-http-request', [queued.cancelTokenUid]);
+  await expect(result).resolves.toMatchObject({ error: 'Request cancelled' });
+  release();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(send.mock.calls.some(([, event]) => event.type === 'request-sent')).toBe(false);
+  expect(authorize).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('rejects nested requests before transport when a reset fails (folder=%s)', async (folderRun) => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const scripts = await import('../../utils/script-runner');
+  const oauth = await import('./oauth2-handlers');
+  const authorize = vi.spyOn(oauth, 'applyOAuth2ToRequest').mockRejectedValue(new Error('unexpected transport'));
+  const outer = requestItem('outer');
+  const inner = requestItem('inner');
+  const folder = { uid: 'folder', items: [outer] };
+  const collection = { uid: key.collectionUid, pathname: '/collection', items: [folderRun ? folder : outer, inner] };
+  const nested = vi.fn();
+  vi.spyOn(scripts, 'runPreRequestScript').mockImplementationOnce(async (_request, context) => {
+    try {
+      await context.runRequestByItemPathname!('inner.bru');
+    } catch (error) {
+      nested((error as Error).message);
+    }
+    return { success: true, skipRequest: true };
+  }).mockResolvedValueOnce({ success: false, error: 'Unable to clear OAuth2 credentials', skipRequest: true });
+  registerNetworkIpc();
+  if (folderRun) {
+    await handleInvoke('renderer:run-collection-folder', [folder, collection, null, false]);
+  } else {
+    await handleInvoke('send-http-request', [outer, collection, null]);
+  }
+  await vi.waitFor(() => expect(nested).toHaveBeenCalledWith('Unable to clear OAuth2 credentials'));
+  expect(authorize).not.toHaveBeenCalled();
 });

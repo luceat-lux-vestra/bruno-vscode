@@ -474,7 +474,7 @@ const useIpcEvents = () => {
     });
 
     const removeCollectionOauth2CredentialsClearListener = ipcRenderer.on('main:credentials-clear', (val: unknown) => {
-      dispatch(collectionClearOauth2Credentials(val as { collectionUid: string; credentialsId: string }));
+      dispatch(collectionClearOauth2Credentials(val as { collectionUid: string; credentialsId: string; url?: string }));
     });
 
     const removeCollectionOauth2CredentialsUpdatesListener = ipcRenderer.on('main:credentials-update', (val: unknown) => {
