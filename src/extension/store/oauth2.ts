@@ -36,13 +36,14 @@ const readSnapshot = (state: StorageState): OAuth2DataForCollection[] => {
 };
 // Memento persists the entire value, not individual credentials. Serialize
 // mutations and build each write from the last acknowledged snapshot.
+type MutationResult = boolean | 'superseded';
 const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]) => OAuth2DataForCollection[] | undefined,
-  verify?: (observed: OAuth2DataForCollection[], previous: OAuth2DataForCollection[]) => boolean): Promise<boolean> => {
-  const run = async () => {
+  verify?: (observed: OAuth2DataForCollection[], previous: OAuth2DataForCollection[]) => boolean): Promise<MutationResult> => {
+  const run = async (): Promise<MutationResult> => {
     try {
       const previous = readSnapshot(state);
       const next = change(previous);
-      if (!next) return false;
+      if (!next) return 'superseded';
       if (next === previous) return true;
       // VS Code may JSON-clone a value on update. Capture the actual local
       // cache object, not the argument. External notifications replace it.
@@ -61,7 +62,8 @@ const mutate = (state: StorageState, change: (current: OAuth2DataForCollection[]
         state.rejected = undefined;
         // An external notification can replace the value before the flush.
         // Acknowledgement alone does not prove this mutation was applied.
-        return verify ? verify(observed, previous) : isDeepStrictEqual(JSON.parse(JSON.stringify(observed)), expected);
+        const applied = verify ? verify(observed, previous) : isDeepStrictEqual(JSON.parse(JSON.stringify(observed)), expected);
+        return applied ? true : 'superseded';
       } catch {
         const observed = readMemento(state);
         if (local && observed === local) {
@@ -167,7 +169,7 @@ class Oauth2Store {
     url: string;
     credentialsId: string;
     credentials?: Record<string, unknown>;
-  }): (OAuth2DataForCollection & { persistence?: Promise<boolean> }) | undefined {
+  }): (OAuth2DataForCollection & { persistence?: Promise<MutationResult> }) | undefined {
     if (!storage) return undefined;
     try {
       const serialized = safeStringifyJSON(credentials);
@@ -184,6 +186,10 @@ class Oauth2Store {
         const credentials = (current.credentials ?? []).filter((c) => c.url !== url || c.credentialsId !== credentialsId);
         return [...collections.filter((item) => item.collectionUid !== collectionUid),
           { ...current, credentials: [...credentials, entry] }];
+      }, (observed) => {
+        const current = observed.find((item) => item.collectionUid === collectionUid)?.credentials
+          ?.find((item) => item.url === url && item.credentialsId === credentialsId);
+        return isDeepStrictEqual(current, entry);
       });
       return { collectionUid, persistence };
     } catch (err) {
@@ -240,7 +246,7 @@ class Oauth2Store {
         if (expected !== undefined) return remaining.length === 0;
         return targeted(previous).every((original) => !remaining.some((entry) => isDeepStrictEqual(entry, original)));
       });
-      return success ? { collectionUid } : undefined;
+      return success === true ? { collectionUid } : undefined;
     } catch (err) {
       console.error('error clearing oauth2 credentials from cache', err);
       return undefined;

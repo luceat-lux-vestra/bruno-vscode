@@ -92,7 +92,7 @@ const pendingGrants = new Set<PendingGrant>();
 // The readable Memento cache can contain an unacknowledged write. Block its
 // use until persistence completes, and quarantine a rejected write until an
 // explicit clear or a new successful save replaces it.
-type CredentialWrite = CredentialKey & { completion: Promise<boolean>; failed: boolean };
+type CredentialWrite = CredentialKey & { completion: Promise<boolean>; quarantine: Promise<boolean>; failed: boolean };
 const credentialWrites = new Map<string, CredentialWrite>();
 type ClearScope = Omit<CredentialKey, 'url'> & { url?: string; completion: Promise<boolean> };
 const activeClears = new Set<ClearScope>();
@@ -201,15 +201,22 @@ export const persistOauth2Credentials = async ({ collectionUid, url, credentials
   if (!saved) return false;
   const key = { collectionUid, url, credentialsId };
   const id = credentialKey(key);
-  const write: CredentialWrite = { ...key, failed: false, completion: Promise.resolve(saved.persistence ?? true) };
+  const outcome = Promise.resolve(saved.persistence ?? true);
+  const write: CredentialWrite = { ...key, failed: false,
+    completion: outcome.then((result) => result === true),
+    quarantine: outcome.then((result) => result === false) };
   credentialWrites.set(id, write);
   const persisted = await write.completion;
+  const quarantine = await write.quarantine;
   if (credentialWrites.get(id) === write) {
     if (persisted) {
       supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange }, owner);
       credentialWrites.delete(id);
-    } else {
+    } else if (quarantine) {
       write.failed = true;
+    } else {
+      // Acknowledgement superseded by another window is not a failed grant.
+      credentialWrites.delete(id);
     }
   }
   return persisted;
@@ -225,31 +232,34 @@ const clearCredentialWrite = async (scope: Omit<ClearScope, 'completion'>, expec
   for (const write of credentialWrites.values()) {
     if (matchesClear(scope, write)) keys.add(write.url);
   }
-  const clearing: [string, CredentialWrite, CredentialWrite | undefined][] = [];
+  const clearing: [string, CredentialWrite][] = [];
+  // Capture the previous operation's eventual outcome, not its mere presence.
+  // A clear queued behind a successful save or another failed explicit clear
+  // must not quarantine an acknowledged grant.
+  const remaining = completion.then((cleared) => cleared ? undefined : oauth2Store.credentialUrls(collectionUid, credentialsId));
   for (const target of keys) {
     const key = { collectionUid, url: target, credentialsId };
     const id = credentialKey(key);
-    const guard: CredentialWrite = { ...key, failed: false, completion };
     const prior = credentialWrites.get(id);
+    const quarantine = completion.then(async (cleared) => {
+      if (cleared || (await remaining)?.has(target) === false) return false;
+      if (expected === undefined) return prior ? await prior.quarantine : false;
+      const current = oauth2Store.getCredentialsForCollection(key) as Record<string, unknown> | null;
+      return !current || sameCredentials(current, expected ?? {});
+    });
+    const guard: CredentialWrite = { ...key, failed: false, completion, quarantine };
     credentialWrites.set(id, guard);
-    clearing.push([id, guard, prior]);
+    clearing.push([id, guard]);
   }
   try {
     const cleared = await completion;
-    const remaining = cleared ? undefined : oauth2Store.credentialUrls(collectionUid, credentialsId);
-    for (const [id, guard, prior] of clearing) {
+    for (const [id, guard] of clearing) {
+      const quarantine = await guard.quarantine;
       if (credentialWrites.get(id) !== guard) continue;
-      const current = !cleared && expected !== undefined
-        ? oauth2Store.getCredentialsForCollection(guard) as Record<string, unknown> | null
-        : null;
-      // Explicit clear failure preserves an acknowledged grant. Automatic
-      // invalidation must not reuse the same invalid token on failure.
-      if (cleared || remaining?.has(guard.url) === false ||
-          (expected === undefined && !prior) ||
-          (expected !== undefined && current && !sameCredentials(current, expected ?? {}))) {
-        credentialWrites.delete(id);
-      } else {
+      if (quarantine) {
         guard.failed = true;
+      } else {
+        credentialWrites.delete(id);
       }
     }
     return cleared;

@@ -1409,7 +1409,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
       external.find((entry: { collectionUid: string }) => entry.collectionUid === key.collectionUid).credentials[0].data = JSON.stringify({ access_token: 'new' });
       cache = external;
       release();
-      expect(await saving).toBe(false);
+      expect(await saving).toBe(true);
       expect(await clearing).toBeUndefined();
       expect(oauth2Store.getCredentialsForCollection(key)).toMatchObject({ access_token: 'new' });
     } finally {
@@ -1458,6 +1458,67 @@ describe('OAuth2 refresh credential lifecycle', () => {
       release();
       await clearOauth2Credentials(key);
       await clearOauth2Credentials(other);
+      encrypt.mockRestore();
+      decrypt.mockRestore();
+      setExtensionContext(null);
+    }
+  });
+
+  test.each(['save-then-clear', 'two-clears'] as const)('failed explicit clear does not quarantine a saved grant (%s)', async (mode) => {
+    const key = { collectionUid: 'clear-guard-' + mode, url: 'https://token.test', credentialsId: 'default' };
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      if (mode === 'save-then-clear') {
+        update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+        const saving = persistOauth2Credentials({ ...key, credentials: { access_token: 'saved' } });
+        const clearing = clearOauth2Credentials(key);
+        update.mockRejectedValueOnce(new Error('clear failed'));
+        release();
+        expect(await saving).toBe(true);
+        expect(await clearing).toBe(false);
+      } else {
+        expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'saved' } })).toBe(true);
+        update.mockImplementationOnce(async () => { await gate; throw new Error('first clear failed'); });
+        const first = clearOauth2Credentials(key);
+        const second = clearOauth2Credentials(key);
+        update.mockRejectedValueOnce(new Error('second clear failed'));
+        release();
+        expect(await first).toBe(false);
+        expect(await second).toBe(false);
+      }
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'saved' });
+    } finally {
+      release();
+      await clearOauth2Credentials(key);
+      setExtensionContext(null);
+    }
+  });
+
+  test('a superseded save leaves the external replacement readable', async () => {
+    const key = { collectionUid: 'external-save', url: 'https://token.test', credentialsId: 'default' };
+    let cache: unknown = [];
+    const update = vi.fn(async (_name: string, value: unknown) => { cache = value; });
+    setExtensionContext({ globalState: { get: () => cache, update } } as unknown as ExtensionContext);
+    const encrypt = vi.spyOn(encryption, 'encryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    const decrypt = vi.spyOn(encryption, 'decryptStringSafe').mockImplementation((value) => ({ success: true, value }));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      update.mockImplementationOnce(async (_name, value) => { cache = value; await gate; });
+      const saving = persistOauth2Credentials({ ...key, credentials: { access_token: 'local' } });
+      const external = JSON.parse(JSON.stringify(cache));
+      external[0].credentials[0].data = JSON.stringify({ access_token: 'external' });
+      cache = external;
+      release();
+      expect(await saving).toBe(false);
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ access_token: 'external' });
+    } finally {
+      release();
+      await clearOauth2Credentials(key);
       encrypt.mockRestore();
       decrypt.mockRestore();
       setExtensionContext(null);
