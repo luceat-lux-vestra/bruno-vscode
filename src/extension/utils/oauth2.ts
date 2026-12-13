@@ -258,6 +258,15 @@ const clearCredentialWrite = async (scope: Omit<ClearScope, 'completion'>, expec
   }
 };
 
+const automaticClearFailure = (key: CredentialKey, expected: Record<string, unknown> | null,
+  debugInfo?: OAuth2TokenResult['debugInfo']): OAuth2TokenResult & { superseded?: boolean } => {
+  const latest = oauth2Store.getCredentialsForCollection(key) as Record<string, unknown> | null;
+  if (latest === null || !expected || !sameCredentials(latest, expected)) {
+    return { ...supersededGrant(key, debugInfo), superseded: true };
+  }
+  return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR, debugInfo };
+};
+
 export const clearOauth2Credentials = (scope: Omit<ClearScope, 'completion'>): Promise<boolean> => {
   supersedeGrants(scope.collectionUid, scope.url, scope.credentialsId);
   return clearCredentialWrite(scope);
@@ -636,7 +645,7 @@ const resolveStoredCredentials = async ({
     } else if (autoRefreshToken && !storedCredentials.refresh_token) {
       if (autoFetchToken) {
         if (!await clearCredentialWrite(key, storedCredentials)) {
-          return { shouldFetch: false, result: { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR } };
+          return { shouldFetch: false, result: automaticClearFailure(key, storedCredentials) };
         }
         if (pending.cleared) return { shouldFetch: false, result: supersededGrant(key, undefined) };
 
@@ -646,7 +655,7 @@ const resolveStoredCredentials = async ({
       return { shouldFetch: false, result: { collectionUid, url, credentials: storedCredentials, credentialsId } };
     } else if (!autoRefreshToken && autoFetchToken) {
       if (!await clearCredentialWrite(key, storedCredentials)) {
-        return { shouldFetch: false, result: { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR } };
+        return { shouldFetch: false, result: automaticClearFailure(key, storedCredentials) };
       }
       if (pending.cleared) return { shouldFetch: false, result: supersededGrant(key, undefined) };
 
@@ -1001,7 +1010,7 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
       if (autoFetchToken) {
         pending.renewing = true;
         if (!await clearCredentialWrite(key, stored)) {
-          return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR };
+          return automaticClearFailure(key, stored);
         }
         if (pending.cleared) return supersededGrant(key, undefined);
         invalidated = stored;
@@ -1159,11 +1168,7 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
           }
         }
         if (!await clearCredentialWrite(key, credentials)) {
-          const latest = oauth2Store.getCredentialsForCollection(key) as Record<string, unknown> | null;
-          if (latest && !sameCredentials(latest, credentials)) {
-            return { ...supersededGrant(key, debugInfo), superseded: true };
-          }
-          return { ...key, credentials: null, credentialsRetained: true, error: CREDENTIAL_STORAGE_ERROR, debugInfo };
+          return automaticClearFailure(key, credentials, debugInfo);
         }
         if (pending.cleared) {
           return { ...supersededGrant(key, debugInfo), superseded: true };

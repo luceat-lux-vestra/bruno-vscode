@@ -220,7 +220,7 @@ class Oauth2Store {
         const current = collections.find((entry) => entry.collectionUid === collectionUid);
         if (expected !== undefined) {
           const entry = current?.credentials?.find((item) => item.url === url && item.credentialsId === credentialsId);
-          if (!entry) return collections;
+          if (!entry) return expected === null ? collections : undefined;
           const decoded = decryptStringSafe(entry.data);
           if (!decoded.success || !isDeepStrictEqual(safeParseJSON(decoded.value), expected)) return undefined;
         }
@@ -235,6 +235,9 @@ class Oauth2Store {
           .filter((entry) => entry.credentialsId === credentialsId && (url === undefined || entry.url === url));
       const success = await mutate(state, remove, (observed, previous) => {
         const remaining = targeted(observed);
+        // Automatic renewal may proceed only after removing its own baseline
+        // and observing an empty slot, not a concurrently issued grant.
+        if (expected !== undefined) return remaining.length === 0;
         return targeted(previous).every((original) => !remaining.some((entry) => isDeepStrictEqual(entry, original)));
       });
       return success ? { collectionUid } : undefined;
