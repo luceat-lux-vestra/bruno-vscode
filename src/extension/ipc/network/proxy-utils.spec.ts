@@ -721,7 +721,7 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
-  it('does not start CONNECT when TLS preparation consumes the deadline', async () => {
+  it.each([false, true])('does not start CONNECT when TLS preparation consumes the deadline (throws=%s)', async (throws) => {
     const agent = createRequestAgent(new URL('https://target.test'), new URL('http://proxy.test:8080'), {}) as HttpsProxyAgent<string>;
     const request = Object.create(http.ClientRequest.prototype) as http.ClientRequest;
     const context = tls.createSecureContext();
@@ -731,6 +731,7 @@ describe('proxy routing using the shared requests package', () => {
     vi.useFakeTimers({ toFake: ['performance'] });
     const prepare = vi.spyOn(tls, 'createSecureContext').mockImplementation(() => {
       vi.advanceTimersByTime(101);
+      if (throws) throw new Error('TLS context setup failed');
 
       return context;
     });

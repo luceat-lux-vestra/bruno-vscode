@@ -477,9 +477,14 @@ export const enablePendingProxyCancellation = (
       pending?.onStart();
       // Bind verification to the destination IP without setting IP-based SNI.
       const destination = options.host;
-      const destinationOptions = options.secureEndpoint && !options.secureContext
-        ? { ...options, secureContext: tls.createSecureContext(options) }
-        : options;
+      let destinationOptions = options;
+      try {
+        if (options.secureEndpoint && !options.secureContext) {
+          destinationOptions = { ...options, secureContext: tls.createSecureContext(options) };
+        }
+      } catch (error) {
+        throw classifyProxyConnectionFailure(error, signal, pending?.deadline);
+      }
       const verify = destinationOptions.secureEndpoint && destination && net.isIP(destination)
         ? { ...destinationOptions, servername: '', checkServerIdentity: (_host: string, cert: tls.PeerCertificate) =>
             (destinationOptions.checkServerIdentity || tls.checkServerIdentity)(destination, cert) }
@@ -498,7 +503,12 @@ export const enablePendingProxyCancellation = (
       signal?.throwIfAborted();
       pending?.onStart();
       const secureProxy = proxy.protocol === 'https:';
-      const secureContext = secureProxy ? tls.createSecureContext({ ca: proxyOptions.ca }) : undefined;
+      let secureContext: tls.SecureContext | undefined;
+      try {
+        secureContext = secureProxy ? tls.createSecureContext({ ca: proxyOptions.ca }) : undefined;
+      } catch (error) {
+        throw classifyProxyConnectionFailure(error, signal, pending?.deadline);
+      }
       signal?.throwIfAborted();
       // TLS cancellation is handled by the abortable event wait below; it
       // destroys the socket in the catch path without relying on TLS signal options.

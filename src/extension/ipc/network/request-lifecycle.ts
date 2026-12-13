@@ -363,8 +363,28 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   stream.prependOnceListener('end', onDecodedSettlement);
   stream.prependOnceListener('error', onDecodedSettlement);
   stream.prependOnceListener('close', onDecodedSettlement);
-  // Attach the iterator before destruction so its error handler owns abort.
-  const reading = (async () => {
+  // Node's async iterator can report an empty successful result if destroy()
+  // was called before iteration, even while the asynchronous _destroy is pending.
+  // Observe actual termination in that case, not the iterator's early return.
+  const prematureClose = () => Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+  const reading = stream.destroyed && !stream.readableEnded ? new Promise<void>((_resolve, reject) => {
+    const cleanup = () => {
+      stream.off('error', failed);
+      stream.off('close', closed);
+    };
+    const failed = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const closed = () => failed(stream.errored ?? prematureClose());
+    if (stream.closed) {
+      closed();
+    } else {
+      // Keep observing late errors even if the caller times out first.
+      stream.once('error', failed);
+      stream.once('close', closed);
+    }
+  }) : (async () => {
     for await (const chunk of stream) {
       if (retainBody && !timeout && !canceled) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));

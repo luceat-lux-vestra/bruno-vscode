@@ -250,7 +250,7 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
-  it('bounds a custom adapter body whose destruction already started', async () => {
+  it.each(['timeout', 'close', 'cancel'] as const)('bounds a custom adapter body whose destruction already started (%s)', async (mode) => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     let releaseDestroy: (() => void) | undefined;
     const stream = new PassThrough({ destroy(error, callback) {
@@ -261,9 +261,18 @@ describe('waitForOutgoingRequest', () => {
       expect(stream.destroyed).toBe(true);
       expect(stream.closed).toBe(false);
       trackAdapterResponseBody(stream, undefined, createRequestDeadline(100)!);
-      const result = readResponseBody(stream, undefined);
-      const assertion = expect(result).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
-      await vi.advanceTimersByTimeAsync(100);
+      const controller = new AbortController();
+      const result = readResponseBody(stream, undefined, controller.signal);
+      const assertion = expect(result).rejects.toMatchObject({ code: mode === 'timeout' ? AxiosError.ECONNABORTED
+        : mode === 'cancel' ? AxiosError.ERR_CANCELED : 'ERR_STREAM_PREMATURE_CLOSE' });
+      if (mode === 'timeout') {
+        await vi.advanceTimersByTimeAsync(100);
+      } else if (mode === 'cancel') {
+        controller.abort();
+      } else {
+        releaseDestroy?.();
+        releaseDestroy = undefined;
+      }
       await assertion;
     } finally {
       releaseDestroy?.();
