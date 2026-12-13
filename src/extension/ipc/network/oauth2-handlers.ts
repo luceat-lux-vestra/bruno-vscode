@@ -1,5 +1,6 @@
 import type { Webview } from 'vscode';
 import { CanceledError } from 'axios';
+import { waitForProxyResolution } from './request-lifecycle';
 import { stateManager } from '../../webview/state-manager';
 import { registerHandler } from '../handlers';
 import {
@@ -57,7 +58,7 @@ const resolveCertsAndProxyConfigFromPayload = (
 
 // A request can finish after a manual fetch or clear. Publish the current
 // stored state to this collection, keeping exchange details on the origin.
-export const publishOAuth2Update = async (origin: Webview | null, update: OAuth2CredentialsUpdate): Promise<void> => {
+const reconcileOAuth2Update = async (origin: Webview | null, update: OAuth2CredentialsUpdate, signal?: AbortSignal): Promise<void> => {
   const { collectionUid, itemUid, folderUid, url, credentialsId, error, debugInfo, runnerExecutionId } = update;
   const key = { collectionUid, url, credentialsId };
   const changed = update.credentialsRetained === false || (update.credentials && !update.credentialsRetained);
@@ -77,10 +78,25 @@ export const publishOAuth2Update = async (origin: Webview | null, update: OAuth2
     const payload: OAuth2CredentialsUpdate = {
       ...key, itemUid, folderUid: folderUid ?? null, credentialsRetained,
       ...(!credentialsRetained && { credentials: current }),
-      ...(view === origin && { error, debugInfo, ...(runnerExecutionId && { runnerExecutionId }) })
+      ...(view === origin && !signal?.aborted && { error, debugInfo, ...(runnerExecutionId && { runnerExecutionId }) })
     };
     stateManager.sendTo(view, 'main:credentials-update', payload);
   }
+};
+
+// The shared reconciliation owns persistence; a request owns only its wait.
+// Even when a stopped request returns, editors receive the acknowledged state.
+export const publishOAuth2Update = (origin: Webview | null, update: OAuth2CredentialsUpdate, signal?: AbortSignal): Promise<void> => {
+  const publication = reconcileOAuth2Update(origin, update, signal);
+  if (!signal) {
+    return publication;
+  }
+  return waitForProxyResolution(() => publication, signal).catch((error) => {
+    if (!signal.aborted) {
+      throw error;
+    }
+    void publication.catch(() => console.error('Unable to reconcile OAuth2 credential state'));
+  });
 };
 
 export function registerOAuth2Handlers(): void {
@@ -306,6 +322,23 @@ export async function applyOAuth2ToRequest(
 
   if (!grantType) return;
   let result: OAuth2TokenResult | null = null;
+  // The operation honors cancellation during preparation and browser auth.
+  // A started token exchange owns its bounded completion and storage guards.
+  const acquire = async (start: () => Promise<OAuth2TokenResult>): Promise<OAuth2TokenResult> => {
+    if (signal?.aborted) {
+      throw new CanceledError();
+    }
+    const operation = start();
+    try {
+      return await waitForProxyResolution(() => operation, signal);
+    } catch (error) {
+      if (signal?.aborted) {
+        void operation.then((settled) => publishOAuth2Update(null, settled))
+          .catch(() => { /* A cancelled exchange may reject before dispatch. */ });
+      }
+      throw error;
+    }
+  };
 
   const key = { collectionUid, url: grantType === 'implicit' ? oauth2.authorizationUrl || '' : url, credentialsId: effectiveCredentialsId };
   let cleared = false;
@@ -333,9 +366,9 @@ export async function applyOAuth2ToRequest(
 
     // Expired or missing — delegate to grant type function (handles auto-refresh/auto-fetch)
     if (grantType === 'client_credentials') {
-      result = await getOAuth2TokenUsingClientCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal });
+      result = await acquire(() => getOAuth2TokenUsingClientCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
     } else {
-      result = await getOAuth2TokenUsingPasswordCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal });
+      result = await acquire(() => getOAuth2TokenUsingPasswordCredentials({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
     }
   } else if (grantType === 'authorization_code' || grantType === 'implicit') {
     const storedUrl = grantType === 'implicit' ? (oauth2.authorizationUrl || '') : url;
@@ -350,9 +383,9 @@ export async function applyOAuth2ToRequest(
     // Auto-fetch for browser flows when autoFetchToken is true
     if (autoFetchToken) {
       if (grantType === 'authorization_code') {
-        result = await getOAuth2TokenUsingAuthorizationCode({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal });
+        result = await acquire(() => getOAuth2TokenUsingAuthorizationCode({ request: interpolatedRequest, collectionUid, resolveCertsAndProxyConfig, signal }));
       } else {
-        result = await getOAuth2TokenUsingImplicitGrant({ request: interpolatedRequest, collectionUid, signal });
+        result = await acquire(() => getOAuth2TokenUsingImplicitGrant({ request: interpolatedRequest, collectionUid, signal }));
       }
     } else if (stored) {
       // Return expired token if autoFetchToken is disabled
@@ -364,7 +397,12 @@ export async function applyOAuth2ToRequest(
     }
   }
 
-  if (signal?.aborted) throw new CanceledError();
+  if (signal?.aborted) {
+    if (result) {
+      void publishOAuth2Update(null, result).catch(() => console.error('Unable to reconcile OAuth2 credential state'));
+    }
+    throw new CanceledError();
+  }
   // Place token and populate credential variables for script access
   if (result?.credentials) {
     placeOAuth2Token(request as { headers?: Record<string, string>; url?: string }, result.credentials, oauth2);

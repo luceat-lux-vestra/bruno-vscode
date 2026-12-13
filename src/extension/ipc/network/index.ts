@@ -1302,7 +1302,7 @@ const registerNetworkIpc = (): void => {
       const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context);
       const oauth2Credentials = scriptRequest.oauth2Credentials;
       if (oauth2Credentials) {
-        await publishOAuth2Update(origin, { ...oauth2Credentials, collectionUid, itemUid });
+        await publishOAuth2Update(origin, { ...oauth2Credentials, collectionUid, itemUid }, abortController.signal);
       }
 
       await handleNetworkFailure(result, scriptRequest, scriptContext);
@@ -2329,7 +2329,7 @@ const registerNetworkIpc = (): void => {
             abortController.signal.throwIfAborted();
             const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context, { runnerContext: { isRunningFolder: true, delay } });
             if (scriptRequest.oauth2Credentials) {
-              await publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid, runnerExecutionId: cancelTokenUid });
+              await publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid, runnerExecutionId: cancelTokenUid }, abortController.signal);
             }
             if (result.status === 0) {
               abortController.signal.throwIfAborted();

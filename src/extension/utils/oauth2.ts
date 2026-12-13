@@ -396,7 +396,8 @@ const fetchTokenFromUrl = async (
   requestConfig: TokenRequestConfig,
   resolveCertsAndProxyConfig?: ResolveCertsAndProxyConfig,
   exchange?: ExchangeInput,
-  callerSignal?: AbortSignal
+  callerSignal?: AbortSignal,
+  onExchangeStarted?: () => void
 ): Promise<{ credentials: Record<string, unknown> | null; requestDetails: Record<string, unknown> }> => {
   let requestDetails: Record<string, unknown> = { request: {}, response: {} };
   let parsedResponseData: Record<string, unknown> | null = null;
@@ -405,6 +406,7 @@ const fetchTokenFromUrl = async (
   const timeoutController = new AbortController();
   const abort = () => timeoutController.abort(new CanceledError());
   let httpError: AxiosError | undefined;
+  let exchangeStarted = false;
   callerSignal?.addEventListener('abort', abort, { once: true });
 
   try {
@@ -445,7 +447,18 @@ const fetchTokenFromUrl = async (
     const config: AxiosRequestConfig = { ...requestConfig, timeout: Math.ceil(remainingRequestTime(deadline)), signal };
     let response: AxiosResponse;
     try {
-      response = await waitForProxyResolution(() => instance!(config), signal, deadline);
+      response = await waitForProxyResolution(() => {
+        // Preparation is cancellable. Once the bounded token transaction
+        // starts, finish it independently: a provider may consume a grant or
+        // rotate a refresh token before the response arrives.
+        if (callerSignal?.aborted) {
+          throw new CanceledError();
+        }
+        exchangeStarted = true;
+        callerSignal?.removeEventListener('abort', abort);
+        onExchangeStarted?.();
+        return instance!(config);
+      }, signal, deadline);
     } catch (error) {
       httpError = error as AxiosError;
       if (!httpError?.response) {
@@ -491,7 +504,7 @@ const fetchTokenFromUrl = async (
       completed: true
     };
   } catch (error: unknown) {
-    if (callerSignal?.aborted) throw new CanceledError();
+    if (!exchangeStarted && callerSignal?.aborted) throw new CanceledError();
     const failure = (timeoutController.signal.aborted ? timeoutController.signal.reason : error) as AxiosError;
     // Stop a pending upload on timeout, but retain a complete server rejection
     // for classification (especially invalid_grant on a refresh request).
@@ -547,7 +560,7 @@ const fetchTokenFromUrl = async (
     instance?.dispose();
   }
 
-  if (callerSignal?.aborted) throw new CanceledError();
+  if (!exchangeStarted && callerSignal?.aborted) throw new CanceledError();
   return { credentials: parsedResponseData, requestDetails };
 };
 
@@ -669,6 +682,11 @@ const resolveStoredCredentials = async ({
     if (autoRefreshToken && storedCredentials.refresh_token && requestCopy) {
       try {
         const refreshed = await refreshOauth2Token({ requestCopy, collectionUid, resolveCertsAndProxyConfig, signal: pending.signal });
+        // A stopped request must not start a fallback exchange. Return the
+        // completed refresh outcome for independent cache reconciliation.
+        if (pending.signal?.aborted) {
+          return { shouldFetch: false, result: refreshed };
+        }
         if (pending.cleared) {
           return { shouldFetch: false, result: supersededGrant(key, refreshed.debugInfo) };
         }
@@ -742,7 +760,8 @@ const exchangeToken = async (
   }
   const exchange: ExchangeInput = { request: requestConfig };
   pending.exchange = exchange;
-  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings, exchange, pending.signal);
+  const { credentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveSettings, exchange, pending.signal,
+    () => { pending.signal = undefined; });
   debugInfo.data.push(requestDetails);
   while (hasPendingCredentialWrite(key)) {
     await waitForCredentialPersistence(key, pending.signal);
@@ -1080,6 +1099,11 @@ export const getOAuth2TokenUsingImplicitGrant = trackGrant(async ({ request, col
     ...(pending.signal && { signal: pending.signal })
   });
 
+  // The browser has delivered an issued token. Finish its guarded
+  // persistence even if the destination request is stopped.
+  if (authResult.implicitTokens?.access_token) {
+    pending.signal = undefined;
+  }
   while (hasPendingCredentialWrite(key)) {
     await waitForCredentialPersistence(key, pending.signal);
   }
@@ -1181,11 +1205,12 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
       request: requestConfig, previous: credentials
     };
     pending.refresh = refresh;
-    const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh, signal);
+    const { credentials: newCredentials, requestDetails } = await fetchTokenFromUrl(requestConfig, resolveCertsAndProxyConfig, refresh, signal,
+      () => { pending.signal = undefined; });
     while (hasPendingCredentialWrite(key)) {
       await waitForCredentialPersistence(key, pending.signal);
     }
-    if (signal?.aborted) throw new CanceledError();
+    if (pending.signal?.aborted) throw new CanceledError();
     const debugInfo = { data: [requestDetails] };
 
     // A manual clear or a newer grant takes precedence over this exchange.

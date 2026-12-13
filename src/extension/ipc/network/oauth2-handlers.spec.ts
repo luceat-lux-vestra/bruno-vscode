@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import axios from 'axios';
 import type { ExtensionContext, Webview } from 'vscode';
 import path from 'node:path';
 import { setExtensionContext } from '../../store/oauth2';
@@ -104,6 +105,81 @@ it('cancels OAuth preparation during a shared credential write without cancellin
     expect(settings).not.toHaveBeenCalled();
     release();
     expect(await saving).toBe(true);
+  } finally {
+    release();
+    await clearOauth2Credentials(tokenKey);
+  }
+});
+
+it.each(['success', 'invalid_grant', 'clear'] as const)('stops the caller but reconciles an issued refresh outcome (%s)', async (mode) => {
+  const tokenKey = { ...key, collectionUid: 'cancel-rotation-' + mode };
+  const peer = open(tokenKey.collectionUid);
+  let cache: unknown = [];
+  setExtensionContext({ globalState: { get: () => cache, update: async (_name: string, value: unknown) => { cache = value; } } } as unknown as ExtensionContext);
+  const controller = new AbortController();
+  const originalAdapter = axios.defaults.adapter;
+  let dispatched!: () => void;
+  let respond!: () => void;
+  const ready = new Promise<void>((resolve) => { dispatched = resolve; });
+  const response = new Promise<void>((resolve) => { respond = resolve; });
+  const adapter = vi.fn(async (config: any) => {
+    dispatched();
+    await response;
+    return { status: 200, statusText: 'OK', headers: {}, config,
+      data: Buffer.from(JSON.stringify(mode === 'invalid_grant' ? { error: 'invalid_grant' } : { access_token: 'rotated', refresh_token: 'new-refresh' })) };
+  });
+  axios.defaults.adapter = adapter;
+  try {
+    expect(await persistOauth2Credentials({ ...tokenKey, credentials: { access_token: 'old', refresh_token: 'old-refresh', expires_in: -1 } })).toBe(true);
+    const request = { oauth2: { grantType: 'client_credentials', accessTokenUrl: tokenKey.url, credentialsId: tokenKey.credentialsId,
+      clientId: 'id', autoRefreshToken: true, autoFetchToken: true } };
+    const preparation = applyOAuth2ToRequest(request, tokenKey.collectionUid, undefined, undefined, controller.signal);
+    const assertion = expect(preparation).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+    await ready;
+    controller.abort();
+    await assertion;
+    expect(adapter.mock.calls[0][0].signal.aborted).toBe(false);
+    if (mode === 'clear') {
+      expect(await clearOauth2Credentials(tokenKey)).toBe(true);
+    }
+    respond();
+    if (mode !== 'clear') {
+      await vi.waitFor(() => expect(peer.postMessage).toHaveBeenCalled());
+      expect(peer.postMessage.mock.calls.at(-1)?.[0].args[0]).toMatchObject({
+        credentials: mode === 'success' ? { access_token: 'rotated', refresh_token: 'new-refresh' } : null
+      });
+    } else {
+      await vi.waitFor(() => expect(adapter).toHaveBeenCalledTimes(1));
+    }
+    expect(adapter).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveProperty('headers');
+  } finally {
+    respond();
+    axios.defaults.adapter = originalAdapter;
+    await clearOauth2Credentials(tokenKey);
+  }
+});
+
+it('ends the publication wait on Stop without cancelling reconciliation', async () => {
+  const tokenKey = { ...key, collectionUid: 'cancel-publication' };
+  const origin = open(tokenKey.collectionUid);
+  let cache: unknown = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  setExtensionContext({ globalState: { get: () => cache, update: async (_name: string, value: unknown) => { cache = value; await gate; } } } as unknown as ExtensionContext);
+  const controller = new AbortController();
+  try {
+    const saving = persistOauth2Credentials({ ...tokenKey, credentials: { access_token: 'replacement' } });
+    const publication = publishOAuth2Update(origin.view, { ...tokenKey, credentials: { access_token: 'old' }, debugInfo }, controller.signal);
+    controller.abort();
+    await publication;
+    expect(origin.postMessage).not.toHaveBeenCalled();
+    release();
+    expect(await saving).toBe(true);
+    await vi.waitFor(() => expect(origin.postMessage).toHaveBeenCalled());
+    const state = origin.postMessage.mock.calls.at(-1)?.[0].args[0];
+    expect(state).toMatchObject({ credentials: { access_token: 'replacement' } });
+    expect(state).not.toHaveProperty('debugInfo');
   } finally {
     release();
     await clearOauth2Credentials(tokenKey);
