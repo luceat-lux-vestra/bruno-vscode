@@ -1957,3 +1957,81 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 });
+
+
+describe('OAuth2 cancellation at adapter handoff', () => {
+  test('does not dispatch or mutate credentials when cancelled during system proxy discovery', async () => {
+    const key = { collectionUid: 'cancel-before-proxy-route', url: 'https://token.test', credentialsId: 'default' };
+    const controller = new AbortController();
+    const originalAdapter = axios.defaults.adapter;
+    const adapter = vi.fn(createMockAdapter({ access_token: 'unexpected', refresh_token: 'unexpected' }).adapter);
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockImplementation(async () => {
+      started();
+      await gate;
+      return { no_proxy: 'token.test' };
+    });
+    try {
+      axios.defaults.adapter = adapter;
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'old', refresh_token: 'old-refresh' } })).toBe(true);
+      const refresh = refreshOauth2Token({
+        collectionUid: key.collectionUid,
+        requestCopy: { oauth2: { accessTokenUrl: key.url, clientId: 'id' } },
+        signal: controller.signal,
+        resolveCertsAndProxyConfig: async () => ({
+          proxyMode: 'system', proxyConfig: {}, interpolationOptions: {} as never,
+          httpsAgentRequestFields: { keepAlive: true }
+        })
+      });
+      const cancelled = expect(refresh).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+      await ready;
+      controller.abort();
+      await cancelled;
+      release();
+      await gate;
+      expect(adapter).not.toHaveBeenCalled();
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ refresh_token: 'old-refresh' });
+    } finally {
+      release();
+      discovery.mockRestore();
+      axios.defaults.adapter = originalAdapter;
+      await clearOauth2Credentials(key);
+    }
+  });
+
+  test('reconciles a rotated refresh token after cancellation following adapter handoff', async () => {
+    const key = { collectionUid: 'cancel-after-adapter-dispatch', url: 'https://token.test', credentialsId: 'default' };
+    const controller = new AbortController();
+    const originalAdapter = axios.defaults.adapter;
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      expect(await persistOauth2Credentials({ ...key, credentials: { access_token: 'old', refresh_token: 'old-refresh' } })).toBe(true);
+      axios.defaults.adapter = async (config) => {
+        started();
+        await gate;
+        expect(config.signal?.aborted).toBe(false);
+        return createMockAdapter({ access_token: 'rotated', refresh_token: 'new-refresh' }).adapter(config);
+      };
+      const refresh = refreshOauth2Token({
+        collectionUid: key.collectionUid,
+        requestCopy: { oauth2: { accessTokenUrl: key.url, clientId: 'id' } },
+        signal: controller.signal
+      });
+      await ready;
+      controller.abort();
+      release();
+      await expect(refresh).resolves.toMatchObject({ credentials: { refresh_token: 'new-refresh' } });
+      expect(getStoredOauth2Credentials(key)).toMatchObject({ refresh_token: 'new-refresh' });
+    } finally {
+      release();
+      axios.defaults.adapter = originalAdapter;
+      await clearOauth2Credentials(key);
+    }
+  });
+});

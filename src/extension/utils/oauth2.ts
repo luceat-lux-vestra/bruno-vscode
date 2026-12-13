@@ -444,23 +444,25 @@ const fetchTokenFromUrl = async (
         opaque ||= route.kind === 'vscode-managed';
         routes?.update(JSON.stringify(route.kind === 'proxy' ? route.url.href : route.kind));
       },
+      // Route resolution is part of cancellable preparation. After the first
+      // adapter handoff a provider may consume a grant, so reconcile the
+      // bounded exchange independently of the initiating request.
+      onAdapterDispatch: () => {
+        if (!exchangeStarted) {
+          if (callerSignal?.aborted) {
+            throw new CanceledError();
+          }
+          exchangeStarted = true;
+          callerSignal?.removeEventListener('abort', abort);
+          onExchangeStarted?.();
+        }
+      },
       disableCookies: true
     });
     const config: AxiosRequestConfig = { ...requestConfig, timeout: Math.ceil(remainingRequestTime(deadline)), signal };
     let response: AxiosResponse;
     try {
-      response = await waitForProxyResolution(() => {
-        // Preparation is cancellable. Once the bounded token transaction
-        // starts, finish it independently: a provider may consume a grant or
-        // rotate a refresh token before the response arrives.
-        if (callerSignal?.aborted) {
-          throw new CanceledError();
-        }
-        exchangeStarted = true;
-        callerSignal?.removeEventListener('abort', abort);
-        onExchangeStarted?.();
-        return instance!(config);
-      }, signal, deadline);
+      response = await waitForProxyResolution(() => instance!(config), signal, deadline);
     } catch (error) {
       httpError = error as AxiosError;
       if (!httpError?.response) {

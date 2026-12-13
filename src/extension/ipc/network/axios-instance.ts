@@ -130,6 +130,8 @@ interface AxiosInstanceOptions {
   proxyMode?: 'off' | 'on' | 'system';
   proxyConfig?: ProxyConfig;
   onSystemRoute?: (route: ProxyRoute) => void;
+  /** Called after route preparation, immediately before handing off to the adapter. */
+  onAdapterDispatch?: () => void;
   requestMaxRedirects?: number;
   digestConfig?: {
     username?: string;
@@ -251,6 +253,10 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     const transportOptions = managedTransports.get(config.transport?.request);
     const budget = transportOptions?.deadline;
     if (!transportOptions || !budget) {
+      if (config.signal?.aborted) {
+        throw new axios.CanceledError(undefined, config);
+      }
+      options.onAdapterDispatch?.();
       return adapter(config);
     }
     let cancel: (() => void) | undefined;
@@ -349,6 +355,11 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         return true;
       };
       const buffered = !customAdapter && config.responseType !== 'stream' && !/^data:/i.test(config.url?.trim() ?? '');
+      if (config.signal?.aborted) {
+        reject(new axios.CanceledError(undefined, config));
+        return;
+      }
+      options.onAdapterDispatch?.();
       const dispatched = buffered ? dispatchBuffered(config, adapter, requestMaxRedirects) : adapter(adapterConfig);
       void dispatched.then((response) => {
         restoreCallerSignal(response.config);
@@ -607,7 +618,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         requestConfig.headers.setContentLength(length);
       }
     }
-    if (transportOptions?.deadline && !(ntlmConfig && requestConfig.adapter === instance.defaults.adapter)) {
+    if ((transportOptions?.deadline || options.onAdapterDispatch) && !(ntlmConfig && requestConfig.adapter === instance.defaults.adapter)) {
       // The NTLM adapter dispatches multiple HTTP attempts internally. Its
       // individual attempts own their watchdogs instead of the outer call.
       const adapter = requestConfig.adapter;
