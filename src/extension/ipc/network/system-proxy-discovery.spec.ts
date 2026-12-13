@@ -25,7 +25,7 @@ const discoverWindowsProxy = (read: NonNullable<Parameters<typeof discoverNative
 describe('system proxy discovery environment boundary', () => {
   it('keeps macOS fallback endpoints while distinguishing a failed scutil lookup from no PAC', async () => {
     const environment = { source: 'environment', http_proxy: 'http://env.test:8080' };
-    await expect(discoverSystemProxy(async () => environment, 'darwin')).resolves.toEqual({ ...environment, discoveryError: true });
+    await expect(discoverSystemProxy(async () => environment, 'darwin')).resolves.toEqual({ ...environment, discoveryError: true, macosVerified: false });
     const direct = { source: 'macos-system', pac_url: null };
     await expect(discoverSystemProxy(async () => direct, 'darwin')).resolves.toEqual(direct);
   });
@@ -346,6 +346,38 @@ describe('confirmed PAC removal', () => {
       return ++reads === 1 ? manual : manual + '\n    AutoConfigURL    REG_SZ    https://pac.test/script';
     };
     await expect(discoverWindowsProxy(read)).resolves.toMatchObject({ discoveryError: true, winInetVerified: false });
+  });
+
+  it.each(['unchanged', 'endpoint', 'bypass', 'direct'])('revalidates configured WinHTTP after the final WinINet query (%s)', async (mode) => {
+    clearProxyEnvironment();
+    let finalRead = false;
+    const original = 'set proxy proxy-server="proxy.test:8080" bypass-list="printer"';
+    const latest = mode === 'endpoint' ? 'set proxy proxy-server="new.test:8080" bypass-list="printer"'
+      : mode === 'bypass' ? 'set proxy proxy-server="proxy.test:8080" bypass-list="new"'
+        : mode === 'direct' ? 'reset proxy' : original;
+    try {
+      const read = async (command: string, args: string[]) => {
+        if (command === 'powershell.exe') {
+          if (args.at(-1)?.includes('ConvertTo-Json')) {
+            finalRead = true;
+
+            return 'user:0\n' + JSON.stringify(proxyValues(header));
+          }
+
+          return 'user:0';
+        }
+
+        return command === 'netsh' ? (finalRead ? latest : original) : header;
+      };
+      const result = await discoverNativeWindowsProxy(read);
+      if (mode === 'unchanged') {
+        expect(result).toMatchObject({ http_proxy: 'http://proxy.test:8080', no_proxy: 'printer', windowsBypass: 'winhttp' });
+      } else {
+        expect(result).toMatchObject({ discoveryError: true, winHttpVerified: false, winInetVerified: true });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('does not confirm WinHTTP absence when the route changes during the final WinINet query', async () => {

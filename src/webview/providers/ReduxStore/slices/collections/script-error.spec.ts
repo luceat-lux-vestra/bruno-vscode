@@ -2,7 +2,7 @@ import { describe, test, expect, vi } from 'vitest';
 
 vi.mock('vscode', () => ({}));
 
-const { default: collectionsReducer, runRequestEvent, initRunRequestEvent, runFolderEvent } = await import('./index');
+const { default: collectionsReducer, runRequestEvent, initRunRequestEvent, runFolderEvent, requestCancelled, responseReceived } = await import('./index');
 
 const ERROR_CONTEXT = {
   errorType: 'Error',
@@ -27,6 +27,20 @@ const makeState = (item: any = { uid: 'req-1', name: 'Ping', type: 'http-request
 });
 
 const itemOf = (state: any) => state.collections[0].items[0];
+
+test('stores the queued cancellation token and ignores completion from a superseded request', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  let state = collectionsReducer(makeState(), initRunRequestEvent({ ...key, requestUid: 'first' }));
+  state = collectionsReducer(state, runRequestEvent({ ...key, requestUid: 'first', type: 'request-queued', cancelTokenUid: 'token-first' }));
+  expect(itemOf(state)).toMatchObject({ requestState: 'sending', cancelTokenUid: 'token-first' });
+  state = collectionsReducer(state, initRunRequestEvent({ ...key, requestUid: 'second' }));
+  state = collectionsReducer(state, runRequestEvent({ ...key, requestUid: 'second', type: 'request-queued', cancelTokenUid: 'token-second' }));
+  expect(collectionsReducer(state, runRequestEvent({ ...key, requestUid: 'first', type: 'request-sent', cancelTokenUid: 'token-first' }))).toBe(state);
+  expect(collectionsReducer(state, requestCancelled({ ...key, cancelTokenUid: 'token-first' }))).toBe(state);
+  expect(collectionsReducer(state, responseReceived({ ...key, requestUid: 'first', response: null }))).toBe(state);
+  const done = collectionsReducer(state, requestCancelled({ ...key, cancelTokenUid: 'token-second' }));
+  expect(itemOf(done)).toMatchObject({ requestState: 'cancelled', cancelTokenUid: null });
+});
 
 describe('script execution events record the failing phase', () => {
   test.each([

@@ -32,6 +32,16 @@ describe('saved HTTP timeout inheritance', () => {
     expect(Number((await parseRequestViaWorker(source, { format: 'yml' })).settings.timeout)).toBe(0);
   });
 
+  it('recognizes a binary-tagged YAML timeout key without a literal timeout substring', async () => {
+    const source = [
+      'info:', '  name: binary-key', '  type: http', '  seq: 1',
+      'http:', '  method: GET', '  url: http://example.test',
+      'settings:', '  !!binary dGltZW91dA==: 0'
+    ].join('\n');
+    expect(parseRequest(source, { format: 'yml' }).settings.timeout).toBe(0);
+    expect((await parseRequestViaWorker(source, { format: 'yml' })).settings.timeout).toBe(0);
+  });
+
   it('recovers an escaped YAML timeout key without a literal timeout substring', () => {
     const source = [
       'info:', '  name: escaped', '  type: http', '  seq: 1',

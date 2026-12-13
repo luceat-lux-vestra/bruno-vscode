@@ -800,6 +800,7 @@ export const sendRequest = (item: AppItem, collectionUid: string): ThunkAction<P
             responseReceived({
               itemUid,
               collectionUid,
+              requestUid,
               response,
               requestSent: response.requestSent as RequestSent | undefined
             })
@@ -812,6 +813,7 @@ export const sendRequest = (item: AppItem, collectionUid: string): ThunkAction<P
               responseReceived({
                 itemUid,
                 collectionUid,
+                requestUid,
                 response: null
               })
             );
@@ -830,6 +832,7 @@ export const sendRequest = (item: AppItem, collectionUid: string): ThunkAction<P
             responseReceived({
               itemUid,
               collectionUid,
+              requestUid,
               response: errorResponse
             })
           );
@@ -844,7 +847,8 @@ export const cancelRequest = (cancelTokenUid: string, item: AppItem, collection:
       dispatch(
         requestCancelled({
           itemUid: item.uid,
-          collectionUid: collection.uid
+          collectionUid: collection.uid,
+          cancelTokenUid
         })
       );
     })

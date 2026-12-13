@@ -47,10 +47,16 @@ describe('getCertsAndProxyConfig TLS settings', () => {
     preferences.globalProxy = { disabled: true };
   });
 
-  it('accepts a legacy empty client certificate list without disabling TLS verification', async () => {
-    preferences.clientCerts = '';
+  it.each(['', 'malformed'])('accepts a legacy non-array certificate list (%s) without disabling TLS verification', async (certs) => {
+    preferences.clientCerts = [];
+    const baseline = await certsAndProxyConfig();
+    preferences.clientCerts = certs;
     try {
-      await expect(certsAndProxyConfig()).resolves.toMatchObject({ proxyMode: 'off' });
+      const actual = await certsAndProxyConfig();
+      expect(actual.proxyMode).toBe('off');
+      expect(actual.httpsAgentRequestFields).toEqual(baseline.httpsAgentRequestFields);
+      expect(actual.httpsAgentRequestFields.rejectUnauthorized).toBeUndefined();
+      expect(actual.httpsAgentRequestFields.ca).toBeTruthy();
     } finally {
       preferences.clientCerts = [];
     }

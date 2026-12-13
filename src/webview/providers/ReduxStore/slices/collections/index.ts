@@ -2005,12 +2005,15 @@ export const collectionsSlice = createSlice({
       }
     },
 
-    requestCancelled: (state, action: PayloadAction<ItemUidPayload>) => {
-      const { collectionUid, itemUid } = action.payload;
+    requestCancelled: (state, action: PayloadAction<RequestCancelledPayload>) => {
+      const { collectionUid, itemUid, cancelTokenUid } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!cancelTokenUid || item.cancelTokenUid === cancelTokenUid)) {
+          if (cancelTokenUid) {
+            item.cancelTokenUid = null;
+          }
           item.requestState = 'cancelled';
           item.loading = false;
         }
@@ -2018,7 +2021,7 @@ export const collectionsSlice = createSlice({
     },
 
     responseReceived: (state, action: PayloadAction<ResponseReceivedPayload>) => {
-      const { collectionUid, itemUid, response, requestSent } = action.payload;
+      const { collectionUid, itemUid, response, requestSent, requestUid } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (!collection) {
         return;
@@ -2029,6 +2032,12 @@ export const collectionsSlice = createSlice({
         return;
       }
 
+      if (requestUid && item.requestUid !== requestUid) {
+        return;
+      }
+      if (requestUid) {
+        item.cancelTokenUid = null;
+      }
       item.response = response;
       item.errorSource = (response as { errorSource?: string } | null)?.errorSource || null;
       item.requestState = 'received';
@@ -2334,7 +2343,12 @@ export const collectionsSlice = createSlice({
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
         if (item) {
-          const { type, requestSent } = action.payload as { type?: string; requestSent?: Record<string, unknown> };
+          const { type, requestSent, requestUid, cancelTokenUid } = action.payload as {
+            type?: string; requestSent?: Record<string, unknown>; requestUid?: UID; cancelTokenUid?: UID
+          };
+          if (requestUid && item.requestUid && item.requestUid !== requestUid) {
+            return;
+          }
 
           // Script phases report after the request finished, so resetting the state here would
           // restart the loading overlay.
@@ -2352,6 +2366,9 @@ export const collectionsSlice = createSlice({
             // They should never show the loading overlay (requestState = 'sending')
             const isStreamingRequest = item.type === 'ws-request' || item.type === 'grpc-request';
             item.requestState = isStreamingRequest ? null : 'sending';
+            if (!isStreamingRequest && cancelTokenUid) {
+              item.cancelTokenUid = cancelTokenUid;
+            }
           }
 
           if (type === 'request-sent' && requestSent) {
@@ -2796,6 +2813,8 @@ export const collectionsSlice = createSlice({
           // They should never show the loading overlay
           const isStreamingRequest = item.type === 'ws-request' || item.type === 'grpc-request';
           if (!isStreamingRequest) {
+            item.requestUid = typeof action.payload.requestUid === 'string' ? action.payload.requestUid : null;
+            item.cancelTokenUid = null;
             item.requestState = 'queued';
           }
         }

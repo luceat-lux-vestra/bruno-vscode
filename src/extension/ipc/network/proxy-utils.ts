@@ -30,6 +30,7 @@ export interface SystemProxyConfig {
   kdeBypass?: 'only' | 'exclude';
   pacProvider?: PacProvider;
   discoveryError?: boolean;
+  macosVerified?: boolean;
   winInetVerified?: boolean;
   winHttpVerified?: boolean;
   confirmedNoProxy?: boolean;
@@ -88,11 +89,9 @@ const environmentBypass = (...values: Array<string | undefined>): string | undef
 
 export const getEnvironmentProxyConfig = (): SystemProxyConfig => {
   const { http_proxy, HTTP_PROXY, https_proxy, HTTPS_PROXY, all_proxy, ALL_PROXY, no_proxy, NO_PROXY } = process.env;
-  const fallback = environmentProxy([all_proxy, ALL_PROXY], 'http');
-
   return {
-    http_proxy: environmentProxy([http_proxy, HTTP_PROXY], 'http') || fallback,
-    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY], 'https') || fallback,
+    http_proxy: environmentProxy([http_proxy, HTTP_PROXY], 'http') || environmentProxy([all_proxy, ALL_PROXY], 'http'),
+    https_proxy: environmentProxy([https_proxy, HTTPS_PROXY], 'https') || environmentProxy([all_proxy, ALL_PROXY], 'https'),
     no_proxy: environmentBypass(no_proxy, NO_PROXY),
     source: 'environment'
   };
@@ -436,6 +435,9 @@ export const resolveProxyRoute = async (
 ): Promise<ProxyRoute> => {
   if (mode === 'off') {
     return { kind: 'direct' };
+  }
+  if (mode === 'system' && system?.macosVerified === false) {
+    throw Object.assign(new Error('macOS proxy discovery failed, retry the request'), { code: 'EAGAIN' });
   }
   if (mode === 'system' && system?.autoDetect) {
     // Only the host can perform WPAD. Bruno retains its TLS agent, so

@@ -205,7 +205,7 @@ describe('system proxy discovery', () => {
       vi.stubEnv(httpsKey, '   ');
       system = await getSystemProxyConfig();
       expect(system.http_proxy).toBe('http://fallback.example:8888');
-      expect(system.https_proxy).toBe('http://fallback.example:8888');
+      expect(system.https_proxy).toBe('https://fallback.example:8888');
 
       vi.stubEnv(allKey, 'https://fallback.example:8443');
       system = await getSystemProxyConfig();
@@ -418,6 +418,16 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
+  it('rejects a failed macOS discovery even with an environment bypass', async () => {
+    const target = new URL('https://internal.test');
+    await expect(resolveProxyRoute(target, 'system', undefined, {
+      source: 'environment', discoveryError: true, macosVerified: false, no_proxy: '*'
+    })).rejects.toMatchObject({ code: 'EAGAIN' });
+    await expect(resolveProxyRoute(target, 'system', undefined, {
+      source: 'macos-system', no_proxy: '*'
+    })).resolves.toEqual({ kind: 'direct' });
+  });
+
   it('rejects an unverified WinHTTP discovery before considering bypass or host fallback', async () => {
     await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, {
       winInetVerified: true, winHttpVerified: false, discoveryError: true, no_proxy: '*'
@@ -495,13 +505,15 @@ describe('proxy routing using the shared requests package', () => {
     expect(await resolveProxyRoute(target, 'system', undefined, { https_proxy: 'http://proxy.test' }))
       .toEqual({ kind: 'proxy', url: new URL('http://proxy.test') });
   });
-  it('preserves localhost for a legacy blank host with an explicit port', async () => {
-    await expect(resolveProxyUrl(new URL('https://example.test'), 'on', { hostname: '', port: 3128 })).resolves.toEqual(new URL('http://localhost:3128/'));
+  it('rejects missing manual hosts and preserves explicit localhost', async () => {
+    await expect(resolveProxyUrl(new URL('https://example.test'), 'on', { hostname: '', port: 3128 })).rejects.toThrow('Invalid proxy configuration');
+    await expect(resolveProxyUrl(new URL('https://example.test'), 'on', { hostname: 'localhost', port: 3128 })).resolves.toEqual(new URL('http://localhost:3128/'));
   });
 
-  it('preserves the existing manual localhost:8080 fallback and rejects missing configurations', async () => {
-    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', {})).resolves.toEqual(new URL('http://localhost:8080/'));
-    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: '', port: '' })).resolves.toEqual(new URL('http://localhost:8080/'));
+  it('preserves the manual port default for explicit hosts and rejects missing configurations', async () => {
+    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', {})).rejects.toThrow('Invalid proxy configuration');
+    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: '', port: '' })).rejects.toThrow('Invalid proxy configuration');
+    await expect(resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: 'localhost' })).resolves.toEqual(new URL('http://localhost:8080/'));
     await expect(resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: '', port: 0 })).rejects.toThrow('Invalid proxy configuration');
     await expect(resolveProxyUrl(new URL('https://example.com'), 'on')).rejects.toThrow('Invalid proxy configuration');
     expect((await resolveProxyUrl(new URL('https://example.com'), 'on', { hostname: 'proxy.example.com' }))?.href)
@@ -1206,7 +1218,6 @@ describe('proxy routing using the shared requests package', () => {
       await vi.waitFor(() => expect(terminationGate.started).toBe(true), { timeout: 3000 });
       controller.abort();
       await boundedAssertion(assertion);
-      release();
       terminationGate.wait = undefined;
       await writeFile(file, 'function FindProxyForURL() { return "PROXY proxy.example.com:8080"; }');
       expect((await resolveProxyUrl(target, 'system', undefined, system))?.href).toBe('http://proxy.example.com:8080/');

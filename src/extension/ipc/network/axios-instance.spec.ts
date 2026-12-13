@@ -232,11 +232,15 @@ describe('axios-instance network log', () => {
     try {
       local.listen(0, '127.0.0.1');
       await once(local, 'listening');
-      const response = await instance.get('http://127.0.0.1:' + (local.address() as net.AddressInfo).port + '/start', { timeout: 5000 });
-      expect((await readResponseBody(response.data, response.request)).toString()).toBe('ok');
-      await Promise.race([redirectClosed, new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Discarded redirect socket remained open')), 2000);
-      })]);
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Redirect did not complete and release its socket')), 2000);
+      });
+      const request = (async () => {
+        const response = await instance.get('http://127.0.0.1:' + (local.address() as net.AddressInfo).port + '/start', { timeout: 5000 });
+        expect((await readResponseBody(response.data, response.request)).toString()).toBe('ok');
+        await redirectClosed;
+      })();
+      await Promise.race([request, deadline]);
       expect(timeline.some((entry) => entry.type === 'error' && /timeout/i.test(entry.message || ''))).toBe(false);
     } finally {
       clearTimeout(timer);
@@ -1261,6 +1265,26 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it('retains terminal redirect metadata when its buffered body cannot be decoded', async () => {
+    const local = http.createServer((_req, res) => {
+      res.writeHead(302, { 'Content-Encoding': 'gzip', 'X-Result': 'terminal' });
+      res.end('not gzip');
+    });
+    local.listen(0, '127.0.0.1');
+    await once(local, 'listening');
+    const instance = createAxiosInstance({ timeout: 2000 });
+    try {
+      const url = 'http://127.0.0.1:' + (local.address() as { port: number }).port;
+      await expect(instance.get(url, { responseType: 'arraybuffer' })).rejects.toMatchObject({
+        response: { status: 302, headers: expect.objectContaining({ 'x-result': 'terminal' }) }
+      });
+    } finally {
+      instance.dispose();
+      local.closeAllConnections?.();
+      await new Promise<void>((resolve) => local.close(() => resolve()));
+    }
+  });
+
   it('preserves buffered data, HTTP errors and size limits after decompression', async () => {
     const instance = createAxiosInstance({ timeout: 5000, proxyMode: 'off' });
     try {
@@ -1303,6 +1327,23 @@ describe('axios-instance connection log', () => {
       stream.destroy();
       instance.dispose();
       vi.useRealTimers();
+    }
+  });
+
+  it('closes an unread custom adapter response when the caller cancels', async () => {
+    const instance = createAxiosInstance({ timeout: 5000 });
+    const controller = new AbortController();
+    const stream = new PassThrough();
+    try {
+      await instance.get(baseUrl, { adapter: createStubAdapter([{ data: stream }]), signal: controller.signal });
+      const closed = new Promise<void>((resolve) => { stream.once('close', resolve); });
+      controller.abort();
+      await closed;
+      expect(stream.destroyed).toBe(true);
+      expect(stream.errored).toMatchObject({ code: AxiosError.ERR_CANCELED });
+    } finally {
+      stream.destroy();
+      instance.dispose();
     }
   });
 

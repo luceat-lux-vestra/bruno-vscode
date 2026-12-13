@@ -53,12 +53,20 @@ it('clears only removed URLs when a new grant arrives during a script reset', as
   const replacement = { access_token: 'replacement' };
   vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(({ url }) => url === 'a' ? replacement : null);
   const request = makeRequest();
-  const result = runPreRequestScript(request, context);
+  const sendEvent = vi.fn();
+  const phaseResults = [{ uid: 'phase', description: 'checked', passed: true }];
+  vi.spyOn(ScriptRuntime.prototype, 'runRequestScript').mockResolvedValueOnce({
+    results: phaseResults, oauth2CredentialsToReset: ['client'], skipRequest: true
+  } as unknown as Awaited<ReturnType<ScriptRuntime['runRequestScript']>>);
+  const result = runPreRequestScript(request, { ...context, sendEvent });
   await vi.waitFor(() => expect(update).toHaveBeenCalled());
   credentials.push(entry('a', 'replacement'));
   release();
   await expect(result).resolves.toMatchObject({ success: true, skipRequest: true });
   expect(request.oauth2Credentials).toBeNull();
+  expect(sendEvent).toHaveBeenCalledWith('main:pre-request-test-results', {
+    results: phaseResults, requestUid: context.requestUid, collectionUid: context.collectionUid, itemUid: context.itemUid
+  });
   expect(send).toHaveBeenCalledTimes(2);
   expect(send).toHaveBeenCalledWith(view, 'main:credentials-clear', {
     collectionUid: context.collectionUid, credentialsId: 'client', url: 'b'

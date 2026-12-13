@@ -21,8 +21,9 @@ const displayBypass = ({ no_proxy, windowsBypass, kdeBypass }: SystemProxyConfig
   // Windows and KDE can qualify hosts with a scheme. Accept that syntax
   // only on native lists and never disclose userinfo, paths or queries.
   const unsafe = no_proxy?.split(/[,;\s]+/).some((entry) => {
-    if ((windowsBypass || (kdeBypass && !entry.includes('*'))) &&
-        /^https?:\/\/(?:[a-z0-9_.*-]+|\[[0-9a-f:.]+\])(?::\d+)?$/i.test(entry)) {
+    const nativeScheme = windowsBypass ? /^https?:\/\//i : kdeBypass && !entry.includes('*') ? /^[a-z][a-z0-9+.-]*:\/\//i : undefined;
+    const scheme = nativeScheme?.exec(entry);
+    if (scheme && /^(?:[a-z0-9_.*-]+|\[[0-9a-f:.]+\])(?::\d+)?$/i.test(entry.slice(scheme[0].length))) {
       return false;
     }
 

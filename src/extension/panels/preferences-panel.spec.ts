@@ -21,8 +21,10 @@ it('refreshes retained preferences without duplicating initial discovery or expo
   try {
     await openPreferencesPanel(context);
     expect(refresh).not.toHaveBeenCalled();
+    sendTo.mockClear();
     refresh.mockReturnValueOnce({ http_proxy: 'http://user:secret@proxy.test:3128' });
     await openPreferencesPanel(context);
+    expect(sendTo.mock.calls.filter(([view, event]) => view === panel.webview && event === 'main:load-system-proxy-env')).toHaveLength(1);
     expect(sendTo).toHaveBeenLastCalledWith(panel.webview, 'main:load-system-proxy-env', expect.objectContaining({
       http_proxy: 'http://proxy.test:3128', pacConfigured: undefined
     }));

@@ -993,6 +993,7 @@ const registerNetworkIpc = (): void => {
   // Main HTTP request handler - called by webview
   registerHandler('send-http-request', async (args) => {
     const origin = getCurrentWebview();
+    const sendRequestEvent = origin ? stateManager.sendTo.bind(stateManager, origin) : sendToWebview;
     const [item, collection, environment] = args as [unknown, unknown, unknown, Record<string, string>];
 
     const _collection = collection as Record<string, unknown>;
@@ -1107,6 +1108,7 @@ const registerNetworkIpc = (): void => {
           runtimeVariables: mutableRuntimeVariables, // Shared with parent
           processEnvVars,
           scriptingConfig: { ...(get(_collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(_collection) } as { runtime?: string },
+          sendEvent: sendRequestEvent,
           runRequestByItemPathname // Allow nested runRequest calls
         };
 
@@ -1210,10 +1212,11 @@ const registerNetworkIpc = (): void => {
         runtimeVariables: mutableRuntimeVariables,
         processEnvVars,
         scriptingConfig: { ...(get(_collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(_collection) } as { runtime?: string },
+        sendEvent: sendRequestEvent,
         runRequestByItemPathname
       };
 
-      sendToWebview('main:run-request-event', {
+      sendRequestEvent('main:run-request-event', {
         type: 'request-queued',
         requestUid,
         collectionUid,
@@ -1226,7 +1229,7 @@ const registerNetworkIpc = (): void => {
       );
       abortController.signal.throwIfAborted();
 
-      notifyScriptExecution('main:run-request-event', 'pre-request', { itemUid, requestUid, collectionUid }, preRequestResult);
+      notifyScriptExecution('main:run-request-event', 'pre-request', { itemUid, requestUid, collectionUid }, preRequestResult, sendRequestEvent);
 
       if (preRequestResult.runtimeVariables) {
         Object.assign(mutableRuntimeVariables, preRequestResult.runtimeVariables);
@@ -1248,7 +1251,7 @@ const registerNetworkIpc = (): void => {
       const skipRequest = preRequestResult.skipRequest || false;
 
       if (skipRequest) {
-        sendToWebview('main:run-request-event', {
+        sendRequestEvent('main:run-request-event', {
           type: 'response-received',
           itemUid,
           requestUid,
@@ -1288,7 +1291,7 @@ const registerNetworkIpc = (): void => {
       // if `data` is of string type - return as-is (assumes already encoded)
 
       abortController.signal.throwIfAborted();
-      sendToWebview('main:run-request-event', {
+      sendRequestEvent('main:run-request-event', {
         type: 'request-sent',
         requestSent: buildRequestSnapshot(scriptRequest),
         collectionUid,
@@ -1310,7 +1313,7 @@ const registerNetworkIpc = (): void => {
       }
 
       await handleNetworkFailure(result, scriptRequest, scriptContext);
-      sendToWebview('main:run-request-event', {
+      sendRequestEvent('main:run-request-event', {
         type: 'response-received',
         itemUid,
         requestUid,
@@ -1390,7 +1393,7 @@ const registerNetworkIpc = (): void => {
         );
         abortController.signal.throwIfAborted();
 
-        notifyScriptExecution('main:run-request-event', 'post-response', { itemUid, requestUid, collectionUid }, postResponseResult);
+        notifyScriptExecution('main:run-request-event', 'post-response', { itemUid, requestUid, collectionUid }, postResponseResult, sendRequestEvent);
 
         if (postResponseResult.runtimeVariables) {
           Object.assign(mutableRuntimeVariables, postResponseResult.runtimeVariables);
@@ -1413,7 +1416,7 @@ const registerNetworkIpc = (): void => {
         );
         abortController.signal.throwIfAborted();
 
-        notifyScriptExecution('main:run-request-event', 'test', { itemUid, requestUid, collectionUid }, testResult);
+        notifyScriptExecution('main:run-request-event', 'test', { itemUid, requestUid, collectionUid }, testResult, sendRequestEvent);
       } catch (testError) {
         abortController.signal.throwIfAborted();
         console.error('Tests error:', testError);
@@ -1449,10 +1452,11 @@ const registerNetworkIpc = (): void => {
       }
       const err = abortController.signal.aborted ? new RequestCancelledError(error) : error as Error;
 
-      sendToWebview('main:run-request-event', {
+      sendRequestEvent('main:run-request-event', {
         type: 'error',
         itemUid,
         collectionUid,
+        requestUid,
         error: err.message
       });
 
@@ -2111,6 +2115,7 @@ const registerNetworkIpc = (): void => {
                 runtimeVariables: runnerRuntimeVariables, // Shared with parent
                 processEnvVars: runnerProcessEnvVars,
                 scriptingConfig: { ...(get(collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(collection as Record<string, unknown>) } as { runtime?: string },
+                sendEvent: sendRunnerEvent,
                 runRequestByItemPathname: runnerRunRequestByItemPathname // Allow nested runRequest calls
               };
 
@@ -2214,6 +2219,7 @@ const registerNetworkIpc = (): void => {
               runtimeVariables: runnerRuntimeVariables,
               processEnvVars: runnerProcessEnvVars,
               scriptingConfig: { ...(get(collection, 'brunoConfig.scripts', {}) as Record<string, unknown>), runtime: getJsSandboxRuntime(collection as Record<string, unknown>) } as { runtime?: string },
+              sendEvent: sendRunnerEvent,
               runRequestByItemPathname: runnerRunRequestByItemPathname
             };
 

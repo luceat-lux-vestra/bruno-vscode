@@ -1,8 +1,8 @@
-// An omitted manual host uses the legacy localhost endpoint. Whitespace alone
-// and URL components are invalid in a field that accepts only a hostname.
+// Manual proxy hosts must be explicit. Empty hosts and URL components are
+// invalid in a field that accepts only a hostname.
 export const parseProxyHostname = (value?: string): string | undefined => {
   if (value == null || value === '') {
-    return 'localhost';
+    return undefined;
   }
   const host = typeof value === 'string' && value.trim();
   if (!host || host.length > 1024 || /[\s/@?#\\%]/.test(host) || (host.startsWith('[') && !host.endsWith(']'))) {

@@ -16,6 +16,7 @@ const decomment = (script: string): string => {
 
 interface ScriptContext {
   signal?: AbortSignal;
+  sendEvent?: typeof sendToWebview;
   collectionUid: string;
   collectionPath: string;
   collectionName?: string;
@@ -87,7 +88,7 @@ const emitScriptTestResults = (
 ): void => {
   if (context.signal?.aborted || !results?.length) return;
 
-  sendToWebview(channel, {
+  (context.sendEvent ?? sendToWebview)(channel, {
     results,
     requestUid: context.requestUid,
     collectionUid: context.collectionUid,

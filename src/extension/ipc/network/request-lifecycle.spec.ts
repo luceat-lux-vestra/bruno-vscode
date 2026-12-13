@@ -833,13 +833,17 @@ describe('response completion deadline', () => {
     const stream = new PassThrough();
     try {
       const deadline = createRequestDeadline(100);
+      observeOutgoingRequest(request, deadline);
+      const ended = new Promise<void>((resolve) => { stream.once('end', resolve); });
       clock.mockReturnValue(elapsed);
-      recordResponseCompletion(request, deadline);
-      stream.end('body');
+      stream.resume();
+      stream.end();
+      await ended;
+      recordResponseCompletion(request, deadline, stream);
       clock.mockReturnValue(200);
       const result = readResponseBody(stream, request);
       if (elapsed < 100) {
-        await expect(result).resolves.toEqual(Buffer.from('body'));
+        await expect(result).resolves.toEqual(Buffer.alloc(0));
       } else {
         await expect(result).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
       }

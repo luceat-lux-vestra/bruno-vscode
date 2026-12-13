@@ -112,9 +112,12 @@ export interface SetDotEnvVariablesPayload extends CollectionUidPayload {
   exists: boolean;
 }
 
-export interface RequestCancelledPayload extends ItemUidPayload { }
+export interface RequestCancelledPayload extends ItemUidPayload {
+  cancelTokenUid?: UID;
+}
 
 export interface ResponseReceivedPayload extends ItemUidPayload {
+  requestUid?: UID;
   response: Record<string, unknown> | null;
   requestSent?: RequestSent;
 }

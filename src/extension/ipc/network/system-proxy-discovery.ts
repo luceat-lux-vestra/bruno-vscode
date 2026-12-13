@@ -171,6 +171,16 @@ const readWinHttpCommands = async (read: ReadSetting): Promise<string[]> => {
     .filter((line) => line && !line.startsWith('#') && !/^(?:pushd winhttp|popd)$/i.test(line)) || [];
 };
 
+const parseWinHttpProxy = (commands: string[]): SystemProxyConfig | undefined => {
+  const command = commands.at(-1);
+  const proxy = command?.match(/^set proxy\s+(?:proxy-server\s*=\s*)?(?:"([^"]+)"|([^\s"]+))(?:\s+(?:bypass-list\s*=\s*)?(?:"([^"]*)"|([^\s"]+)))?$/i);
+  if (proxy && commands.slice(0, -1).every((line) => /^reset proxy$/i.test(line))) {
+    return nativeProxyConfig(proxy[1] || proxy[2], proxy[3] ?? proxy[4]);
+  }
+
+  return undefined;
+};
+
 // The shared resolver collapses all four providers into windows-system.
 // Select the endpoint and bypass grammar from the same read instead of
 // re-reading another provider and comparing only its bypass text.
@@ -188,11 +198,10 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
     }
   }
   const commands = await readWinHttpCommands(read);
-  const command = commands.at(-1);
-  const direct = commands.length === 1 && /^reset proxy$/i.test(command || '');
-  const proxy = command?.match(/^set proxy\s+(?:proxy-server\s*=\s*)?(?:"([^"]+)"|([^\s"]+))(?:\s+(?:bypass-list\s*=\s*)?(?:"([^"]*)"|([^\s"]+)))?$/i);
-  if (proxy && commands.slice(0, -1).every((line) => /^reset proxy$/i.test(line))) {
-    return { provider: 'winhttp', config: nativeProxyConfig(proxy[1] || proxy[2], proxy[3] ?? proxy[4]) };
+  const direct = commands.length === 1 && /^reset proxy$/i.test(commands[0]);
+  const proxy = parseWinHttpProxy(commands);
+  if (proxy) {
+    return { provider: 'winhttp', config: proxy };
   }
   // Unknown or failed reads cannot establish direct access. The router
   // will fail visibly rather than use an unrelated host-managed route.
@@ -270,7 +279,12 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
     // Separate Windows providers do not expose a common atomic snapshot.
     // Recheck WinHTTP after the final registry read as well; absence is
     // intentionally not TTL-cached by the caller.
-    if (recheck) {
+    if (provider === 'winhttp') {
+      const latest = parseWinHttpProxy(await readWinHttpCommands(read));
+      if (!latest || latest.http_proxy !== config?.http_proxy || latest.https_proxy !== config?.https_proxy || latest.no_proxy !== config?.no_proxy) {
+        return { ...environment, source: 'environment', discoveryError: true, winHttpVerified: false, winInetVerified: true };
+      }
+    } else if (recheck) {
       const latest = await readWinHttpCommands(read);
       if (latest.length !== 1 || !/^reset proxy$/i.test(latest[0])) {
         return { ...environment, source: 'environment', discoveryError: true, winHttpVerified: false, winInetVerified: true };
@@ -862,7 +876,7 @@ export const discoverSystemProxy = (
 
       // The pinned macOS resolver reports macos-system even for an empty
       // successful scutil result. Only its failure path returns environment.
-      return platform === 'darwin' && system.source === 'environment' ? { ...system, discoveryError: true } : system;
+      return platform === 'darwin' && system.source === 'environment' ? { ...system, discoveryError: true, macosVerified: false } : system;
     });
   } finally {
     for (const [key, value] of saved) {

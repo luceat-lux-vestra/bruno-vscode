@@ -47,6 +47,8 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
   // A FIFO can block during open, before a stream observes its abort signal.
   const flags = constants.O_RDONLY | (process.platform === 'win32' ? 0 : constants.O_NONBLOCK);
   const handle = await open(fileURLToPath(source), flags);
+  let readFailed = false;
+  let readError: unknown;
   try {
     signal.throwIfAborted();
     const stat = await handle.stat();
@@ -73,8 +75,17 @@ const readLocalPac = async (source: string, signal: AbortSignal): Promise<string
     const script = buffer.toString('utf8', 0, size);
 
     return Buffer.byteLength(script, 'utf8') <= MAX_PAC_SCRIPT_BYTES ? script : undefined;
+  } catch (error) {
+    readFailed = true;
+    readError = error;
+    throw error;
   } finally {
-    await handle.close();
+    try {
+      await handle.close();
+    } catch (closeError) {
+      // Preserve both failures for the resource/timeout classifiers.
+      throw readFailed ? new AggregateError([readError, closeError], 'PAC read and close failed') : closeError;
+    }
   }
 };
 
@@ -99,11 +110,11 @@ const getLocalPac = (source: string): Promise<string | undefined> => {
       if (isPacResourceError(error)) {
         throw new PacLoaderBusyError();
       }
-      if ((error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT') {
-        throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
-      }
       if (axios.isAxiosError(error) && error.code === AxiosError.ECONNABORTED) {
         throw error;
+      }
+      if (isPacTimeoutError(error)) {
+        throw requestTimeoutError(DOWNLOAD_TIMEOUT_MS);
       }
 
       return undefined;

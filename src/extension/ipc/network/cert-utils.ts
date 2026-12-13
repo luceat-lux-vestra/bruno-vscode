@@ -269,7 +269,7 @@ const getCertsAndProxyConfig = async ({
   const brunoConfig = getBrunoConfig(collectionUid);
   const { proxyMode, proxyConfig } = snapshotProxy(brunoConfig.proxy, preferencesUtil.getGlobalProxyConfig());
   const clientCertificates = get(brunoConfig, 'clientCertificates.certs', []);
-  const clientCertConfig = ((clientCertificates === '' ? [] : clientCertificates) as Array<{
+  const clientCertConfig = ((Array.isArray(clientCertificates) ? clientCertificates : []) as Array<{
     domain?: string;
     type?: string;
     certFilePath?: string;

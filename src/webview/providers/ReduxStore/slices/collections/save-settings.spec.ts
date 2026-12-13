@@ -26,6 +26,35 @@ describe('collection settings saves', () => {
     }
   });
 
+  it.each([true, false])('does not commit a Bru draft before the final write is acknowledged (success=%s)', async (success) => {
+    let settle!: () => void;
+    const finalWrite = new Promise<void>((resolve, reject) => {
+      settle = success ? resolve : () => reject(new Error('final write failed'));
+    });
+    const invoke = vi.fn().mockResolvedValueOnce(undefined).mockReturnValueOnce(finalWrite);
+    const dispatch = vi.fn();
+    const error = vi.spyOn(toast, 'error').mockReturnValue('error');
+    const brunoConfig = { proxy: { inherit: true } };
+    const collection = { uid: 'one', format: 'bru', pathname: 'root', items: [], brunoConfig: {}, draft: { brunoConfig } };
+    vi.stubGlobal('window', { ipcRenderer: { invoke } });
+    try {
+      const pending = saveCollectionSettings('one', null, true)(dispatch, () => ({ collections: { collections: [collection] } }));
+      const outcome = success ? expect(pending).resolves.toBeUndefined() : expect(pending).rejects.toThrow('final write failed');
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+      expect(dispatch).not.toHaveBeenCalled();
+      settle();
+      await outcome;
+      expect(dispatch).toHaveBeenCalledTimes(success ? 1 : 0);
+      if (!success) {
+        expect(collection.draft.brunoConfig).toEqual(brunoConfig);
+      }
+    } finally {
+      settle();
+      vi.unstubAllGlobals();
+      error.mockRestore();
+    }
+  });
+
   it.each(['invalid host', 'invalid port', 'write failure'])('reports %s once and preserves rejection for callers', async (failure) => {
     const invoke = vi.fn().mockRejectedValue(new Error('read-only'));
     const dispatch = vi.fn();

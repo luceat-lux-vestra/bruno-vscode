@@ -175,8 +175,9 @@ const dispatchBuffered = async (
   const redirectCount = (config as TimedRequestConfig).metadata?.redirectCount ?? 0;
   // The redirect interceptor owns a followed hop, including discarding its
   // body and cancelling an incomplete upload. Only buffer terminal responses.
-  if (failure && redirectResponseCodes.includes(response.status) &&
-      redirectCount < maxRedirects && response.headers['location']) {
+  const followableRedirect = redirectResponseCodes.includes(response.status) &&
+      redirectCount < maxRedirects && Boolean(response.headers['location']);
+  if (failure && followableRedirect) {
     if (response.data instanceof Readable) {
       response.data.on('error', () => {});
     }
@@ -196,7 +197,7 @@ const dispatchBuffered = async (
     // Preserve terminal HTTP metadata, never an incomplete or undecoded body.
     const terminal = !axios.isCancel(error) && !config.signal?.aborted &&
       code !== AxiosError.ECONNABORTED && code !== AxiosError.ETIMEDOUT && code !== AxiosError.ERR_CANCELED;
-    const metadata = terminal && !redirectResponseCodes.includes(response.status) ? { ...response, data: undefined as unknown } : undefined;
+    const metadata = terminal && !followableRedirect ? { ...response, data: undefined as unknown } : undefined;
     throw AxiosError.from(error, code, config, response.request, metadata);
   }
   if (failure) {
@@ -260,6 +261,7 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     // Keep timeout cancellation private so it cannot mask the timeout error.
     const adapterConfig = controller ? { ...config, signal: controller.signal } : config;
     let retainCallerSignal = false;
+    let trackedBody: Readable | undefined;
     let onCallerAbort: (() => void) | undefined;
     const removeCallerListener = () => {
       if (onCallerAbort) {
@@ -276,8 +278,15 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         const body = response.data;
         if (controller && !body.closed && !body.readableEnded) {
           retainCallerSignal = true;
+          trackedBody = body;
         }
-        trackAdapterResponseBody(body, response.request, budget, (error) => controller?.abort(error), removeCallerListener);
+        trackAdapterResponseBody(body, response.request, budget, (error) => {
+          removeCallerListener();
+          controller?.abort(error);
+        }, () => {
+          trackedBody = undefined;
+          removeCallerListener();
+        });
       }
     };
 
@@ -297,8 +306,12 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
         onCallerAbort = () => {
           // An adapter may ignore its signal. Settle the caller independently
           // and dispose any stream the adapter delivers after cancellation.
-          reject(new axios.CanceledError(undefined, config));
-          controller.abort();
+          const cancellation = new axios.CanceledError(undefined, config);
+          reject(cancellation);
+          if (trackedBody && !trackedBody.destroyed && !trackedBody.readableEnded) {
+            trackedBody.destroy(cancellation);
+          }
+          controller.abort(cancellation);
         };
         callerSignal?.addEventListener?.('abort', onCallerAbort, { once: true });
         if (callerSignal?.aborted) {

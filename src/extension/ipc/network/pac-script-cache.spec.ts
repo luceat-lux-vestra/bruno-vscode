@@ -351,6 +351,25 @@ describe('PAC download cache', () => {
     }
   }, 5000);
 
+  it.each(['EMFILE', 'ETIMEDOUT'])('preserves %s when the PAC handle also fails to close', async (code) => {
+    const read = vi.fn().mockRejectedValue(Object.assign(new Error('read failure'), { code }));
+    const close = vi.fn().mockRejectedValue(Object.assign(new Error('close failure'), { code: 'EIO' }));
+    const open = vi.mocked(fsPromises.open).mockResolvedValueOnce({
+      stat: async () => ({ isFile: () => true, size: 1 }), read, close
+    } as unknown as Awaited<ReturnType<typeof fsPromises.open>>);
+    try {
+      const result = getPacScript(pathToFileURL(join(tmpdir(), 'pac-read-and-close-' + code + '.pac')).href, {});
+      if (code === 'EMFILE') {
+        await expect(result).rejects.toBeInstanceOf(PacLoaderBusyError);
+      } else {
+        await expect(result).rejects.toMatchObject({ code: 'ECONNABORTED' });
+      }
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      open.mockReset();
+    }
+  });
+
   it('assembles repeated short reads into one bounded local PAC buffer', async () => {
     const script = Buffer.from('function FindProxyForURL() { return "DIRECT"; }');
     const buffers = new Set<Buffer>();
