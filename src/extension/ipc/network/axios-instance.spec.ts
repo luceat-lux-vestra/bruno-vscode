@@ -9,6 +9,7 @@ import { mkdtemp, rename, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import tls from 'tls';
+import { gzipSync } from 'zlib';
 import { format } from 'util';
 import { once } from 'events';
 import { proxyTestTls, destinationTestTls } from './proxy-test-tls.fixture';
@@ -457,6 +458,12 @@ describe('axios-instance connection log', () => {
       // Every case here asserts on connection lines, which a socket left in the pool would skip.
       res.setHeader('connection', 'close');
       if (req.url === '/never-responds') {
+        return;
+      }
+      if (req.url?.startsWith('/compressed/')) {
+        res.writeHead(Number(req.url.split('/').pop()), { 'Content-Encoding': 'gzip' });
+        res.end(gzipSync('\uFEFFpong'));
+
         return;
       }
       if (req.url === '/digest') {
@@ -1191,6 +1198,40 @@ describe('axios-instance connection log', () => {
     } finally {
       clock.mockRestore();
       stream.destroy();
+      instance.dispose();
+    }
+  });
+
+  it.each([200, 400])('rejects a buffered %i that finishes decoding after its deadline', async (status) => {
+    const timeout = MAX_TIMER_DELAY_MS + 1;
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const record = lifecycle.recordResponseCompletion;
+    const raw = vi.spyOn(lifecycle, 'recordResponseCompletion').mockImplementation((request, deadline) => {
+      record(request, deadline);
+      clock.mockReturnValue(timeout + 1);
+    });
+    const instance = createAxiosInstance({ timeout, proxyMode: 'off' });
+    try {
+      await expect(instance.get(baseUrl + '/compressed/' + status, { responseType: 'arraybuffer' }))
+        .rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      expect(raw).toHaveBeenCalledOnce();
+    } finally {
+      raw.mockRestore();
+      clock.mockRestore();
+      instance.dispose();
+    }
+  });
+
+  it('preserves buffered data, HTTP errors and size limits after decompression', async () => {
+    const instance = createAxiosInstance({ timeout: 5000, proxyMode: 'off' });
+    try {
+      await expect(instance.get(baseUrl + '/compressed/200', { responseType: 'text' }))
+        .resolves.toMatchObject({ data: 'pong', config: { responseType: 'text' } });
+      await expect(instance.get(baseUrl + '/compressed/400', { responseType: 'arraybuffer' }))
+        .rejects.toMatchObject({ response: { status: 400, data: Buffer.from('\uFEFFpong'), config: { responseType: 'arraybuffer' } } });
+      await expect(instance.get(baseUrl + '/compressed/200', { responseType: 'text', maxContentLength: 2 }))
+        .rejects.toMatchObject({ code: AxiosError.ERR_BAD_RESPONSE });
+    } finally {
       instance.dispose();
     }
   });
@@ -2600,12 +2641,15 @@ describe('multipart file stream lifecycle', () => {
   it('closes earlier file parts if multipart construction fails', async () => {
     await withFile(async (directory, file) => {
       const open = vi.spyOn(fs.promises, 'open');
+      const append = vi.spyOn(FormData.prototype, 'append');
       try {
         expect(() => createFormData([
           { name: 'upload', type: 'file', value: [file, '../outside.txt'] }
         ], directory)).toThrow('resolves outside the collection directory');
+        expect(append.mock.calls[0][1]).toMatchObject({ destroyed: true });
         expect(open).not.toHaveBeenCalled();
       } finally {
+        append.mockRestore();
         open.mockRestore();
       }
     });
@@ -2882,7 +2926,16 @@ describe('multipart file stream lifecycle', () => {
 
   it.each([3, 32, 33, 65])('uploads %i parts with measured Content-Length and bounded descriptors', async (count) => {
     await withFile(async (directory, file) => {
-      const open = vi.spyOn(fs.promises, 'open');
+      const nativeOpen = fs.promises.open;
+      const handlesSeen: Array<Awaited<ReturnType<typeof nativeOpen>>> = [];
+      let peak = 0;
+      const open = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+        const handle = await nativeOpen(...args);
+        handlesSeen.push(handle);
+        peak = Math.max(peak, handlesSeen.filter((file) => file.fd !== -1).length);
+
+        return handle;
+      });
       const chunks: Buffer[] = [];
       let declaredLength: string | undefined;
       const local = http.createServer((req, res) => {
@@ -2899,6 +2952,7 @@ describe('multipart file stream lifecycle', () => {
         const response = await instance.post('http://127.0.0.1:' + (local.address() as net.AddressInfo).port, form, { headers: form.getHeaders() });
         await readResponseBody(response.data, response.request);
         expect(open).toHaveBeenCalledTimes(count > 32 ? count * 2 : count);
+        expect(peak).toBe(count > 32 ? 1 : count);
         expect(Buffer.concat(chunks).toString().match(/multipart payload/g)).toHaveLength(count);
         expect(declaredLength).toBe(String(Buffer.concat(chunks).length));
         const handles = await Promise.all(open.mock.results.map(({ value }) => value));
@@ -2915,7 +2969,7 @@ describe('multipart file stream lifecycle', () => {
     });
   });
 
-  it('lets a measured large form and another form coexist, and queues streaming reopens', async () => {
+  it.each([false, true])('shares capacity and queues streaming reopens (cancel=%s)', async (cancel) => {
     await withFile(async (directory, file) => {
       const open = vi.spyOn(fs.promises, 'open');
       const large = createFormData([{ name: 'upload', type: 'file', value: Array(64).fill(file) }], directory);
@@ -2940,6 +2994,15 @@ describe('multipart file stream lifecycle', () => {
         large.resume();
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(open).toHaveBeenCalledTimes(65);
+        if (cancel) {
+          await releaseFormData(large);
+          releaseFirst();
+          releaseSecond();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(open).toHaveBeenCalledTimes(65);
+
+          return;
+        }
         releaseFirst();
         releaseSecond();
         await complete;
@@ -2950,6 +3013,36 @@ describe('multipart file stream lifecycle', () => {
         releaseSecond?.();
         await Promise.all([releaseFormData(large), releaseFormData(small)]);
         open.mockRestore();
+      }
+    });
+  });
+
+  it('reserves a streaming descriptor before sending a large form with a text prefix', async () => {
+    await withFile(async (directory, file) => {
+      const makeForm = (count: number) => createFormData([
+        { name: 'prefix', type: 'text', value: 'start' },
+        { name: 'files', type: 'file', value: Array(count).fill(file) }
+      ], directory);
+      const signal = new AbortController().signal;
+      const large = makeForm(33);
+      const first = makeForm(32);
+      const second = makeForm(31);
+      const excess = makeForm(1);
+      const next = makeForm(1);
+      try {
+        const length = await measureMultipartFiles(large, signal);
+        await measureMultipartFiles(first, signal);
+        await measureMultipartFiles(second, signal);
+        await expect(measureMultipartFiles(excess, signal)).rejects.toMatchObject({ code: 'EBUSY' });
+        const chunks: Buffer[] = [];
+        large.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        const complete = once(large, 'end');
+        large.resume();
+        await complete;
+        expect(Buffer.concat(chunks).length).toBe(length);
+        await expect(measureMultipartFiles(next, signal)).resolves.toBeGreaterThan(0);
+      } finally {
+        await Promise.all([large, first, second, excess, next].map(releaseFormData));
       }
     });
   });

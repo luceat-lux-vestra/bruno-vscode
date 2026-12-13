@@ -84,6 +84,7 @@ export interface SystemProxyEnvVariables {
   https_proxy?: string;
   no_proxy?: string;
   reversedBypass?: boolean;
+  implicitLoopbackBypassDisabled?: boolean;
   pacConfigured?: boolean;
   autoDetect?: boolean;
   discoveryError?: boolean;

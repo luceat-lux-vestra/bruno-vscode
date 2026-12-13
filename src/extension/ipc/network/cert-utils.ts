@@ -2,7 +2,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as tls from 'tls';
-import { cloneDeep, get } from 'lodash';
+import { get } from 'lodash';
 import { preferencesUtil } from '../../store/preferences';
 import { getBrunoConfig } from '../../store/bruno-config';
 import { interpolateString, InterpolationOptions } from './interpolate-string';
@@ -199,6 +199,58 @@ const getCACertificates = async (
   };
 };
 
+const snapshotProxy = (collectionProxy: unknown, globalProxy: ReturnType<typeof preferencesUtil.getGlobalProxyConfig>) => {
+  // Proxy configuration
+  let proxyMode: 'off' | 'on' | 'system' = 'off';
+  let proxyConfig: ProxyConfig = {};
+
+  // The shared legacy converter calls proxy.hasOwnProperty('enabled').
+  // Forward only supported own fields so arbitrary JSON properties cannot
+  // shadow that method. Keep legacy enabled separate from modern disabled.
+  const collectionProxyFields = ['enabled', 'disabled', 'inherit', 'config', 'protocol', 'hostname', 'port', 'auth', 'bypassProxy'];
+  const supportedProxy = collectionProxy && typeof collectionProxy === 'object'
+    ? Object.fromEntries(Object.entries(collectionProxy).filter(([name]) => collectionProxyFields.includes(name)))
+    : {};
+  const collectionProxyConfig = transformProxyConfig(supportedProxy) as {
+    disabled?: boolean;
+    inherit?: boolean;
+    config?: ProxyConfig;
+  };
+
+  const collectionProxyDisabled = get(collectionProxyConfig, 'disabled', false);
+  const collectionProxyInherit = get(collectionProxyConfig, 'inherit', true);
+  const collectionProxyConfigData = get(collectionProxyConfig, 'config', collectionProxyConfig);
+
+  if (!collectionProxyDisabled && !collectionProxyInherit) {
+    // Use collection-specific proxy
+    proxyConfig = collectionProxyConfigData as ProxyConfig;
+    proxyMode = 'on';
+  } else if (!collectionProxyDisabled && collectionProxyInherit) {
+    // Inherit from global preferences
+    const globalDisabled = get(globalProxy, 'disabled', false);
+    const globalInherit = get(globalProxy, 'inherit', false);
+    const globalProxyConfigData = get(globalProxy, 'config', globalProxy);
+
+    if (!globalDisabled && !globalInherit) {
+      // Use global custom proxy
+      proxyConfig = globalProxyConfigData as ProxyConfig;
+      proxyMode = 'on';
+    } else if (!globalDisabled && globalInherit) {
+      // Use system proxy
+      proxyMode = 'system';
+    }
+  }
+
+  return {
+    proxyMode,
+    proxyConfig: {
+      ...proxyConfig,
+      ...(proxyConfig?.auth && { auth: { ...proxyConfig.auth } }),
+      ...(Array.isArray(proxyConfig?.bypassProxy) && { bypassProxy: [...proxyConfig.bypassProxy] })
+    }
+  };
+};
+
 const getCertsAndProxyConfig = async ({
   signal,
   collectionUid,
@@ -215,9 +267,16 @@ const getCertsAndProxyConfig = async ({
   // Capture the route and its trust policy in the same turn. Both stores
   // can be updated while certificate files are loading.
   const brunoConfig = getBrunoConfig(collectionUid);
-  const collectionProxy = cloneDeep(get(brunoConfig, 'proxy', {}));
-  const globalProxy = cloneDeep(preferencesUtil.getGlobalProxyConfig());
-  const clientCertificates = cloneDeep(get(brunoConfig, 'clientCertificates.certs', []));
+  const { proxyMode, proxyConfig } = snapshotProxy(brunoConfig.proxy, preferencesUtil.getGlobalProxyConfig());
+  const clientCertificates = get(brunoConfig, 'clientCertificates.certs', []);
+  const clientCertConfig = (clientCertificates as Array<{
+    domain?: string;
+    type?: string;
+    certFilePath?: string;
+    keyFilePath?: string;
+    pfxFilePath?: string;
+    passphrase?: string;
+  }>).map((cert) => ({ ...cert }));
 
   if (preferencesUtil.shouldVerifyTls()) {
     // CAs only matter when verifying, so a stale custom CA path can't break requests with verification off.
@@ -250,15 +309,6 @@ const getCertsAndProxyConfig = async ({
     promptVariables,
     processEnvVars
   };
-
-  const clientCertConfig = clientCertificates as Array<{
-    domain?: string;
-    type?: string;
-    certFilePath?: string;
-    keyFilePath?: string;
-    pfxFilePath?: string;
-    passphrase?: string;
-  }>;
 
   for (const clientCert of clientCertConfig) {
     const domain = interpolateString(clientCert?.domain || '', interpolationOptions);
@@ -305,47 +355,6 @@ const getCertsAndProxyConfig = async ({
         httpsAgentRequestFields.passphrase = interpolateString(clientCert.passphrase || '', interpolationOptions);
         break;
       }
-    }
-  }
-
-  // Proxy configuration
-  let proxyMode: 'off' | 'on' | 'system' = 'off';
-  let proxyConfig: ProxyConfig = {};
-
-  // The shared legacy converter calls proxy.hasOwnProperty('enabled').
-  // Forward only supported own fields so arbitrary JSON properties cannot
-  // shadow that method. Keep legacy enabled separate from modern disabled.
-  const collectionProxyFields = ['enabled', 'disabled', 'inherit', 'config', 'protocol', 'hostname', 'port', 'auth', 'bypassProxy'];
-  const supportedProxy = collectionProxy && typeof collectionProxy === 'object'
-    ? Object.fromEntries(Object.entries(collectionProxy).filter(([name]) => collectionProxyFields.includes(name)))
-    : {};
-  const collectionProxyConfig = transformProxyConfig(supportedProxy) as {
-    disabled?: boolean;
-    inherit?: boolean;
-    config?: ProxyConfig;
-  };
-
-  const collectionProxyDisabled = get(collectionProxyConfig, 'disabled', false);
-  const collectionProxyInherit = get(collectionProxyConfig, 'inherit', true);
-  const collectionProxyConfigData = get(collectionProxyConfig, 'config', collectionProxyConfig);
-
-  if (!collectionProxyDisabled && !collectionProxyInherit) {
-    // Use collection-specific proxy
-    proxyConfig = collectionProxyConfigData as ProxyConfig;
-    proxyMode = 'on';
-  } else if (!collectionProxyDisabled && collectionProxyInherit) {
-    // Inherit from global preferences
-    const globalDisabled = get(globalProxy, 'disabled', false);
-    const globalInherit = get(globalProxy, 'inherit', false);
-    const globalProxyConfigData = get(globalProxy, 'config', globalProxy);
-
-    if (!globalDisabled && !globalInherit) {
-      // Use global custom proxy
-      proxyConfig = globalProxyConfigData as ProxyConfig;
-      proxyMode = 'on';
-    } else if (!globalDisabled && globalInherit) {
-      // Use system proxy
-      proxyMode = 'system';
     }
   }
 

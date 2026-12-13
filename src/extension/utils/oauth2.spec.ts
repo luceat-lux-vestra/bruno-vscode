@@ -3,6 +3,7 @@ import axios, { AxiosError } from 'axios';
 import http from 'http';
 import { once } from 'events';
 import { preferencesUtil } from '../store/preferences';
+import * as proxyUtils from '../ipc/network/proxy-utils';
 import * as browserAuthorization from '../ipc/network/authorize-user-in-system-browser';
 import {
   isTokenExpired,
@@ -863,7 +864,9 @@ describe('OAuth2 browser fallback diagnostics', () => {
       return undefined;
     });
     const browser = vi.spyOn(browserAuthorization, 'getOAuth2AuthorizationCode').mockImplementation(async () => {
-      if (newer) persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
+      if (newer) {
+        persistOauth2Credentials({ ...key, credentials: { access_token: 'newer' } });
+      }
       throw new Error(message);
     });
     try {
@@ -881,12 +884,15 @@ describe('OAuth2 browser fallback diagnostics', () => {
       await expect(result).rejects.toMatchObject({ message: expected, update: {
         ...key, error: expected, credentials: null, credentialsRetained: newer,
         debugInfo: { data: [
-          expect.objectContaining({ response: expect.objectContaining({ status: 400 }) }),
-          expect.objectContaining({ response: expect.objectContaining({ status: '-', statusText: expected }) })
+          { response: { status: 400, statusText: 'Bad Request' } },
+          { request: { url: 'Browser authorization' }, response: { status: '-', statusText: expected } }
         ] }
       } });
-      if (newer) expect(stored).toMatchObject({ access_token: 'newer' });
-      else expect(stored).toBeNull();
+      if (newer) {
+        expect(stored).toMatchObject({ access_token: 'newer' });
+      } else {
+        expect(stored).toBeNull();
+      }
     } finally {
       browser.mockRestore();
       axios.defaults.adapter = originalAdapter;
@@ -1073,7 +1079,9 @@ describe('OAuth2 refresh credential lifecycle', () => {
       });
       const first = send('A');
       await running;
-      if (mutation === 'clear then write') clearOauth2Credentials(key);
+      if (mutation === 'clear then write') {
+        clearOauth2Credentials(key);
+      }
       const second = await send('B');
       release();
       const late = await first;
@@ -1106,7 +1114,9 @@ describe('OAuth2 refresh credential lifecycle', () => {
     try {
       axios.defaults.adapter = async (config) => {
         const first = ++calls === 1;
-        if (!first) await saved;
+        if (!first) {
+          await saved;
+        }
         return createMockAdapter({ access_token: first ? 'winner' : 'late' }).adapter(config);
       };
       const send = (second: boolean) => getOAuth2TokenUsingClientCredentials({
@@ -1137,7 +1147,7 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
-  test.each(['same TLS', 'different TLS', 'settings failure', 'manual clear', 'invalid_grant first', 'invalid_grant different TLS'] as const)(
+  test.each(['same TLS', 'different TLS', 'same system route', 'opaque system route', 'system failure', 'different system route', 'settings failure', 'manual clear', 'invalid_grant first', 'invalid_grant different TLS'] as const)(
     'checks refresh equivalence after delayed TLS resolution (%s)', async (mode) => {
       const key = { collectionUid: 'delayed-settings', url: 'https://token.test', credentialsId: 'default' };
       let stored: Record<string, unknown> | null = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
@@ -1156,6 +1166,16 @@ describe('OAuth2 refresh credential lifecycle', () => {
       const gate = new Promise<void>((resolve) => { release = resolve; });
       const ready = new Promise<void>((resolve) => { started = resolve; });
       const rejectFirst = mode.startsWith('invalid_grant');
+      const system = mode.includes('system');
+      const direct = { no_proxy: 'token.test' };
+      const discovery = vi.spyOn(proxyUtils, 'getSystemProxyConfig').mockResolvedValue(direct);
+      if (mode === 'opaque system route') {
+        discovery.mockResolvedValue({});
+      } else if (mode === 'system failure') {
+        discovery.mockResolvedValueOnce(direct).mockRejectedValueOnce(new Error('System proxy unavailable'));
+      } else if (mode === 'different system route') {
+        discovery.mockResolvedValueOnce(direct).mockResolvedValueOnce({ https_proxy: 'http://proxy.test:8080' });
+      }
       let calls = 0;
       try {
         axios.defaults.adapter = async (config) => {
@@ -1175,9 +1195,12 @@ describe('OAuth2 refresh credential lifecycle', () => {
             if (slow) {
               started();
               await gate;
-              if (mode === 'settings failure') throw new Error('settings unavailable');
+              if (mode === 'settings failure') {
+                throw new Error('settings unavailable');
+              }
             }
-            return { proxyMode: 'off', proxyConfig: {}, interpolationOptions: {} as never,
+
+            return { proxyMode: system ? 'system' : 'off', proxyConfig: {}, interpolationOptions: {} as never,
               httpsAgentRequestFields: { keepAlive: true,
                 cert: Buffer.from(slow && mode.includes('different TLS') ? 'cert-B' : 'cert-A') } };
           }
@@ -1186,18 +1209,25 @@ describe('OAuth2 refresh credential lifecycle', () => {
         await ready;
         const first = await send(false);
         expect(first.credentials?.access_token).toBe(rejectFirst ? undefined : 'winner');
-        if (mode === 'manual clear') clearOauth2Credentials(key);
+        if (mode === 'manual clear') {
+          clearOauth2Credentials(key);
+        }
         release();
         const result = await delayed;
-        const expected = mode === 'same TLS' ? 'winner' : mode === 'invalid_grant first' ? 'late' : undefined;
+        const expected = mode === 'same TLS' || mode === 'same system route' ? 'winner' : mode === 'invalid_grant first' ? 'late' : undefined;
         expect(result.credentials?.access_token).toBe(expected);
         if (mode === 'manual clear' || mode === 'invalid_grant different TLS') {
           expect(stored).toBeNull();
         } else {
           expect(stored).toMatchObject({ access_token: rejectFirst ? 'late' : 'winner' });
         }
+        if (mode === 'system failure') {
+          expect(result.error).toBe('OAuth2 token refresh failed');
+          expect(calls).toBe(1);
+        }
         expect(write).toHaveBeenCalledTimes(rejectFirst && mode !== 'invalid_grant first' ? 0 : 1);
       } finally {
+        discovery.mockRestore();
         release();
         axios.defaults.adapter = originalAdapter;
         read.mockRestore();

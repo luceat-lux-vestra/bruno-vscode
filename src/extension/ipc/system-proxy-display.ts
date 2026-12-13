@@ -31,13 +31,21 @@ const displayBypass = ({ no_proxy, windowsBypass, kdeBypass }: SystemProxyConfig
   return unsafe ? undefined : no_proxy ?? undefined;
 };
 
-export const toSystemProxyDisplay = (config: SystemProxyConfig): SystemProxyEnvVariables => ({
-  http_proxy: displayEndpoint(config.http_proxy),
-  https_proxy: displayEndpoint(config.https_proxy),
-  no_proxy: displayBypass(config),
-  pacConfigured: Boolean(config.pac_url?.trim()),
-  ...(config.autoDetect && { autoDetect: true }),
-  ...(config.kdeBypass === 'only' && { reversedBypass: true }),
-  // Environment-only results are ambiguous, not confirmed lookup failures.
-  ...(config.discoveryError && { discoveryError: true })
-});
+export const toSystemProxyDisplay = (config: SystemProxyConfig): SystemProxyEnvVariables => {
+  const bypass = displayBypass(config);
+  const entries = config.windowsBypass === 'wininet' ? bypass?.split(/[,;\s]+/) : undefined;
+  const exclusions = entries?.filter((entry) => entry.toLowerCase() !== '<-loopback>');
+  const override = exclusions?.length !== entries?.length;
+
+  return {
+    http_proxy: displayEndpoint(config.http_proxy),
+    https_proxy: displayEndpoint(config.https_proxy),
+    no_proxy: override ? exclusions?.join(',') || undefined : bypass,
+    ...(override && { implicitLoopbackBypassDisabled: true }),
+    pacConfigured: Boolean(config.pac_url?.trim()),
+    ...(config.autoDetect && { autoDetect: true }),
+    ...(config.kdeBypass === 'only' && { reversedBypass: true }),
+    // Environment-only results are ambiguous, not confirmed lookup failures.
+    ...(config.discoveryError && { discoveryError: true })
+  };
+};

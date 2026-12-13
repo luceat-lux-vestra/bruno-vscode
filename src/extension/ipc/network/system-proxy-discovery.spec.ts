@@ -181,7 +181,7 @@ describe('Windows bypass provenance', () => {
       await expect(discoverWindowsProxy(fallback)).resolves.toMatchObject({
         http_proxy: 'http://proxy:8080', no_proxy: 'printer*', windowsBypass: undefined
       });
-      expect(fallback).toHaveBeenCalledTimes(4);
+      expect(fallback.mock.calls.filter(([command]) => command === 'netsh')).toHaveLength(2);
       const registryLocal = await discoverWindowsProxy(async (command, args) =>
         command === 'netsh' ? 'reset proxy' :
           args[1].startsWith('HKLM') ? '    HTTP_PROXY    REG_SZ    proxy:8080\n    NO_PROXY    REG_SZ    <local>,allowed.test' : direct);
@@ -275,6 +275,20 @@ describe('confirmed PAC removal', () => {
     const result = await discoverWindowsProxy(read);
     expect(result).toMatchObject({ discoveryError: true, winInetVerified: true });
     expect(result).not.toHaveProperty('confirmedNoProxy');
+  });
+
+  it.each([true, false])('rejects a changed WinHTTP route after environment reads (configured=%s)', async (configured) => {
+    let dumps = 0;
+    const result = await discoverWindowsProxy(async (command, args) => {
+      if (command === 'netsh') {
+        return ++dumps === 1 ? 'reset proxy' : 'set proxy proxy-server="new.test:8080"';
+      }
+
+      return configured && args[1].endsWith('Environment') ? '    HTTP_PROXY    REG_SZ    stale.test:8888' : header;
+    });
+    expect(result).toMatchObject({ discoveryError: true, winHttpVerified: false, winInetVerified: true });
+    expect(result).not.toHaveProperty('confirmedNoProxy');
+    expect(result.http_proxy).not.toBe('http://stale.test:8888');
   });
 
   it('rejects WinHTTP if the WinINet PAC reappears during the fallback lookup', async () => {
@@ -437,6 +451,28 @@ describe('confirmed PAC removal', () => {
       .toMatchObject({ https_proxy: 'http://café.test:3128' });
     for (const invalid of ['\\x2', '\\x00', '\\uD800', '\\U00110000', '\\777', '\\xff']) {
       expect(parseLinuxFallback('DefaultEnvironment=HTTP_PROXY=bad' + invalid + '.test:3128')).toBeNull();
+    }
+  });
+
+  it('retains valid proxy assignments alongside an invalid UTF-8 value', () => {
+    expect(parseLinuxFallback('DefaultEnvironment=HTTP_PROXY=proxy:3128 OTHER=\\xff NO_PROXY=printer'))
+      .toMatchObject({ http_proxy: 'http://proxy:3128', no_proxy: 'printer' });
+  });
+
+  it('flushes a continued proxy directive at EOF and between drop-ins', async () => {
+    const first = 'DefaultEnvironment=HTTP_PROXY=proxy:8080 \\\n# trailing comment';
+    expect(parseLinuxFallback(first)).toMatchObject({ http_proxy: 'http://proxy:8080' });
+    const root = await mkdtemp(join(tmpdir(), 'bruno-systemd-eof-'));
+    try {
+      const directory = join(root, 'systemd/system.conf.d');
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, '10-http.conf'), first);
+      await writeFile(join(directory, '20-https.conf'), 'DefaultEnvironment=HTTPS_PROXY=secure:3128\\');
+      await expect(readLinuxFallback(root)).resolves.toMatchObject({
+        http_proxy: 'http://proxy:8080', https_proxy: 'http://secure:3128'
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -741,6 +777,7 @@ describe('confirmed PAC removal', () => {
     ["'https://gnome.test/pac'", 'https://gnome.test/pac'],
     ['"https://gnome.test/proxy\'s.pac"', "https://gnome.test/proxy's.pac"],
     ["'https://gnome.test/proxy\\'s.pac'", "https://gnome.test/proxy's.pac"],
+    ["'file:///tmp/policy.pac\\ufeff'", 'file:///tmp/policy.pac\ufeff'],
     ["'https://gnome.test/\\u0070ac'", 'https://gnome.test/pac']
   ])('decodes a stable GVariant PAC URL %s', async (value, expected) => {
     const read = async (_command: string, args: string[]) => args[2] === 'mode' ? "'auto'" : value;

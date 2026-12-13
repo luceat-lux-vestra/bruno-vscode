@@ -91,7 +91,20 @@ export const formatMultipartData = (multipartData: MultipartField[], boundary: s
 // independently of the shared native read slots used for actual I/O.
 const MAX_MULTIPART_HANDLES = 64;
 const MAX_RETAINED_PARTS_PER_FORM = MAX_MULTIPART_HANDLES / 2;
-let openParts = 0;
+// Count retained handles plus one reusable slot per sequential large form.
+let reservedHandles = 0;
+const sequentialForms = new WeakSet<FormData>();
+const reserveHandle = () => {
+  if (reservedHandles >= MAX_MULTIPART_HANDLES) {
+    throw Object.assign(new Error('Multipart files are busy, retry the request'), { code: 'EBUSY' });
+  }
+  reservedHandles++;
+};
+const releaseSequentialSlot = (form: FormData) => {
+  if (sequentialForms.delete(form)) {
+    reservedHandles--;
+  }
+};
 type FilePart = Readable & {
   path: string;
   start?: number;
@@ -107,13 +120,18 @@ const releasedForms = new WeakMap<FormData, Promise<void>>();
 const filePart = (filePath: string): FilePart => {
   let file: FileHandle | undefined;
   let closing: Promise<void> | undefined;
+  let retained = false;
   let preparing: Promise<void> | undefined;
   let size = 0;
   let measured: fs.Stats | undefined;
   const readController = new AbortController();
   const closeFile = async () => {
     if (file && !closing) {
-      closing = file.close().finally(() => { openParts--; });
+      closing = file.close().finally(() => {
+        if (retained) {
+          reservedHandles--;
+        }
+      });
     }
 
     return closing;
@@ -137,10 +155,11 @@ const filePart = (filePath: string): FilePart => {
     await admit(async () => {
       signal.throwIfAborted();
       readController.signal.throwIfAborted();
-      if (openParts >= MAX_MULTIPART_HANDLES) {
-        throw Object.assign(new Error('Multipart files are busy, retry the request'), { code: 'EBUSY' });
+      // Sequential measurement and streaming share the form's reservation.
+      if (!measureOnly && !measured) {
+        reserveHandle();
+        retained = true;
       }
-      openParts++;
       try {
         const flags = fs.constants.O_RDONLY | (process.platform === 'win32' ? 0 : fs.constants.O_NONBLOCK);
         file = await fs.promises.open(filePath, flags);
@@ -174,8 +193,8 @@ const filePart = (filePath: string): FilePart => {
       } catch (error) {
         if (file) {
           await closeFile();
-        } else {
-          openParts--;
+        } else if (retained) {
+          reservedHandles--;
         }
         throw error;
       }
@@ -238,6 +257,13 @@ export const measureMultipartFiles = async (form: FormData, signal: AbortSignal)
   }
   try {
     const measureOnly = parts.length > MAX_RETAINED_PARTS_PER_FORM;
+    if (measureOnly && !sequentialForms.has(form)) {
+      reserveHandle();
+      sequentialForms.add(form);
+      // form-data consumes parts in order. Each generator closes its
+      // descriptor before EOF. Early teardown waits for settleFile below.
+      form.once('end', () => releaseSequentialSlot(form));
+    }
     for (const part of parts) {
       await part.prepare(signal, measureOnly);
     }
@@ -271,7 +297,7 @@ export const releaseFormData = (data: unknown): Promise<void> => {
   }
   // Wait for native opens, reads and closes, including unconsumed parts.
   // Disposal remains best-effort; the redirect separately bounds its wait.
-  const settled = Promise.allSettled(streams.map((stream) => stream.settleFile())).then((): void => undefined);
+  const settled = Promise.allSettled(streams.map((stream) => stream.settleFile())).then(() => releaseSequentialSlot(data));
   releasedForms.set(data, settled);
 
   return settled;

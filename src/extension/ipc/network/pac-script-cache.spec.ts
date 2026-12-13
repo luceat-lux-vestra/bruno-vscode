@@ -217,13 +217,14 @@ describe('PAC download cache', () => {
       plain.listen(0, '127.0.0.1');
       await once(plain, 'listening');
       const source = 'http://127.0.0.1:' + (plain.address() as AddressInfo).port + '/proxy.pac';
-      expect(await getPacScript(source, { rejectUnauthorized: true })).toBeUndefined();
+      await expect(getPacScript(source, { rejectUnauthorized: true })).rejects.toMatchObject({ code: 'ERR_PAC_CERTIFICATE' });
       expect(await getPacScript(source, { rejectUnauthorized: true, ca: proxyTestTls.cert })).toBe(script);
-      expect(await getPacScript(source, { rejectUnauthorized: false })).toBe(script);
+      await expect(getPacScript(source, { rejectUnauthorized: false })).rejects.toMatchObject({ code: 'ERR_PAC_CERTIFICATE' });
       const directSource = 'https://127.0.0.1:' + (secure.address() as AddressInfo).port + '/direct.pac';
-      expect(await getPacScript(directSource, { rejectUnauthorized: true })).toBeUndefined();
+      await expect(getPacScript(directSource, { rejectUnauthorized: true })).rejects.toMatchObject({ code: 'ERR_PAC_CERTIFICATE' });
       expect(await getPacScript(directSource, { rejectUnauthorized: true, ca: proxyTestTls.cert })).toBe(script);
-      expect(await getPacScript(directSource, { rejectUnauthorized: false, cert: 'not-a-pac-client-certificate', key: 'not-a-pac-client-key' })).toBe(script);
+      await expect(getPacScript(directSource, { rejectUnauthorized: false, cert: 'not-a-pac-client-certificate', key: 'not-a-pac-client-key' }))
+        .rejects.toMatchObject({ code: 'ERR_PAC_CERTIFICATE' });
       expect(replacement).toHaveBeenCalledTimes(6);
       for (const [options] of replacement.mock.calls) {
         expect(options).not.toHaveProperty('cert');
@@ -606,10 +607,10 @@ describe('PAC download cache', () => {
       await getPacScript(source, { ca: 'ca-one', rejectUnauthorized: false });
       await getPacScript(source, { ca: 'ca-two', rejectUnauthorized: true });
       await getPacScript(source, { ca: 'ca-one', rejectUnauthorized: true });
-      expect(get).toHaveBeenCalledTimes(3);
+      expect(get).toHaveBeenCalledTimes(2);
       const agents = get.mock.calls.map(([, config]) => config.httpsAgent as https.Agent);
-      expect(agents.map((agent) => agent.options.rejectUnauthorized)).toEqual([true, false, true]);
-      expect(agents.map((agent) => agent.options.ca)).toEqual(['ca-one', 'ca-one', 'ca-two']);
+      expect(agents.map((agent) => agent.options.rejectUnauthorized)).toEqual([true, true]);
+      expect(agents.map((agent) => agent.options.ca)).toEqual(['ca-one', 'ca-two']);
       for (const [, config] of get.mock.calls) {
         expect(config).toMatchObject({ proxy: false, maxRedirects: 0, responseType: 'stream', transport: { request: expect.any(Function) } });
         expect(config.timeout).toBeGreaterThan(0);

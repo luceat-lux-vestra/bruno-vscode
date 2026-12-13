@@ -225,6 +225,9 @@ const General = () => {
           </div>
           {systemProxy?.http_proxy ? <div className="setting-description">HTTP: {systemProxy.http_proxy}</div> : null}
           {systemProxy?.https_proxy ? <div className="setting-description">HTTPS: {systemProxy.https_proxy}</div> : null}
+          {systemProxy?.implicitLoopbackBypassDisabled ? (
+            <div className="setting-description">WinINet implicit loopback bypass is disabled.</div>
+          ) : null}
           {systemProxy?.no_proxy ? (
             <div className="setting-description">
               {systemProxy.reversedBypass ? 'Use proxy only for' : 'Bypass'} {systemProxy.no_proxy}

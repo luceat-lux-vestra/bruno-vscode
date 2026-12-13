@@ -230,7 +230,21 @@ describe('AWS credential_process', () => {
     const helper = join(directory, 'helper.cjs');
     const marker = join(directory, 'started');
     const fork = vi.spyOn(childProcess, 'fork');
-    const lookup = () => resolveAwsV4Credentials({ awsv4config: { profileName: 'helper' } });
+    const outstanding = new Set<Promise<unknown>>();
+    const workers = new Set<childProcess.ChildProcess>();
+    const lookup = () => {
+      const result = resolveAwsV4Credentials({ awsv4config: { profileName: 'helper' } });
+      outstanding.add(result);
+      const child = fork.mock.results.at(-1)?.value;
+      if (child && !workers.has(child) && child.exitCode === null && child.signalCode === null) {
+        workers.add(child);
+        child.once('close', () => workers.delete(child));
+      }
+      const settled = () => outstanding.delete(result);
+      void result.then(settled, settled);
+
+      return result;
+    };
     try {
       vi.stubEnv('AWS_CONFIG_FILE', config);
       vi.stubEnv('AWS_SHARED_CREDENTIALS_FILE', join(directory, 'credentials'));
@@ -240,20 +254,21 @@ describe('AWS credential_process', () => {
         'setTimeout(() => process.exit(1), 8000);'
       ].join('\n'));
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      const stalled = expect(lookup()).rejects.toMatchObject(timeoutError);
+      const stalled = lookup();
       const pid = await vi.waitFor(async () => {
         const value = Number(await readFile(marker, 'utf8'));
         expect(value).toBeGreaterThan(0);
 
         return value;
       }, { timeout: 3000 });
-      const duplicate = expect(lookup()).rejects.toMatchObject(timeoutError);
+      const duplicate = lookup();
       await vi.advanceTimersByTimeAsync(30_000);
       vi.useRealTimers();
       // Check before awaiting the result so a helper that merely exits on
       // its own after eight seconds cannot satisfy the timeout assertion.
       await vi.waitFor(async () => expect(await helperStopped(pid)).toBe(true), { timeout: 3000 });
-      await Promise.all([stalled, duplicate]);
+      await expect(stalled).rejects.toMatchObject(timeoutError);
+      await expect(duplicate).rejects.toMatchObject(timeoutError);
 
       await writeFile(helper, 'console.log(JSON.stringify({ Version: 1, AccessKeyId: "key", SecretAccessKey: "secret" }));');
       // Poll only for release of the old lookup. Once a new process starts,
@@ -270,9 +285,18 @@ describe('AWS credential_process', () => {
       await expect(retry).resolves.toMatchObject({ accessKeyId: 'key', secretAccessKey: 'secret' });
       expect(fork).toHaveBeenCalledTimes(2);
     } finally {
-      fork.mockRestore();
       vi.useRealTimers();
-      vi.unstubAllEnvs();
+      disposeAwsProfileWorkers();
+      try {
+        await vi.waitFor(() => {
+          expect(outstanding.size).toBe(0);
+          expect(workers.size).toBe(0);
+        }, { timeout: 6000 });
+      } finally {
+        activateAwsProfileWorkers();
+        fork.mockRestore();
+        vi.unstubAllEnvs();
+      }
       await rm(directory, { recursive: true, force: true, maxRetries: 5 });
     }
   }, 15000);

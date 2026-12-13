@@ -48,12 +48,24 @@ describe('getCertsAndProxyConfig TLS settings', () => {
   });
 
   it('retains the proxy selection captured with TLS policy during certificate reads', async () => {
-    preferences.globalProxy = { disabled: false, inherit: true };
-    const pending = certsAndProxyConfig();
-    preferences.globalProxy.disabled = true;
-    preferences.collectionProxy = { disabled: true };
-    await expect(pending).resolves.toMatchObject({ proxyMode: 'system' });
-    await expect(certsAndProxyConfig()).resolves.toMatchObject({ proxyMode: 'off' });
+    vi.stubEnv('NODE_EXTRA_CA_CERTS', 'snapshot.pem');
+    let finish!: (data: Buffer<ArrayBuffer>) => void;
+    const deferred = new Promise<Buffer<ArrayBuffer>>((resolve) => { finish = resolve; });
+    const read = vi.spyOn(fs.promises, 'readFile').mockReturnValue(deferred);
+    try {
+      preferences.globalProxy = { disabled: false, inherit: true };
+      const pending = certsAndProxyConfig();
+      expect(read).toHaveBeenCalledWith('snapshot.pem', expect.anything());
+      preferences.globalProxy.disabled = true;
+      preferences.collectionProxy = { disabled: true };
+      finish(Buffer.from('cert'));
+      await expect(pending).resolves.toMatchObject({ proxyMode: 'system' });
+      await expect(certsAndProxyConfig()).resolves.toMatchObject({ proxyMode: 'off' });
+    } finally {
+      finish(Buffer.alloc(0));
+      read.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each(['cert', 'key', 'pfx', 'custom', 'extra'])('interrupts a pending %s read at the request deadline', async (field) => {
@@ -230,6 +242,17 @@ describe('getCertsAndProxyConfig proxy settings', () => {
       expect((await certsAndProxyConfig()).proxyMode).toBe('system');
     }
   );
+
+  it('snapshots nested auth and bypass settings before asynchronous preparation', async () => {
+    const config = { auth: { username: 'original' }, bypassProxy: ['original.test'] };
+    preferences.collectionProxy = { inherit: false, config };
+    const pending = certsAndProxyConfig();
+    config.auth.username = 'changed';
+    config.bypassProxy.push('changed.test');
+    await expect(pending).resolves.toMatchObject({
+      proxyConfig: { auth: { username: 'original' }, bypassProxy: ['original.test'] }
+    });
+  });
 
   it('preserves the modern custom proxy config', async () => {
     const config = { protocol: 'https', hostname: 'proxy.example.test', port: 8443, bypassProxy: 'localhost' };

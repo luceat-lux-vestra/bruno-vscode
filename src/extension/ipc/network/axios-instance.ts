@@ -19,7 +19,7 @@ import { MultipartField, createFormData, formatMultipartData, measureMultipartFi
 import { createConnectionLoggingTransport, sslValidationMessage, type ConnectionLogOptions } from './connection-log';
 import { createRequestDeadline, getResponseCompletionFailure, getRequestDeadlineFailure, monotonicNow, MAX_TIMER_DELAY_MS, readResponseBody, remainingRequestTime, requestTimeoutError, scheduleRequestDeadline, trackAdapterResponseBody, finishResponseUpload, waitForProxyResolution, waitForRequestRead, type RequestDeadline } from './request-lifecycle';
 import type { CACertificatesCount, CertsAndProxyConfigResult } from './cert-utils';
-import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyConfig } from './proxy-utils';
+import { createRequestAgent, getSystemProxyConfig, resolveProxyRoute, type ProxyRoute, type ProxyConfig } from './proxy-utils';
 
 type DigestClient = ((config: InternalAxiosRequestConfig) => Promise<AxiosResponse>) & {
   interceptors: { response: Pick<AxiosInstance['interceptors']['response'], 'use'> };
@@ -129,6 +129,7 @@ interface AxiosInstanceOptions {
   httpsAgentOptions?: https.AgentOptions;
   proxyMode?: 'off' | 'on' | 'system';
   proxyConfig?: ProxyConfig;
+  onSystemRoute?: (route: ProxyRoute) => void;
   requestMaxRedirects?: number;
   digestConfig?: {
     username?: string;
@@ -145,6 +146,50 @@ interface AxiosInstanceOptions {
 }
 
 type ManagedAxiosInstance = AxiosInstance & { dispose: () => void };
+
+// Ask the native adapter for its decoded stream so the same deadline
+// covers both the wire response and decompression. Restore the caller's
+// config and Axios's buffered data format, including HTTP error bodies.
+const dispatchBuffered = async (
+  config: InternalAxiosRequestConfig, adapter: (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>
+): Promise<AxiosResponse> => {
+  let response: AxiosResponse;
+  let failure: AxiosError | undefined;
+  try {
+    response = await adapter({
+      ...config, responseType: 'stream',
+      maxContentLength: config.maxContentLength === Infinity ? -1 : config.maxContentLength
+    });
+  } catch (error) {
+    if (!axios.isAxiosError(error)) {
+      throw error;
+    }
+    error.config = config;
+    if (!error.response) {
+      throw error;
+    }
+    failure = error;
+    response = error.response;
+  }
+  response.config = config;
+  try {
+    const data = await readResponseBody(response.data, response.request, config.signal);
+    if (config.responseType === 'arraybuffer') {
+      response.data = data;
+    } else {
+      const encoding = config.responseEncoding as BufferEncoding | undefined;
+      const text = data.toString(encoding);
+      response.data = !encoding || encoding === 'utf8' ? text.replace(/^\uFEFF/, '') : text;
+    }
+  } catch (error) {
+    throw AxiosError.from(error, (error as NodeJS.ErrnoException)?.code, config, response.request);
+  }
+  if (failure) {
+    throw failure;
+  }
+
+  return response;
+};
 
 const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosInstance => {
   const {
@@ -284,7 +329,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
 
         return true;
       };
-      void adapter(adapterConfig).then((response) => {
+      const buffered = !customAdapter && config.responseType !== 'stream' && !/^data:/i.test(config.url?.trim() ?? '');
+      const dispatched = buffered ? dispatchBuffered(config, adapter) : adapter(adapterConfig);
+      void dispatched.then((response) => {
         restoreCallerSignal(response.config);
         if (!rejectLateCustomResponse(response)) {
           const late = !customAdapter && !(response.data instanceof Readable) ? getResponseCompletionFailure(response.request) : undefined;
@@ -429,6 +476,9 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
           requestConfig.signal, deadline
         )
       : undefined;
+    if (proxyMode === 'system' && route) {
+      options.onSystemRoute?.(route);
+    }
     // The instance's default transport is not a previously selected route.
     const previousTransport = requestConfig.transport?.request;
     const previousRoute = previousTransport === defaultTransport.request ? undefined : managedTransports.get(previousTransport);

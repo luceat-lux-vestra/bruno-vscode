@@ -281,6 +281,52 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
+  it.each(['destroy', 'error', 'end'])('settles untimed reads after %s during iteration with emitClose disabled', async (mode) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const stream = new PassThrough({ emitClose: false });
+    try {
+      const result = readResponseBody(stream, undefined);
+      stream.write('data');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (mode === 'end') {
+        stream.end();
+        await expect(result).resolves.toEqual(Buffer.from('data'));
+      } else {
+        const expected = mode === 'error' ? { message: 'decode failed' } : { code: 'ERR_STREAM_PREMATURE_CLOSE' };
+        const failure = expect(result).rejects.toMatchObject(expected);
+        stream.destroy(mode === 'error' ? new Error('decode failed') : undefined);
+        await vi.advanceTimersByTimeAsync(50);
+        await failure;
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stream.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts adapter work when its own stream outlives a managed request', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const { request, destroy } = pendingRequest();
+    const stream = new PassThrough();
+    const expire = vi.fn();
+    try {
+      const deadline = createRequestDeadline(100)!;
+      observeOutgoingRequest(request, deadline);
+      request.emit('finish');
+      recordResponseCompletion(request, deadline);
+      Object.defineProperty(request, 'writableFinished', { value: true });
+      trackAdapterResponseBody(stream, request, deadline, expire);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(expire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: AxiosError.ECONNABORTED }));
+      expect(stream.destroyed).toBe(true);
+      expect(destroy).not.toHaveBeenCalled();
+    } finally {
+      stream.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])('rejects a destroyed body with suppressed close (bounded=%s)', async (bounded) => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     let releaseDestroy: (() => void) | undefined;

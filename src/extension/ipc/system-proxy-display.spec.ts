@@ -10,6 +10,13 @@ describe('system proxy display payload', () => {
     }
   });
 
+  it('separates the WinINet loopback override from actual exclusions', () => {
+    expect(toSystemProxyDisplay({ windowsBypass: 'wininet', no_proxy: 'printer*,<-Loopback>,<local>' }))
+      .toMatchObject({ no_proxy: 'printer*,<local>', implicitLoopbackBypassDisabled: true });
+    expect(toSystemProxyDisplay({ windowsBypass: 'wininet', no_proxy: '<-loopback>' }).no_proxy).toBeUndefined();
+    expect(toSystemProxyDisplay({ no_proxy: '<-loopback>' })).not.toHaveProperty('implicitLoopbackBypassDisabled');
+  });
+
   it('reports automatic discovery separately from a configured PAC URL', () => {
     expect(toSystemProxyDisplay({ autoDetect: true })).toMatchObject({ autoDetect: true, pacConfigured: false });
   });

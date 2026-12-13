@@ -1,9 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Webview } from 'vscode';
 import { stateManager } from '../../webview/state-manager';
-import { oauth2Store } from '../../utils/oauth2';
+import { OAuth2AuthorizationError, oauth2Store } from '../../utils/oauth2';
 import { publishOAuth2Update, registerOAuth2Handlers } from './oauth2-handlers';
-import { handleInvoke } from '../handlers';
+import { clearCurrentWebview, clearHandlers, handleInvoke, setCurrentWebview } from '../handlers';
+
+vi.mock('../../utils/script-runner', () => ({
+  runPreRequestScript: async () => ({ success: true }),
+  runOnFailHandler: vi.fn()
+}));
 
 const key = { collectionUid: 'collection', url: 'https://token.test', credentialsId: 'client' };
 const debugInfo = { data: [{ request: 'private' }] };
@@ -18,6 +23,8 @@ const open = (collectionUid?: string) => {
 };
 
 afterEach(() => {
+  clearCurrentWebview();
+  clearHandlers();
   stateManager.dispose();
   vi.restoreAllMocks();
 });
@@ -74,7 +81,7 @@ it('publishes a successful manual clear to the collection without exchange diagn
   const origin = open(key.collectionUid);
   const peer = open(key.collectionUid);
   const other = open('other');
-  const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => undefined);
+  const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue({ collectionUid: key.collectionUid });
   vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(null);
   registerOAuth2Handlers();
   await handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]);
@@ -85,4 +92,43 @@ it('publishes a successful manual clear to the collection without exchange diagn
   expect(origin.postMessage).toHaveBeenCalledExactlyOnceWith(event);
   expect(peer.postMessage).toHaveBeenCalledExactlyOnceWith(event);
   expect(other.postMessage).not.toHaveBeenCalled();
+});
+
+it('keeps peer credentials when the host fails to clear its cache', async () => {
+  const peer = open(key.collectionUid);
+  vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockReturnValue(undefined);
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  registerOAuth2Handlers();
+  await expect(handleInvoke('clear-oauth2-cache', [key.collectionUid, key.url, key.credentialsId]))
+    .rejects.toThrow('Unable to clear OAuth2 credentials');
+  expect(peer.postMessage).not.toHaveBeenCalled();
+});
+
+it('keeps failed folder-run refresh and browser diagnostics on the initiating view', async () => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const oauth = await import('./oauth2-handlers');
+  const origin = open(key.collectionUid);
+  const peer = open(key.collectionUid);
+  const diagnostics = { data: [
+    { response: { status: 400, data: { error: 'invalid_grant' } } },
+    { response: { status: '-', statusText: 'Authorization was cancelled by user' } }
+  ] };
+  vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockReturnValue(null);
+  vi.spyOn(oauth, 'applyOAuth2ToRequest').mockRejectedValue(new OAuth2AuthorizationError({
+    ...key, credentials: null, credentialsRetained: false, error: 'Authorization was cancelled by user', debugInfo: diagnostics
+  }));
+  const item = { uid: 'run-item', type: 'http-request', name: 'Test', request: {
+    url: 'https://api.test', method: 'GET', auth: { mode: 'oauth2', oauth2: { grantType: 'authorization_code' } }
+  } };
+  const folder = { uid: 'folder', items: [item] };
+  registerNetworkIpc();
+  setCurrentWebview(origin.view);
+  await handleInvoke('renderer:run-collection-folder', [folder, { uid: key.collectionUid, pathname: '/collection', items: [folder] }, null, false]);
+  setCurrentWebview(peer.view);
+  await vi.waitFor(() => expect(origin.postMessage).toHaveBeenCalledWith({
+    type: 'event', channel: 'main:credentials-update', args: [expect.objectContaining({
+      ...key, itemUid: item.uid, debugInfo: diagnostics, error: 'Authorization was cancelled by user'
+    })]
+  }));
+  expect(peer.postMessage.mock.calls[0][0].args[0]).not.toHaveProperty('debugInfo');
 });

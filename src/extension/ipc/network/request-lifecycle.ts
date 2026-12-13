@@ -295,7 +295,8 @@ const adapterBodies = new WeakMap<Readable, AdapterBodyState>();
 export const trackAdapterResponseBody = (
   stream: Readable, request: unknown, deadline: RequestDeadline, onTimeout?: (error: AxiosError) => void
 ): void => {
-  if ((request instanceof ClientRequest && outgoingDeadlines.has(request)) || adapterBodies.has(stream)) {
+  // A custom adapter may return its own stream after the raw HTTP body ended.
+  if (adapterBodies.has(stream)) {
     return;
   }
   const state: AdapterBodyState = { deadline };
@@ -367,6 +368,19 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   // was called before iteration, even while the asynchronous _destroy is pending.
   // Observe actual termination in that case, not the iterator's early return.
   const prematureClose = () => Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+  // emitClose:false suppresses the only notification for a silent destroy.
+  // Untimed reads have no deadline to break a pending async iterator. Only
+  // watch streams that opt out of close, and leave ordinary EOF alone.
+  let checkClosed: ReturnType<typeof setInterval> | undefined;
+  const state = (stream as Readable & { _readableState?: { emitClose?: boolean } })._readableState;
+  if (!deadline && !stream.destroyed && state?.emitClose === false) {
+    checkClosed = setInterval(() => {
+      if (stream.closed && !stream.readableEnded) {
+        rejectRead(stream.errored ?? prematureClose());
+      }
+    }, 50);
+    checkClosed.unref();
+  }
   const reading = stream.destroyed && !stream.readableEnded ? new Promise<void>((_resolve, reject) => {
     const cleanup = () => {
       stream.off('error', failed);
@@ -435,6 +449,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     }
     throw normalizeResponseBodyError(request, error);
   } finally {
+    clearInterval(checkClosed);
     clearDecodedDeadline?.();
     signal?.removeEventListener?.('abort', abort);
     stream.off('end', onDecodedSettlement);

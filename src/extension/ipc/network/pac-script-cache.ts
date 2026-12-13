@@ -142,7 +142,9 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   const ca = tlsOptions.ca;
   const trust = {
     ca: Array.isArray(ca) ? ca.map((value) => value.toString()) : ca?.toString(),
-    rejectUnauthorized: tlsOptions.rejectUnauthorized !== false
+    // PAC controls routing independently of the API's TLS preference.
+    // Never send destination client credentials or disable verification.
+    rejectUnauthorized: true
   };
   // Include trust settings even for HTTP sources (redirects may reach HTTPS).
   // Hash the key so credentials in a PAC URL are not retained in cache keys.
@@ -195,6 +197,7 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
   const signal = controller.signal;
   const operation = (async (): Promise<string | undefined> => {
     let agent: https.Agent | undefined;
+    let verificationFailed = false;
     let lookupSettled: Promise<void> | undefined;
     try {
       let url = new URL(source);
@@ -246,9 +249,16 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
             }
           };
 
-          return options.protocol === 'https:'
-            ? https.request({ ...options, ...trust, lookup }, capture)
-            : http.request({ ...options, lookup }, capture);
+          if (options.protocol !== 'https:') {
+            return http.request({ ...options, lookup }, capture);
+          }
+          const request = https.request({ ...options, ...trust, lookup }, capture);
+          request.once('error', () => {
+            const socket = request.socket as import('tls').TLSSocket | null;
+            verificationFailed = Boolean(socket?.authorizationError);
+          });
+
+          return request;
         }
       };
       for (let redirects = 0; ; redirects++) {
@@ -308,6 +318,9 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
     } catch (error) {
       if (error instanceof PacLoaderBusyError) {
         throw error;
+      }
+      if (verificationFailed || /^(?:CERT_|ERR_TLS_CERT_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_(?:GET_ISSUER_CERT|VERIFY_LEAF_SIGNATURE))/.test((error as NodeJS.ErrnoException)?.code ?? '')) {
+        throw Object.assign(new Error('PAC certificate verification failed'), { code: 'ERR_PAC_CERTIFICATE' });
       }
       if (isPacResourceError(error)) {
         throw new PacLoaderBusyError();

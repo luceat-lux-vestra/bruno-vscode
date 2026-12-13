@@ -185,17 +185,27 @@ export const parseRequest = (content: string, options?: ParseOptions): any => {
 export const parseRequestViaWorker = async (content: string, options?: ParseOptions): Promise<any> => {
   const source = stripDirtyMarker(content);
   const generation = probeGeneration;
-  if (probeDisposed) throw disposedProbeError();
-  const item = await parseRequestFileViaWorker(source, options);
-  if (probeDisposed || generation !== probeGeneration) {
-    throw disposedProbeError();
-  }
-  if (!needsTimeoutRecovery(item)) {
-    return item;
-  }
+  const checkActive = () => {
+    if (probeDisposed || generation !== probeGeneration) {
+      throw disposedProbeError();
+    }
+  };
+  checkActive();
+  try {
+    const item = await parseRequestFileViaWorker(source, options);
+    checkActive();
+    if (!needsTimeoutRecovery(item)) {
+      return item;
+    }
+    // Never reparse a full document on the extension host after the shared worker.
+    const explicitZero = await probeTimeoutViaWorker(source, options?.format);
+    checkActive();
 
-  // Never reparse a full document on the extension host after the shared worker.
-  return restoreOmittedTimeout(options?.format, item, await probeTimeoutViaWorker(source, options?.format));
+    return restoreOmittedTimeout(options?.format, item, explicitZero);
+  } catch (error) {
+    checkActive();
+    throw error;
+  }
 };
 
 export const parseCollection = (content: string, options?: ParseOptions): any =>

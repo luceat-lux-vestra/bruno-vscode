@@ -140,6 +140,15 @@ const nativeProxyConfig = (server: string, bypass?: string): SystemProxyConfig =
     no_proxy: bypass === '(none)' ? null : normalizeBypass(bypass) };
 };
 
+const readWinHttpCommands = async (read: ReadSetting): Promise<string[]> => {
+  // dump emits replayable command syntax, unlike localized show labels.
+  // Interpret only a complete, recognized proxy command; never execute it.
+  const dump = await read('netsh', ['winhttp', 'dump']);
+
+  return dump?.split(/\r?\n/).map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#') && !/^(?:pushd winhttp|popd)$/i.test(line)) || [];
+};
+
 // The shared resolver collapses all four providers into windows-system.
 // Select the endpoint and bypass grammar from the same read instead of
 // re-reading another provider and comparing only its bypass text.
@@ -156,11 +165,7 @@ const readWindowsProxySnapshot = async (read: ReadSetting, registry?: string): P
       return { provider: 'wininet', config: { ...config, pac_url: pac || null } };
     }
   }
-  // dump emits replayable command syntax, unlike localized show labels.
-  // Interpret only a complete, recognized proxy command; never execute it.
-  const dump = await read('netsh', ['winhttp', 'dump']);
-  const commands = dump?.split(/\r?\n/).map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#') && !/^(?:pushd winhttp|popd)$/i.test(line)) || [];
+  const commands = await readWinHttpCommands(read);
   const command = commands.at(-1);
   const direct = commands.length === 1 && /^reset proxy$/i.test(command || '');
   const proxy = command?.match(/^set proxy\s+(?:proxy-server\s*=\s*)?(?:"([^"]+)"|([^\s"]+))(?:\s+(?:bypass-list\s*=\s*)?(?:"([^"]*)"|([^\s"]+)))?$/i);
@@ -221,12 +226,18 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
   }
   const { provider, config, winHttpFailed, environmentFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
   if (validRegistry && provider !== 'wininet') {
+    // A direct WinHTTP result must still hold after reading the lower
+    // priority environment keys. Never cache a mixed snapshot as direct.
+    const recheck = provider !== 'winhttp' && !winHttpFailed ? await readWinHttpCommands(read) : undefined;
     // A lower-priority read can take seconds. Invalidate this candidate
     // if either the active hive or its proxy policy changed during the wait.
     const current = await read('reg', ['query', location.path]);
     const finalScope = await readWindowsScope(read);
     if (current !== registry || finalScope?.scope !== scope.scope || finalScope.autoDetect !== scope.autoDetect) {
       return { ...environment, source: 'environment', discoveryError: true, winInetVerified: false };
+    }
+    if (recheck && (recheck.length !== 1 || !/^reset proxy$/i.test(recheck[0]))) {
+      return { ...environment, source: 'environment', discoveryError: true, winHttpVerified: false, winInetVerified: true };
     }
   }
   // WinHTTP failures affect display and cache freshness, but a valid
@@ -331,8 +342,9 @@ const readGnomeSettings = async (
         decodeGVariantString(await get('autoconfig-url') ?? undefined) !== decoded) {
       return null;
     }
-    const pac_url = decoded.trim();
-    if (!pac_url) {
+    // URL paths may end with non-ASCII whitespace such as U+FEFF.
+    const pac_url = decoded;
+    if (/^[\t\n\r ]*$/.test(pac_url)) {
       // GNOME automatic mode without an explicit URL asks the host for WPAD.
       return { source: 'linux-system', autoDetect: true, pacProvider: 'linux' };
     }
@@ -400,7 +412,7 @@ const systemdEscapes: Record<string, string> = {
 
 // Decode numeric escapes only after recognizing item boundaries. Hex and
 // octal escapes encode bytes, so adjacent escapes may form one UTF-8 character.
-const decodeSystemdItem = (raw: string): string | undefined => {
+const decodeSystemdItem = (raw: string): string | null | undefined => {
   if (!raw.includes('\\')) {
     return raw;
   }
@@ -438,7 +450,8 @@ const decodeSystemdItem = (raw: string): string | undefined => {
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, written));
   } catch {
-    return undefined;
+    // A syntactically valid but non-UTF-8 assignment is skipped individually.
+    return null;
   }
 };
 
@@ -481,7 +494,7 @@ const systemdAssignments = (input: string): string[] => {
 
   const decoded = items.map(decodeSystemdItem);
 
-  return decoded.every((item): item is string => item !== undefined) ? decoded : [];
+  return decoded.includes(undefined) ? [] : decoded.filter((item): item is string => item !== null);
 };
 
 // Match the pinned resolver's environment-file and systemd precedence.
@@ -494,7 +507,8 @@ export const parseLinuxFallback = (content: string): SystemProxyConfig | null =>
     }
   };
   const continued: string[] = [];
-  for (const physical of content.split(/\r?\n/)) {
+  // Flush a pending continuation at EOF, even after trailing comments.
+  for (const physical of (content + '\n').split(/\r?\n/)) {
     if (/^\s*[#;]/.test(physical)) {
       continue;
     }
@@ -596,7 +610,8 @@ export const readLinuxFallback = (root = '/etc'): Promise<SystemProxyConfig | nu
       content.push(await readOptional(join(directory, file)));
     }
 
-    return parseLinuxFallback(content.join('\n'));
+    // No continuation may consume the first directive of the next file.
+    return parseLinuxFallback(content.join('\n\n'));
   }), undefined, createRequestDeadline(5000));
 
 const linuxEnvironment = () => {

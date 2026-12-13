@@ -1842,6 +1842,7 @@ const registerNetworkIpc = (): void => {
   // Run collection folder - executes all requests in a folder sequentially
   // Based on bruno-electron's implementation
   registerHandler('renderer:run-collection-folder', async (args) => {
+    const origin = getCurrentWebview();
     const [folder, collection, environment, recursive, delay, tags, selectedRequestUids] = args as [
       Record<string, unknown> | null,
       Record<string, unknown>,
@@ -2271,6 +2272,9 @@ const registerNetworkIpc = (): void => {
 
             // Use scriptRequest so pre-request script changes are respected
             const result = await executeRequest(scriptRequest as unknown as BrunoRequest, context, { runnerContext: { isRunningFolder: true, delay } });
+            if (scriptRequest.oauth2Credentials) {
+              publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid });
+            }
             await handleNetworkFailure(result, scriptRequest, scriptContext);
 
             // In this case, skip post-processing and report the error

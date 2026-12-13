@@ -100,7 +100,9 @@ const supersedeGrants = (
 ) => {
   for (const grant of pendingGrants) {
     if (grant.collectionUid !== collectionUid || grant.credentialsId !== credentialsId ||
-        (url !== undefined && grant.url !== url) || grant.cleared) continue;
+        (url !== undefined && grant.url !== url) || grant.cleared) {
+      continue;
+    }
     if (!write) {
       grant.cleared = true;
     } else {
@@ -145,9 +147,10 @@ export const clearOauth2Credentials = ({ collectionUid, url, credentialsId }: {
   collectionUid: string;
   url?: string;
   credentialsId: string;
-}): void => {
+}): boolean => {
   supersedeGrants(collectionUid, url, credentialsId);
-  oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId });
+
+  return Boolean(oauth2Store.clearCredentialsForCollection({ collectionUid, url, credentialsId }));
 };
 
 export const getStoredOauth2Credentials = ({ collectionUid, url, credentialsId }: {
@@ -256,12 +259,25 @@ const fetchTokenFromUrl = async (
     const certsAndProxyConfig = resolveCertsAndProxyConfig && await waitForProxyResolution(
       () => resolveCertsAndProxyConfig(requestConfig.url, signal), signal, deadline
     );
-    if (onResolvedTransport && (!resolveCertsAndProxyConfig || certsAndProxyConfig?.httpsAgentRequestFields)) {
-      onResolvedTransport(transportFingerprint(certsAndProxyConfig));
+    // System mode resolves each hop inside Axios. Only compare completed
+    // routes, and never infer equivalence for an opaque host-managed route.
+    const system = certsAndProxyConfig?.proxyMode === 'system';
+    const fingerprint = onResolvedTransport && (!resolveCertsAndProxyConfig || certsAndProxyConfig?.httpsAgentRequestFields)
+      ? transportFingerprint(certsAndProxyConfig) : undefined;
+    if (fingerprint && !system) {
+      onResolvedTransport?.(fingerprint);
     }
+    const routes = system && fingerprint ? crypto.createHmac('sha256', transportFingerprintKey).update(fingerprint) : undefined;
+    let routed = false;
+    let opaque = false;
     instance = createAxiosInstance({
       ...(certsAndProxyConfig && axiosOptionsFromCertsAndProxyConfig(certsAndProxyConfig)),
       timeout,
+      onSystemRoute: (route) => {
+        routed = true;
+        opaque ||= route.kind === 'vscode-managed';
+        routes?.update(JSON.stringify(route.kind === 'proxy' ? route.url.href : route.kind));
+      },
       disableCookies: true
     });
     const config: AxiosRequestConfig = { ...requestConfig, timeout: Math.ceil(remainingRequestTime(deadline)), signal };
@@ -274,6 +290,9 @@ const fetchTokenFromUrl = async (
         throw error;
       }
       response = httpError.response;
+    }
+    if (routed && !opaque && routes) {
+      onResolvedTransport?.(routes.digest('hex'));
     }
     // Buffered responses are already consumed, but the request can still be
     // sending. Bound that remaining wait even if a custom transport detached
@@ -736,7 +755,9 @@ export const getOAuth2TokenUsingAuthorizationCode = trackGrant(async ({ request,
       additionalParameters: additionalParameters?.authorization as OAuthAdditionalParameter[] || undefined
     });
   } catch (cause) {
-    if (!resolved.debugInfo && !resolved.invalidated) throw cause;
+    if (!resolved.debugInfo && !resolved.invalidated) {
+      throw cause;
+    }
     const key = { collectionUid, url, credentialsId: credentialsId || 'default' };
     // Only fixed host-generated messages may leave the authorization helper.
     // Provider callback descriptions and arbitrary exception text may contain secrets.
@@ -748,8 +769,8 @@ export const getOAuth2TokenUsingAuthorizationCode = trackGrant(async ({ request,
     ]);
     const error = cause instanceof Error && safeBrowserErrors.has(cause.message)
       ? cause.message : 'OAuth2 browser authorization failed';
-    // Keep the completed refresh and browser failure as separate timeline rows.
-    const debugInfo = { data: [...(resolved.debugInfo?.data ?? []), buildBrowserStepDetails(authorizationUrl, error)] };
+    // Keep browser failure separate without exposing authorization URL parameters.
+    const debugInfo = { data: [...(resolved.debugInfo?.data ?? []), buildBrowserStepDetails('Browser authorization', error)] };
     throw new OAuth2AuthorizationError({ ...key, error, credentials: null, debugInfo,
       credentialsRetained: pending.replaced || !resolved.invalidated || credentialsReplaced(key, resolved.invalidated) });
   }
@@ -941,6 +962,9 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   const unchanged = current ? sameCredentials(current, credentials) : equivalentExchange(refresh, pending.invalidatedByPeer);
   if (pending.cleared || pending.replaced || !unchanged) {
     const winner = equivalentWinner(pending, current);
+    if (!refresh.transport && !newCredentials && !pending.cleared) {
+      return { ...key, credentials: null, credentialsRetained: true, error: 'OAuth2 token refresh failed', debugInfo, superseded: true };
+    }
 
     return { ...supersededGrant(key, debugInfo, winner), superseded: true };
   }
