@@ -258,20 +258,11 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     };
     const trackBody = (response?: AxiosResponse) => {
       if (customAdapter && response?.data instanceof Readable) {
-        trackAdapterResponseBody(response.data, response.request, budget, (error) => controller?.abort(error));
         const body = response.data;
         if (controller && !body.closed && !body.readableEnded) {
           retainCallerSignal = true;
-          const cleanup = () => {
-            removeCallerListener();
-            body.off('end', cleanup);
-            body.off('close', cleanup);
-            body.off('error', cleanup);
-          };
-          body.once('end', cleanup);
-          body.once('close', cleanup);
-          body.once('error', cleanup);
         }
+        trackAdapterResponseBody(body, response.request, budget, (error) => controller?.abort(error), removeCallerListener);
       }
     };
 
@@ -440,15 +431,24 @@ const createAxiosInstance = (options: AxiosInstanceOptions = {}): ManagedAxiosIn
     let target: URL | undefined;
     let explicitPort = false;
     if (options.proxyMode !== undefined && !requestConfig.socketPath && (requestConfig.url || requestConfig.baseURL)) {
+      let absolute: string;
       try {
-        target = new URL(instance.getUri({ ...requestConfig, params: null }));
+        absolute = instance.getUri({ ...requestConfig, params: null });
+        target = new URL(absolute);
       } catch {
         throw new AxiosError('An absolute request URL or a valid baseURL is required', AxiosError.ERR_INVALID_URL, requestConfig);
       }
       if (target.protocol === 'http:' || target.protocol === 'https:') {
         let serialized: string;
         try {
-          serialized = instance.getUri(requestConfig);
+          // Axios's HTTP adapter appends parameters to the parsed path and
+          // search, not the original spelling (which can end in an empty ?).
+          // Preserve the written default port for route matching and redirects.
+          const normalized = resolveRelativeRedirect(absolute);
+          const hash = normalized.indexOf('#');
+          const pathAndQuery = hash < 0 ? normalized : normalized.slice(0, hash);
+          const url = !target.search && pathAndQuery.endsWith('?') ? pathAndQuery.slice(0, -1) : pathAndQuery;
+          serialized = instance.getUri({ ...requestConfig, url, baseURL: '', allowAbsoluteUrls: true });
         } catch (error) {
           throw AxiosError.from(error, AxiosError.ERR_BAD_REQUEST, requestConfig);
         }

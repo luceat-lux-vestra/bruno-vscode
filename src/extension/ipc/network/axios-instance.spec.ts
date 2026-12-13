@@ -673,6 +673,22 @@ describe('axios-instance connection log', () => {
     }
   });
 
+  it('does not append an extra ampersand to an empty query', async () => {
+    const local = http.createServer((req, res) => res.end(req.url));
+    const instance = createAxiosInstance({ proxyMode: 'off', timeout: 2000 });
+    try {
+      local.listen(0, '127.0.0.1');
+      await once(local, 'listening');
+      const url = 'http://127.0.0.1:' + (local.address() as net.AddressInfo).port + '/path?';
+      const response = await instance.get(url, { params: { q: 'one' } });
+      expect((await readResponseBody(response.data, response.request)).toString()).toBe('/path?q=one');
+    } finally {
+      instance.dispose();
+      local.closeAllConnections();
+      await new Promise<void>((resolve) => local.close(() => resolve()));
+    }
+  });
+
   it('preserves query serialization failures as bad requests', async () => {
     const instance = createAxiosInstance({ proxyMode: 'off' });
     const serialize = vi.fn(() => { throw new Error('serializer failed'); });

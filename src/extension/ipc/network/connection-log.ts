@@ -269,7 +269,7 @@ export const createConnectionLoggingTransport = (options: ConnectionLogOptions) 
         }
       };
       response.once('end', () => {
-        recordResponseCompletion(request, deadline);
+        recordResponseCompletion(request, deadline, response);
         responseEnded = true;
         clearIfComplete();
       });

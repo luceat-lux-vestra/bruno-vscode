@@ -1,4 +1,5 @@
 import { parseProxyHostname } from '../../../utils/proxy-hostname';
+import { workspace } from 'vscode';
 import http from 'http';
 import https from 'https';
 import net from 'net';
@@ -434,8 +435,11 @@ export const resolveProxyRoute = async (
     return { kind: 'direct' };
   }
   if (mode === 'system' && system?.autoDetect) {
-    // Only the host can perform WPAD. Never synthesize a DIRECT decision
-    // from the absence of a static proxy or an explicit PAC URL.
+    // Only the host can perform WPAD. Never silently delegate to a resolver
+    // disabled by the user's VS Code proxy configuration.
+    if (workspace.getConfiguration('http').get<string>('proxySupport') === 'off') {
+      throw new Error('System automatic proxy detection requires VS Code HTTP proxy support');
+    }
     return { kind: 'vscode-managed' };
   }
   if (mode === 'system' && system?.winInetVerified === false) {

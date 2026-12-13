@@ -334,8 +334,9 @@ describe('waitForOutgoingRequest', () => {
       releaseDestroy = () => callback(null);
     } });
     const onTimeout = vi.fn();
+    const onSettled = vi.fn();
     try {
-      trackAdapterResponseBody(stream, undefined, createRequestDeadline(budget)!, onTimeout);
+      trackAdapterResponseBody(stream, undefined, createRequestDeadline(budget)!, onTimeout, onSettled);
       stream.destroy();
       const assertion = expect(readResponseBody(stream, undefined)).rejects.toMatchObject({ code: 'ERR_STREAM_PREMATURE_CLOSE' });
       await vi.advanceTimersByTimeAsync(10);
@@ -345,6 +346,7 @@ describe('waitForOutgoingRequest', () => {
       await assertion;
       expect(vi.getTimerCount()).toBe(0);
       expect(onTimeout).not.toHaveBeenCalled();
+      expect(onSettled).toHaveBeenCalledOnce();
     } finally {
       if (!stream.closed) releaseDestroy?.();
       stream.destroy();
@@ -794,6 +796,33 @@ describe('waitForOutgoingRequest', () => {
 
 
 describe('response completion deadline', () => {
+  it.each([true, false])('shares one EOF timestamp only for the same stream (same=%s)', async (same) => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const request = Object.create(ClientRequest.prototype) as ClientRequest;
+    const decoded = new PassThrough();
+    const raw = same ? decoded : new PassThrough();
+    try {
+      const deadline = createRequestDeadline(100);
+      observeOutgoingRequest(request, deadline);
+      decoded.once('end', () => {
+        clock.mockReturnValue(101);
+        recordResponseCompletion(request, deadline, raw);
+      });
+      const result = readResponseBody(decoded, request);
+      clock.mockReturnValue(99);
+      decoded.end('body');
+      if (same) {
+        await expect(result).resolves.toEqual(Buffer.from('body'));
+      } else {
+        await expect(result).rejects.toMatchObject({ code: AxiosError.ECONNABORTED });
+      }
+    } finally {
+      decoded.destroy();
+      if (!same) raw.destroy();
+      clock.mockRestore();
+    }
+  });
+
   it.each([99, 101])('uses response end time %d even if consumption resumes later', async (elapsed) => {
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
     const request = Object.create(ClientRequest.prototype) as ClientRequest;

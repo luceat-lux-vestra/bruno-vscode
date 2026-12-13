@@ -1,3 +1,4 @@
+import { workspace } from 'vscode';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -393,6 +394,17 @@ describe('proxy routing using the shared requests package', () => {
     const automatic = { autoDetect: true, winInetVerified: false, no_proxy: '*', pac_url };
     await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, automatic))
       .resolves.toEqual({ kind: 'vscode-managed' });
+  });
+
+  it.each([undefined, 'https://pac.test/proxy.pac'])('rejects WPAD when VS Code proxy support is disabled (%s)', async (pac_url) => {
+    const configuration = workspace.getConfiguration('http');
+    const support = vi.spyOn(configuration, 'get').mockReturnValue('off');
+    try {
+      await expect(resolveProxyRoute(new URL('http://internal.test'), 'system', undefined, { autoDetect: true, pac_url }))
+        .rejects.toThrow('requires VS Code HTTP proxy support');
+    } finally {
+      support.mockRestore();
+    }
   });
 
   it('rejects an unverified WinHTTP discovery before considering bypass or host fallback', async () => {

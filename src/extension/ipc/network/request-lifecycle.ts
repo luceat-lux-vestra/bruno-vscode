@@ -232,15 +232,24 @@ const settledUploads = new WeakMap<ClientRequest, number>();
 const outgoingDeadlines = new WeakMap<ClientRequest, RequestDeadline | null>();
 const responseTeardownTimeouts = new WeakMap<ClientRequest, AxiosError>();
 const responseCompletionTimeouts = new WeakMap<ClientRequest, AxiosError>();
+const responseEndTimes = new WeakMap<Readable, number>();
+const observeResponseEnd = (stream: Readable): number => {
+  const recorded = responseEndTimes.get(stream);
+  if (recorded !== undefined) return recorded;
+  const now = monotonicNow();
+  responseEndTimes.set(stream, now);
+  return now;
+};
 
 /** Record the deadline at the response end event, not the consumer continuation. */
-export const recordResponseCompletion = (request: ClientRequest, deadline?: RequestDeadline): void => {
+export const recordResponseCompletion = (request: ClientRequest, deadline?: RequestDeadline, stream?: Readable): void => {
   // An unlimited exchange stays unlimited until the peer finishes its
   // response. Only cleanup of a remaining upload uses the fallback grace.
   if (outgoingDeadlines.get(request) === null) {
     outgoingDeadlines.delete(request);
   }
-  if (deadline && requestTimeLeft(deadline) <= 0) {
+  const observedAt = stream ? observeResponseEnd(stream) : monotonicNow();
+  if (deadline && observedAt >= deadline.expiresAt) {
     responseCompletionTimeouts.set(request, requestTimeoutError(deadline.timeout, deadline.policy));
   }
 };
@@ -299,7 +308,8 @@ type AdapterBodyState = {
 };
 const adapterBodies = new WeakMap<Readable, AdapterBodyState>();
 export const trackAdapterResponseBody = (
-  stream: Readable, request: unknown, deadline: RequestDeadline, onTimeout?: (error: AxiosError) => void
+  stream: Readable, request: unknown, deadline: RequestDeadline, onTimeout?: (error: AxiosError) => void,
+  onSettled?: () => void
 ): void => {
   // A custom adapter may return its own stream after the raw HTTP body ended.
   if (adapterBodies.has(stream)) {
@@ -307,11 +317,13 @@ export const trackAdapterResponseBody = (
   }
   let cancel: (() => void) | undefined;
   const settle = () => {
-    state.settledAt ??= monotonicNow();
+    if (state.settledAt !== undefined) return;
+    state.settledAt = monotonicNow();
     cancel?.();
     stream.off('end', settle);
     stream.off('error', settle);
     stream.off('close', settle);
+    onSettled?.();
   };
   const state: AdapterBodyState = { deadline, settle };
   adapterBodies.set(stream, state);
@@ -356,7 +368,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   let canceled = false;
   let rejectRead!: (error: Error) => void;
   const interrupted = new Promise<never>((_, reject) => { rejectRead = reject; });
-  let decodedAt: number | undefined = adapterBody?.settledAt ?? (stream.readableEnded ? monotonicNow() : undefined);
+  let decodedAt: number | undefined = adapterBody?.settledAt ?? (stream.readableEnded ? observeResponseEnd(stream) : undefined);
   const abort = () => {
     if (decodedAt !== undefined || stream.readableEnded) {
       return;
@@ -374,7 +386,11 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     decodedAt ??= monotonicNow();
     clearDecodedDeadline?.();
   };
-  stream.prependOnceListener('end', onDecodedSettlement);
+  const onDecodedEnd = () => {
+    decodedAt ??= observeResponseEnd(stream);
+    onDecodedSettlement();
+  };
+  stream.prependOnceListener('end', onDecodedEnd);
   stream.prependOnceListener('error', onDecodedSettlement);
   stream.prependOnceListener('close', onDecodedSettlement);
   // Node's async iterator can report an empty successful result if destroy()
@@ -479,7 +495,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     clearInterval(checkClosed);
     clearDecodedDeadline?.();
     signal?.removeEventListener?.('abort', abort);
-    stream.off('end', onDecodedSettlement);
+    stream.off('end', onDecodedEnd);
     stream.off('error', onDecodedSettlement);
     stream.off('close', onDecodedSettlement);
   }
