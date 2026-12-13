@@ -151,8 +151,10 @@ export const persistOauth2Credentials = ({ collectionUid, url, credentials, cred
     ...credentials,
     created_at: Date.now()
   };
-  supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange });
-  oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId });
+  const saved = oauth2Store.updateCredentialsForCollection({ collectionUid, url, credentials: enhancedCredentials, credentialsId });
+  if (saved) {
+    supersedeGrants(collectionUid, url, credentialsId, { credentials: enhancedCredentials, refresh, exchange });
+  }
 };
 
 export const clearOauth2Credentials = async ({ collectionUid, url, credentialsId }: {

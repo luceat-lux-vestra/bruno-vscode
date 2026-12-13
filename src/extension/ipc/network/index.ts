@@ -1324,8 +1324,9 @@ const registerNetworkIpc = (): void => {
         error: result.error
       });
 
-      // If request failed with network error, skip post-processing
-      if (result.error && result.status === 0) {
+      // A completed HTTP response remains inspectable when only its upload
+      // was cancelled. Do not run scripts or tests after cancellation.
+      if ((result.error && result.status === 0) || abortController.signal.aborted) {
         return {
           status: result.status,
           statusText: result.statusText,
@@ -1336,6 +1337,7 @@ const registerNetworkIpc = (): void => {
           duration: result.duration,
           timeline: result.timeline,
           requestSent: result.requestSent,
+          requestUrl: scriptRequest.url,
           error: result.error
         };
       }
@@ -2329,9 +2331,11 @@ const registerNetworkIpc = (): void => {
             if (scriptRequest.oauth2Credentials) {
               publishOAuth2Update(origin, { ...scriptRequest.oauth2Credentials, collectionUid, itemUid });
             }
-            abortController.signal.throwIfAborted();
-            await handleNetworkFailure(result, scriptRequest, scriptContext);
-            abortController.signal.throwIfAborted();
+            if (result.status === 0) {
+              abortController.signal.throwIfAborted();
+              await handleNetworkFailure(result, scriptRequest, scriptContext);
+              abortController.signal.throwIfAborted();
+            }
 
             // In this case, skip post-processing and report the error
             if (result.error && result.status === 0) {
@@ -2404,6 +2408,7 @@ const registerNetworkIpc = (): void => {
               ...eventData
             });
 
+            abortController.signal.throwIfAborted();
             try {
               const varsResult = runPostResponseVars(scriptRequest, response, scriptContext);
               if (varsResult?.runtimeVariables) {

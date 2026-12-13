@@ -329,3 +329,40 @@ it.each(['runPostResponseScript', 'runTests'] as const)('ends a folder immediate
   expect(events().some((event) => event.type === 'test-results' || event.type === 'error')).toBe(false);
   expect(events().at(-1).type).toBe('testrun-ended');
 });
+
+it.each([false, true])('retains a completed HTTP response when cancellation stops the upload (folder=%s)', async (folderRun) => {
+  const { default: registerNetworkIpc } = await import('./index');
+  const lifecycle = await import('./request-lifecycle');
+  const axios = await import('./axios-instance');
+  const { Readable } = await import('node:stream');
+  const scripts = await import('../../utils/script-runner');
+  const post = vi.spyOn(scripts, 'runPostResponseScript');
+  const tests = vi.spyOn(scripts, 'runTests');
+  const send = vi.fn();
+  setMessageSender(send);
+  vi.spyOn(axios, 'createAxiosInstance').mockReturnValue({
+    request: async () => ({ status: 413, statusText: 'Payload Too Large', headers: {}, data: Readable.from([Buffer.from('too large')]) }),
+    dispose: vi.fn()
+  } as unknown as ReturnType<typeof axios.createAxiosInstance>);
+  vi.spyOn(lifecycle, 'waitForResponseUpload').mockImplementationOnce(async () => {
+    const queued = send.mock.calls.find(([, event]) => event.type === 'request-queued')![1];
+    await handleInvoke(folderRun ? 'renderer:cancel-request' : 'cancel-http-request', [queued.cancelTokenUid]);
+  });
+  registerNetworkIpc();
+  const item = { ...requestItem('upload'), request: { url: 'http://127.0.0.1:1', method: 'GET' } };
+  const folder = { uid: 'folder', items: [item] };
+  const collection = { uid: key.collectionUid, pathname: '/collection', items: [folderRun ? folder : item] };
+  if (folderRun) {
+    await handleInvoke('renderer:run-collection-folder', [folder, collection, null, false]);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith('main:run-folder-event', expect.objectContaining({
+      type: 'testrun-ended', cancelled: true
+    })));
+    expect(send).toHaveBeenCalledWith('main:run-folder-event', expect.objectContaining({
+      type: 'response-received', responseReceived: expect.objectContaining({ status: 413, data: 'too large' })
+    }));
+  } else {
+    await expect(handleInvoke('send-http-request', [item, collection, null])).resolves.toMatchObject({ status: 413, data: 'too large' });
+  }
+  expect(post).not.toHaveBeenCalled();
+  expect(tests).not.toHaveBeenCalled();
+});

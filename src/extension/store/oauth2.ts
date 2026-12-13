@@ -126,7 +126,14 @@ class Oauth2Store {
     credentials?: Record<string, unknown>;
   }): OAuth2DataForCollection | undefined {
     try {
-      const encryptionResult = encryptStringSafe(safeStringifyJSON(credentials) || '');
+      const serialized = safeStringifyJSON(credentials);
+      if (!serialized) {
+        return undefined;
+      }
+      const encryptionResult = encryptStringSafe(serialized);
+      if (!encryptionResult.success || !encryptionResult.value) {
+        return undefined;
+      }
       const encryptedCredentialsData = encryptionResult.value;
       const oauth2DataForCollection = this.getOauth2DataOfCollection({ collectionUid, url });
       let filteredCredentials = oauth2DataForCollection?.credentials?.filter((c) => c?.url !== url || c?.credentialsId !== credentialsId);
