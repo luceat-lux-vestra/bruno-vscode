@@ -202,7 +202,8 @@ describe('Windows bypass provenance', () => {
         .mockResolvedValueOnce('    HTTPS_PROXY    REG_SZ    secure:8443\n    NO_PROXY    REG_SZ    printer*')
         .mockResolvedValue('    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    secure:8443\n    ProxyOverride    REG_SZ    printer*');
       await expect(discoverWindowsProxy(read)).resolves.toMatchObject({
-        https_proxy: 'http://secure:8443', no_proxy: 'printer*', windowsBypass: undefined
+        https_proxy: 'http://secure:8443', no_proxy: 'printer*', windowsBypass: undefined,
+        winInetVerified: false, discoveryError: true
       });
       expect(read).toHaveBeenCalledTimes(4);
     } finally {

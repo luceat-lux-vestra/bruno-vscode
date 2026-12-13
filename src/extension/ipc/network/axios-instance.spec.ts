@@ -2240,7 +2240,7 @@ describe('axios-instance connection log', () => {
       const response = await Promise.race([result, watchdog]);
       expect(response).toHaveProperty('response.status', 200);
       if ('response' in response) {
-        expect((await readResponseBody(response.response.data, response.response.request)).toString()).toBe('ok');
+        expect((await Promise.race([readResponseBody(response.response.data, response.response.request), watchdog])).toString()).toBe('ok');
       }
       expect(attempts).toBe(2);
     } finally {
@@ -2581,7 +2581,11 @@ describe('multipart file stream lifecycle', () => {
           await failure;
         }
         expect(adapter).not.toHaveBeenCalled();
+        const part = (form as unknown as { _streams: Array<{ source?: Readable }> })._streams
+          .find((entry) => entry?.source instanceof Object && typeof entry.source.destroy === 'function')?.source;
+        expect(part).toBeDefined();
         instance.dispose();
+        expect(part?.destroyed).toBe(true);
         expect(open).not.toHaveBeenCalled();
       } finally {
         controller.abort();

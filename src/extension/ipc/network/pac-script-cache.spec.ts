@@ -373,8 +373,12 @@ describe('PAC download cache', () => {
       // existing cache entry must not override its expired reservation.
       const clock = vi.spyOn(performance, 'now').mockReturnValue(5001);
       try {
-        await expect(getPacScript(pathToFileURL(join(tmpdir(), 'bruno-stalled-read.pac')).href, {}))
-          .rejects.toBeInstanceOf(PacLoaderBusyError);
+        let outcome: unknown;
+        const second = getPacScript(pathToFileURL(join(tmpdir(), 'bruno-stalled-read.pac')).href, {});
+        void second.then(() => { outcome = 'unexpected success'; }, (error: unknown) => { outcome = error; });
+        // Flush promise continuations without advancing the frozen deadline.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(outcome).toBeInstanceOf(PacLoaderBusyError);
       } finally {
         clock.mockRestore();
       }

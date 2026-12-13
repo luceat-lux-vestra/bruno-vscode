@@ -73,6 +73,7 @@ const probeQueue = createTimeoutProbeQueue();
 export const afterPendingTimeoutProbes = probeQueue.afterPending;
 let probeGeneration = 0;
 let probeDisposed = false;
+const disposedProbeError = () => Object.assign(new Error('Timeout recovery worker is disposed'), { code: 'ERR_TIMEOUT_PROBE_DISPOSED' });
 
 export const activateTimeoutProbe = (): void => {
   probeDisposed = false;
@@ -122,7 +123,7 @@ const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean
 
   return probeQueue.enqueue(source, async () => {
     if (probeDisposed || generation !== probeGeneration) {
-      throw new Error('Timeout recovery worker is disposed');
+      throw disposedProbeError();
     }
     const worker = getProbeWorker();
     worker.ref();
@@ -157,6 +158,7 @@ const probeTimeoutViaWorker = (source: string, format?: string): Promise<boolean
       });
     } catch (error) {
       retireWorker(worker);
+      if (probeDisposed || generation !== probeGeneration) throw disposedProbeError();
       throw error;
     } finally {
       if (probeWorker === worker) {
@@ -183,13 +185,13 @@ export const parseRequest = (content: string, options?: ParseOptions): any => {
 export const parseRequestViaWorker = async (content: string, options?: ParseOptions): Promise<any> => {
   const source = stripDirtyMarker(content);
   const generation = probeGeneration;
+  if (probeDisposed) throw disposedProbeError();
   const item = await parseRequestFileViaWorker(source, options);
+  if (probeDisposed || generation !== probeGeneration) {
+    throw disposedProbeError();
+  }
   if (!needsTimeoutRecovery(item)) {
     return item;
-  }
-
-  if (probeDisposed || generation !== probeGeneration) {
-    throw new Error('Timeout recovery worker is disposed');
   }
 
   // Never reparse a full document on the extension host after the shared worker.
@@ -211,7 +213,7 @@ export async function parseLargeRequestWithRedaction(bruContent: string): Promis
   } catch (err) {
     // Saturation is backpressure, not a reason to parse another large file
     // synchronously on the extension host.
-    if (isTimeoutProbeBusy(err)) {
+    if (isTimeoutProbeBusy(err) || (err as NodeJS.ErrnoException)?.code === 'ERR_TIMEOUT_PROBE_DISPOSED') {
       throw err;
     }
     console.warn('Worker parsing failed, falling back to sync:', err);
