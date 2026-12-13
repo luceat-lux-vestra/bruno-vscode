@@ -290,7 +290,13 @@ export const getRequestDeadlineFailure = (request: ClientRequest, observedAt?: n
 
 // Adapters that bypass the managed transport can still return streaming
 // responses. Keep their original budget even between headers and consumption.
-type AdapterBodyState = { deadline: RequestDeadline; settledAt?: number; timeout?: AxiosError };
+type AdapterBodyState = {
+  deadline: RequestDeadline;
+  settledAt?: number;
+  timeout?: AxiosError;
+  silentClose?: boolean;
+  settle: () => void;
+};
 const adapterBodies = new WeakMap<Readable, AdapterBodyState>();
 export const trackAdapterResponseBody = (
   stream: Readable, request: unknown, deadline: RequestDeadline, onTimeout?: (error: AxiosError) => void
@@ -299,8 +305,6 @@ export const trackAdapterResponseBody = (
   if (adapterBodies.has(stream)) {
     return;
   }
-  const state: AdapterBodyState = { deadline };
-  adapterBodies.set(stream, state);
   let cancel: (() => void) | undefined;
   const settle = () => {
     state.settledAt ??= monotonicNow();
@@ -309,6 +313,8 @@ export const trackAdapterResponseBody = (
     stream.off('error', settle);
     stream.off('close', settle);
   };
+  const state: AdapterBodyState = { deadline, settle };
+  adapterBodies.set(stream, state);
   if (stream.readableEnded || stream.closed) {
     settle();
     return;
@@ -319,6 +325,13 @@ export const trackAdapterResponseBody = (
   stream.prependOnceListener('close', settle);
   cancel = scheduleRequestDeadline(deadline, () => {
     if (state.settledAt === undefined) {
+      // A stream that silently closed before this callback no longer owns
+      // a pending body. Prefer its known failure to a synthetic timeout.
+      if (stream.closed && !stream.readableEnded) {
+        state.silentClose = true;
+        settle();
+        return;
+      }
       state.timeout = requestTimeoutError(deadline.timeout, deadline.policy);
       stream.destroy(state.timeout);
       onTimeout?.(state.timeout);
@@ -373,16 +386,26 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
   // Preserve the deadline while asynchronous destruction is still pending.
   let checkClosed: ReturnType<typeof setInterval> | undefined;
   const state = (stream as Readable & { _readableState?: { emitClose?: boolean } })._readableState;
+  let silentClose = adapterBody?.silentClose ?? false;
+  const checkSilentClose = (): boolean => {
+    if (!stream.closed || stream.readableEnded || timeout || adapterBody?.timeout) {
+      return false;
+    }
+    // A suppressed close has no observable event timestamp. If it is
+    // already closed when the watchdog runs, report the known failure.
+    if (decodedAt === undefined || adapterBody?.silentClose) {
+      silentClose = true;
+    }
+    onDecodedSettlement();
+    if (adapterBody && adapterBody.settledAt === undefined) {
+      adapterBody.silentClose = silentClose;
+      adapterBody.settle();
+    }
+    rejectRead(stream.errored ?? prematureClose());
+    return true;
+  };
   if (state?.emitClose === false && (!stream.destroyed || deadline) && !stream.closed) {
-    checkClosed = setInterval(() => {
-      if (stream.closed && !stream.readableEnded) {
-        onDecodedSettlement();
-        if (adapterBody) {
-          adapterBody.settledAt ??= decodedAt;
-        }
-        rejectRead(stream.errored ?? prematureClose());
-      }
-    }, 50);
+    checkClosed = setInterval(checkSilentClose, 50);
     checkClosed.unref();
   }
   const reading = stream.destroyed && !stream.readableEnded ? new Promise<void>((_resolve, reject) => {
@@ -423,7 +446,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     }
     if (deadline && decodedAt === undefined && !canceled) {
       clearDecodedDeadline = scheduleRequestDeadline(deadline, () => {
-        if (decodedAt !== undefined || canceled) {
+        if (decodedAt !== undefined || canceled || (state?.emitClose === false && checkSilentClose())) {
           return;
         }
         timeout = requestTimeoutError(deadline.timeout, deadline.policy);
@@ -448,7 +471,7 @@ export const readResponseBody = async (stream: Readable, request: unknown, signa
     if (timeout || canceled) {
       throw timeout ?? cancellation;
     }
-    if (deadline && (decodedAt ?? monotonicNow()) >= deadline.expiresAt) {
+    if (!silentClose && deadline && (decodedAt ?? monotonicNow()) >= deadline.expiresAt) {
       throw requestTimeoutError(deadline.timeout, deadline.policy);
     }
     throw normalizeResponseBodyError(request, error);

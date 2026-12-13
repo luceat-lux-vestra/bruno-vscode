@@ -327,6 +327,31 @@ describe('waitForOutgoingRequest', () => {
     }
   });
 
+  it.each([40, 1000])('settles silently closed adapter bodies without retaining their watchdog (%s ms)', async (budget) => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    let releaseDestroy: (() => void) | undefined;
+    const stream = new PassThrough({ emitClose: false, destroy(_error, callback) {
+      releaseDestroy = () => callback(null);
+    } });
+    const onTimeout = vi.fn();
+    try {
+      trackAdapterResponseBody(stream, undefined, createRequestDeadline(budget)!, onTimeout);
+      stream.destroy();
+      const assertion = expect(readResponseBody(stream, undefined)).rejects.toMatchObject({ code: 'ERR_STREAM_PREMATURE_CLOSE' });
+      await vi.advanceTimersByTimeAsync(10);
+      releaseDestroy?.();
+      expect(stream.closed).toBe(true);
+      await vi.advanceTimersByTimeAsync(budget === 40 ? 30 : 40);
+      await assertion;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(onTimeout).not.toHaveBeenCalled();
+    } finally {
+      if (!stream.closed) releaseDestroy?.();
+      stream.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it.each(['untimed', 'closed', 'pending'] as const)('rejects a destroyed body with suppressed close (%s)', async (mode) => {
     const bounded = mode !== 'untimed';
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
