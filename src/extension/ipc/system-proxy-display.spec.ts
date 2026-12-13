@@ -17,10 +17,12 @@ describe('system proxy display payload', () => {
     }
   });
 
-  it('separates the WinINet loopback override from actual exclusions', () => {
-    expect(toSystemProxyDisplay({ windowsBypass: 'wininet', no_proxy: 'printer*,<-Loopback>,<local>' }))
-      .toMatchObject({ no_proxy: 'printer*,<local>', implicitLoopbackBypassDisabled: true });
-    expect(toSystemProxyDisplay({ windowsBypass: 'wininet', no_proxy: '<-loopback>' }).no_proxy).toBeUndefined();
+  it('preserves the ordered WinINet rules, including the negative loopback rule', () => {
+    for (const no_proxy of ['printer*,<-Loopback>,<local>', 'localhost;<-loopback>', '<-loopback>;localhost', '<-loopback>']) {
+      expect(toSystemProxyDisplay({ windowsBypass: 'wininet', no_proxy }))
+        .toMatchObject({ no_proxy, implicitLoopbackBypassDisabled: true });
+    }
+    expect(toSystemProxyDisplay({ windowsBypass: 'wininet', no_proxy: 'user:secret@host,<-loopback>' }).no_proxy).toBeUndefined();
     expect(toSystemProxyDisplay({ no_proxy: '<-loopback>' })).not.toHaveProperty('implicitLoopbackBypassDisabled');
   });
 

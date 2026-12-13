@@ -29,6 +29,17 @@ const makeState = (item: any = { uid: 'req-1', name: 'Ping', type: 'http-request
 
 const itemOf = (state: any) => state.collections[0].items[0];
 
+test('accepts an identified HTTP response only for the initialized execution', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  const response = { status: 200 };
+  const uninitialized = makeState();
+  expect(collectionsReducer(uninitialized, responseReceived({ ...key, requestUid: 'old', response }))).toBe(uninitialized);
+  const initialized = collectionsReducer(uninitialized, initRunRequestEvent({ ...key, requestUid: 'current' }));
+  expect(collectionsReducer(initialized, responseReceived({ ...key, requestUid: 'old', response }))).toBe(initialized);
+  const done = collectionsReducer(initialized, responseReceived({ ...key, requestUid: 'current', response }));
+  expect(itemOf(done)).toMatchObject({ response, requestState: 'received', loading: false });
+});
+
 test('stores the queued cancellation token and ignores completion from a superseded request', () => {
   const key = { collectionUid: 'col-1', itemUid: 'req-1' };
   let state = collectionsReducer(makeState(), initRunRequestEvent({ ...key, requestUid: 'first' }));

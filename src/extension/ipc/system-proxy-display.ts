@@ -48,15 +48,15 @@ const displayBypass = ({ no_proxy, windowsBypass, kdeBypass }: SystemProxyConfig
 
 export const toSystemProxyDisplay = (config: SystemProxyConfig): SystemProxyEnvVariables => {
   const bypass = displayBypass(config);
-  const entries = config.windowsBypass === 'wininet' ? bypass?.split(/[,;\s]+/) : undefined;
-  const exclusions = entries?.filter((entry) => entry.toLowerCase() !== '<-loopback>');
+  // Preserve the position of the negative loopback rule: WinINet uses the
+  // last matching rule, so removing it changes the meaning of the display.
   const override = config.windowsBypass === 'wininet' &&
     Boolean(config.no_proxy?.split(/[,;\s]+/).some((entry) => entry.toLowerCase() === '<-loopback>'));
 
   return {
     http_proxy: displayEndpoint(config.http_proxy),
     https_proxy: displayEndpoint(config.https_proxy),
-    no_proxy: override ? exclusions?.join(',') || undefined : bypass,
+    no_proxy: bypass,
     ...(override && { implicitLoopbackBypassDisabled: true }),
     pacConfigured: Boolean(config.pac_url?.trim()),
     ...(config.autoDetect && { autoDetect: true }),

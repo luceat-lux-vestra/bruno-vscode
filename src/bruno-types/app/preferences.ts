@@ -84,6 +84,7 @@ export interface SystemProxyEnvVariables {
   https_proxy?: string;
   no_proxy?: string;
   reversedBypass?: boolean;
+  /** A WinINet negative loopback rule is present; later matching rules may override it. */
   implicitLoopbackBypassDisabled?: boolean;
   pacConfigured?: boolean;
   autoDetect?: boolean;
