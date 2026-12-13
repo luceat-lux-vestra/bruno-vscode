@@ -2,9 +2,9 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { registerWsEventHandlers } from './ws-event-handlers';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
 
-const { handlers, read, connect, queue, status } = vi.hoisted(() => ({
+const { handlers, read, connect, queue, status, discover } = vi.hoisted(() => ({
   handlers: new Map<string, (args: unknown[]) => Promise<unknown>>(),
-  read: vi.fn(), connect: vi.fn(), queue: vi.fn(), status: vi.fn()
+  discover: vi.fn(), read: vi.fn(), connect: vi.fn(), queue: vi.fn(), status: vi.fn()
 }));
 
 vi.mock('../handlers', () => ({ registerHandler: handlers.set.bind(handlers), sendToWebview: vi.fn() }));
@@ -21,7 +21,17 @@ vi.mock('@usebruno/requests', () => ({
     connectionStatus = status;
     close = vi.fn();
   },
-  GrpcClient: class { startConnection = connect; cancel = vi.fn(); }
+  GrpcClient: class {
+    methods = new Map([['/cached', {}]]);
+    startConnection = connect;
+    cancel = vi.fn();
+    async loadMethodsFromReflection() {
+      this.methods.set('/test', await discover('reflection'));
+    }
+    async loadMethodsFromProtoFile() {
+      this.methods.set('/test', await discover('proto'));
+    }
+  }
 }));
 
 beforeEach(() => {
@@ -34,7 +44,7 @@ it.each(['ws', 'grpc'])('invalidates only the pending %s start when closed durin
   const ws = protocol === 'ws';
   const start = handlers.get(ws ? 'renderer:ws:start-connection' : 'grpc:start-connection')!;
   const close = handlers.get(ws ? 'renderer:ws:close-connection' : 'grpc:cancel-request')!;
-  const request = { uid: 'tab', request: { url: protocol + '://test', body: { ws: [{ content: 'hello' }] } } };
+  const request = { uid: 'tab', request: { url: protocol + '://test', method: '/cached', body: { ws: [{ content: 'hello' }] } } };
   const params = { request, collection: { uid: 'collection' }, settings: {} };
   const certs = { httpsAgentRequestFields: {} };
   let complete!: () => void;
@@ -91,4 +101,44 @@ it.each(['connected', 'connecting', 'disconnecting', 'disconnected'])('queues me
   const live = state === 'connected' || state === 'connecting';
   await expect(send([{ item, collection: { uid: 'collection' } }])).resolves.toEqual({ success: live });
   expect(queue).toHaveBeenCalledTimes(live ? 1 : 0);
+});
+
+it.each(['reflection', 'proto'])('does not dispatch a superseded streaming call after %s discovery', async (mode) => {
+  const start = handlers.get('grpc:start-connection')!;
+  const params = {
+    request: { uid: 'tab', request: {
+      url: 'grpc://test', method: '/test', methodType: 'bidi-streaming',
+      protoPath: mode === 'proto' ? 'test.proto' : undefined
+    } },
+    collection: { uid: 'collection', pathname: '/collection' }
+  };
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  let finish!: () => void;
+  discover.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ version: 'old' }); }))
+    .mockResolvedValueOnce({ version: 'new' });
+  const old = start([params]);
+  await vi.waitFor(() => expect(discover).toHaveBeenCalledWith(mode));
+  try {
+    await expect(start([params])).resolves.toEqual({ success: true });
+  } finally {
+    finish();
+  }
+  await expect(old).resolves.toEqual({ success: false });
+  expect(connect).toHaveBeenCalledOnce();
+  expect(connect.mock.instances[0]).toMatchObject({ methods: new Map([['/cached', {}], ['/test', { version: 'new' }]]) });
+});
+
+it('stops a cancelled unary call at the shared client send hook', async () => {
+  const start = handlers.get('grpc:start-connection')!;
+  const cancel = handlers.get('grpc:cancel-request')!;
+  read.mockResolvedValueOnce({ httpsAgentRequestFields: {} });
+  const sent = vi.fn();
+  connect.mockImplementationOnce(async ({ onBeforeMessageSend }) => {
+    await cancel([{ requestId: 'tab' }]);
+    onBeforeMessageSend();
+    sent();
+  });
+  const request = { uid: 'tab', request: { url: 'grpc://test', method: '/cached' } };
+  await expect(start([{ request, collection: { uid: 'collection' } }])).resolves.toEqual({ success: false });
+  expect(sent).not.toHaveBeenCalled();
 });

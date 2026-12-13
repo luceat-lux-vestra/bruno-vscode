@@ -300,15 +300,40 @@ const registerGrpcEventHandlers = (): void => {
         timestamp: Date.now()
       };
 
-      await grpcClient?.startConnection({
-        request: preparedRequest as never,
-        collection: collection as never,
-        rootCertificate,
-        privateKey,
-        certificateChain,
-        passphrase,
-        pfx,
-        verifyOptions
+      const client = grpcClient!;
+      const tls = { rootCertificate, privateKey, certificateChain, passphrase, pfx, verifyOptions };
+      const method = preparedRequest.method;
+      if (!method) {
+        throw new Error('A gRPC method is required');
+      }
+      // In @usebruno/requests 0.23.0 startConnection refreshes missing methods
+      // asynchronously and skips onBeforeMessageSend for client and bidi streams.
+      // Discover in isolation so a late refresh cannot replace a live call or its codec.
+      if (!client.methods.has(method)) {
+        const discovery = new GrpcClient(() => {});
+        if (preparedRequest.protoPath) {
+          await discovery.loadMethodsFromProtoFile(path.resolve(collection.pathname, preparedRequest.protoPath), []);
+        } else {
+          await discovery.loadMethodsFromReflection({
+            request: preparedRequest,
+            collectionUid: collection.uid,
+            ...tls,
+            sendEvent: () => {}
+          });
+        }
+        start.signal.throwIfAborted();
+        const definition = discovery.methods.get(method);
+        if (!definition) {
+          throw new Error(`Method ${method} not found, please refresh the methods`);
+        }
+        client.methods.set(method, definition);
+      }
+
+      await client.startConnection({
+        request: preparedRequest,
+        collection,
+        ...tls,
+        onBeforeMessageSend: () => start.signal.throwIfAborted()
       });
 
       if (start.signal.aborted) {
