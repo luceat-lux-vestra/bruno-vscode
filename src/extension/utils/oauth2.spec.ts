@@ -1079,6 +1079,75 @@ describe('OAuth2 refresh credential lifecycle', () => {
     }
   });
 
+  test.each(['same TLS', 'different TLS', 'settings failure', 'manual clear', 'invalid_grant first', 'invalid_grant different TLS'] as const)(
+    'checks refresh equivalence after delayed TLS resolution (%s)', async (mode) => {
+      const key = { collectionUid: 'delayed-settings', url: 'https://token.test', credentialsId: 'default' };
+      let stored: Record<string, unknown> | null = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
+      const originalAdapter = axios.defaults.adapter;
+      const read = vi.spyOn(oauth2Store, 'getCredentialsForCollection').mockImplementation(() => stored);
+      const clear = vi.spyOn(oauth2Store, 'clearCredentialsForCollection').mockImplementation(() => {
+        stored = null;
+        return undefined;
+      });
+      const write = vi.spyOn(oauth2Store, 'updateCredentialsForCollection').mockImplementation(({ credentials }) => {
+        stored = credentials ?? null;
+        return undefined;
+      });
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const ready = new Promise<void>((resolve) => { started = resolve; });
+      const rejectFirst = mode.startsWith('invalid_grant');
+      let calls = 0;
+      try {
+        axios.defaults.adapter = async (config) => {
+          const first = ++calls === 1;
+          if (first && rejectFirst) {
+            throw new AxiosError('invalid grant', AxiosError.ERR_BAD_REQUEST, config, undefined, {
+              status: 400, statusText: 'Bad Request', headers: {}, config,
+              data: Buffer.from(JSON.stringify({ error: 'invalid_grant' }))
+            });
+          }
+          return createMockAdapter({ access_token: first ? 'winner' : 'late', refresh_token: 'rotated' }).adapter(config);
+        };
+        const send = (slow: boolean) => refreshOauth2Token({
+          collectionUid: key.collectionUid,
+          requestCopy: { oauth2: { accessTokenUrl: key.url, clientId: 'id' } },
+          resolveCertsAndProxyConfig: async () => {
+            if (slow) {
+              started();
+              await gate;
+              if (mode === 'settings failure') throw new Error('settings unavailable');
+            }
+            return { proxyMode: 'off', proxyConfig: {}, interpolationOptions: {} as never,
+              httpsAgentRequestFields: { keepAlive: true,
+                cert: Buffer.from(slow && mode.includes('different TLS') ? 'cert-B' : 'cert-A') } };
+          }
+        });
+        const delayed = send(true);
+        await ready;
+        const first = await send(false);
+        expect(first.credentials?.access_token).toBe(rejectFirst ? undefined : 'winner');
+        if (mode === 'manual clear') clearOauth2Credentials(key);
+        release();
+        const result = await delayed;
+        const expected = mode === 'same TLS' ? 'winner' : mode === 'invalid_grant first' ? 'late' : undefined;
+        expect(result.credentials?.access_token).toBe(expected);
+        if (mode === 'manual clear' || mode === 'invalid_grant different TLS') {
+          expect(stored).toBeNull();
+        } else {
+          expect(stored).toMatchObject({ access_token: rejectFirst ? 'late' : 'winner' });
+        }
+        expect(write).toHaveBeenCalledTimes(rejectFirst && mode !== 'invalid_grant first' ? 0 : 1);
+      } finally {
+        release();
+        axios.defaults.adapter = originalAdapter;
+        read.mockRestore();
+        clear.mockRestore();
+        write.mockRestore();
+      }
+    });
+
   test('keeps a rotated refresh token when an equivalent peer fails first with different token placement', async () => {
     let stored: Record<string, unknown> | null = { access_token: 'expired', refresh_token: 'refresh', expires_in: 1, created_at: 1 };
     const originalAdapter = axios.defaults.adapter;

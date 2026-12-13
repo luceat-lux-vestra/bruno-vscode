@@ -54,14 +54,15 @@ const transportFingerprint = (settings?: CertsAndProxyConfigResult): string =>
 
 const equivalentExchange = (left?: ExchangeInput, right?: ExchangeInput): boolean =>
   !!left?.transport && !!right?.transport && isDeepStrictEqual(left, right);
+type GrantWrite = { credentials: Record<string, unknown>; refresh?: RefreshInput; exchange?: ExchangeInput };
 type PendingGrant = CredentialKey & {
   cleared?: boolean;
   replaced?: boolean;
   renewing?: boolean;
-  invalidatedByPeer?: boolean;
+  invalidatedByPeer?: RefreshInput;
   refresh?: RefreshInput;
   exchange?: ExchangeInput;
-  winner?: Record<string, unknown>;
+  winner?: GrantWrite;
 };
 type GrantOptions = {
   request: Record<string, unknown>;
@@ -95,7 +96,7 @@ const trackGrant = (
 // of the same grant with the same inputs may reuse a winning token.
 const supersedeGrants = (
   collectionUid: string, url: string | undefined, credentialsId: string,
-  write?: { credentials: Record<string, unknown>; refresh?: RefreshInput; exchange?: ExchangeInput }
+  write?: GrantWrite
 ) => {
   for (const grant of pendingGrants) {
     if (grant.collectionUid !== collectionUid || grant.credentialsId !== credentialsId ||
@@ -104,10 +105,21 @@ const supersedeGrants = (
       grant.cleared = true;
     } else {
       grant.replaced = true;
-      grant.winner = equivalentExchange(grant.refresh, write.refresh) || equivalentExchange(grant.exchange, write.exchange)
-        ? write.credentials : undefined;
+      // The peer may still be resolving TLS settings. Retain the candidate
+      // only for this in-flight grant and verify equivalence at consumption.
+      grant.winner = write;
     }
   }
+};
+
+const equivalentWinner = (pending: PendingGrant, current: Record<string, unknown> | null): Record<string, unknown> | undefined => {
+  const winner = pending.winner;
+  if (!pending.cleared && current && winner && sameCredentials(current, winner.credentials) &&
+      (equivalentExchange(pending.refresh, winner.refresh) || equivalentExchange(pending.exchange, winner.exchange))) {
+    return current;
+  }
+
+  return undefined;
 };
 
 // A fresh exchange can still use its own response without overwriting a
@@ -527,8 +539,7 @@ const exchangeToken = async (
     (fingerprint) => { exchange.transport = fingerprint; });
   debugInfo.data.push(requestDetails);
   if (grantCancelled(pending)) {
-    const current = !pending.cleared && pending.winner ? getStoredOauth2Credentials(key) : null;
-    return supersededGrant(key, debugInfo, current && pending.winner && sameCredentials(current, pending.winner) ? current : undefined);
+    return supersededGrant(key, debugInfo, equivalentWinner(pending, getStoredOauth2Credentials(key)));
   }
   const result = { ...key, debugInfo };
   if (!credentials?.access_token || credentials.error) {
@@ -918,9 +929,9 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
   // A manual clear or a newer grant takes precedence over this exchange.
   // Block auto-fetch too, or it could immediately recreate the cleared key.
   const current = getStoredOauth2Credentials(key);
-  const unchanged = current ? sameCredentials(current, credentials) : pending.invalidatedByPeer;
+  const unchanged = current ? sameCredentials(current, credentials) : equivalentExchange(refresh, pending.invalidatedByPeer);
   if (pending.cleared || pending.replaced || !unchanged) {
-    const winner = !pending.cleared && current && pending.winner && sameCredentials(current, pending.winner) ? current : undefined;
+    const winner = equivalentWinner(pending, current);
 
     return { ...supersededGrant(key, debugInfo, winner), superseded: true };
   }
@@ -934,8 +945,10 @@ export const refreshOauth2Token = async ({ requestCopy, collectionUid, resolveCe
       // exchange may outlive this internal clear. Manual clears still win.
       for (const peer of pendingGrants) {
         if (peer.collectionUid === collectionUid && peer.url === url && peer.credentialsId === key.credentialsId &&
-            equivalentExchange(peer.refresh, refresh)) {
-          peer.invalidatedByPeer = true;
+            peer.refresh) {
+          // A peer still loading its settings must prove equivalence before
+          // restoring a credential removed by this internal invalidation.
+          peer.invalidatedByPeer = refresh;
         }
       }
       oauth2Store.clearCredentialsForCollection(key);
