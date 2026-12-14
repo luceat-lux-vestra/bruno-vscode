@@ -1,4 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
+import path from 'path';
 import { registerWsEventHandlers } from './ws-event-handlers';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
 
@@ -35,8 +36,8 @@ vi.mock('@usebruno/requests', () => ({
       this.methods.set('/cached', definition);
       return [...this.methods.values()];
     }
-    async loadMethodsFromProtoFile() {
-      const definition = await discover('proto');
+    async loadMethodsFromProtoFile(filePath: string, includeDirs: string[]) {
+      const definition = await discover('proto', filePath, includeDirs);
       this.methods.set('/test', definition);
       this.methods.set('/sibling', definition);
       this.methods.set('/cached', definition);
@@ -129,7 +130,7 @@ it.each(['reflection', 'proto'])('does not dispatch a superseded streaming call 
   discover.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ version: 'old' }); }))
     .mockResolvedValueOnce({ version: 'new' });
   const old = start([params]);
-  await vi.waitFor(() => expect(discover).toHaveBeenCalledWith(mode));
+  await vi.waitFor(() => expect(discover.mock.calls[0]?.[0]).toBe(mode));
   try {
     await expect(start([params])).resolves.toEqual({ success: true });
   } finally {
@@ -200,4 +201,69 @@ it.each(['reflection', 'proto'])('preserves newer explicit %s refresh while star
   await expect(pending).resolves.toEqual({ success: true });
   expect(selected).toHaveBeenCalledExactlyOnceWith({ version: 'new' });
   expect(discover).toHaveBeenCalledTimes(2);
+});
+
+it('isolates ordered proto import directories and restores them after eviction', async () => {
+  const start = handlers.get('grpc:start-connection')!;
+  const refresh = handlers.get('grpc:load-methods-proto')!;
+  const pathname = path.resolve('collection');
+  const filePath = path.join(pathname, 'test.proto');
+  const config = (dirs: string[]) => ({
+    request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: 'test.proto' } },
+    collection: { uid: 'collection', pathname, brunoConfig: { protobuf: {
+      importPaths: [...dirs.map((dir) => ({ path: dir, enabled: true })), { path: 'disabled', enabled: false }]
+    } } }
+  });
+  const first = ['one', 'two'].map((dir) => path.join(pathname, dir));
+  const second = [...first].reverse();
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  await expect(refresh([{ filePath, includeDirs: first }])).resolves.toMatchObject({ success: true });
+  await expect(start([config(['one', 'two'])])).resolves.toEqual({ success: true });
+  await expect(start([config(['two', 'one'])])).resolves.toEqual({ success: true });
+  expect(selected.mock.calls.map(([definition]) => definition.version)).toEqual(['first', 'second']);
+  expect(discover.mock.calls).toEqual([['proto', filePath, first], ['proto', filePath, second]]);
+  for (let i = 0; i < 32; i++) {
+    await expect(refresh([{ filePath: path.join(pathname, 'other-' + i + '.proto') }]))
+      .resolves.toMatchObject({ success: true });
+  }
+  await expect(start([config(['one', 'two'])])).resolves.toEqual({ success: true });
+  expect(discover).toHaveBeenLastCalledWith('proto', filePath, first);
+});
+
+it.each(['reflection', 'proto'])('returns winning %s descriptors after out-of-order refreshes', async (mode) => {
+  const refresh = handlers.get(mode === 'proto' ? 'grpc:load-methods-proto' : 'grpc:load-methods-reflection')!;
+  const params = mode === 'proto' ? { filePath: path.resolve('test.proto') } : {
+    request: { uid: 'tab', request: { url: 'grpc://test' } }, collection: { uid: 'collection' }
+  };
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  let finish!: () => void;
+  discover.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ version: 'old' }); }))
+    .mockResolvedValueOnce({ version: 'new' });
+  const pending = refresh([params]);
+  await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
+  const newer = await refresh([params]);
+  finish();
+  expect(newer).toMatchObject({ success: true, methods: [{ version: 'new' }, { version: 'new' }, { version: 'new' }] });
+  await expect(pending).resolves.toEqual(newer);
+});
+
+it('rejects an older discovery even after the newer cache entry is evicted', async () => {
+  const refresh = handlers.get('grpc:load-methods-proto')!;
+  const filePath = path.resolve('test.proto');
+  let finish!: () => void;
+  discover.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ version: 'old' }); }))
+    .mockResolvedValueOnce({ version: 'new' });
+  const pending = refresh([{ filePath }]);
+  await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
+  try {
+    await expect(refresh([{ filePath }])).resolves.toMatchObject({ success: true });
+    for (let i = 0; i < 32; i++) {
+      await expect(refresh([{ filePath: path.resolve('evict-' + i + '.proto') }]))
+        .resolves.toMatchObject({ success: true });
+    }
+  } finally {
+    finish();
+  }
+  await expect(pending).resolves.toMatchObject({ success: false, error: expect.stringContaining('superseded') });
 });
