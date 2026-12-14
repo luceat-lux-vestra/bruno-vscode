@@ -296,6 +296,35 @@ const registerGrpcEventHandlers = (): void => {
     }
   };
 
+  const resolveMethod = async (
+    request: PreparedGrpcRequest, collection: Collection, tls: Record<string, unknown>,
+    method: string, signal?: AbortSignal
+  ) => {
+    const protoPath = request.protoPath
+      ? resolveProtoPath(request.protoPath, collection.pathname) : undefined;
+    const includeDirs = protoPath ? protoImportDirs(collection) : [];
+    const source = protoPath ? protoSource(protoPath, includeDirs) : reflectionSource(request, collection.uid, tls);
+    let methods = cachedMethods(source)?.methods;
+    if (!methods?.has(method)) {
+      const discovery = new GrpcClient(() => {});
+      const entry = await discoverSource(source, discovery, () => protoPath
+        ? discovery.loadMethodsFromProtoFile(protoPath, includeDirs)
+        : discovery.loadMethodsFromReflection({
+          request: request,
+          collectionUid: collection.uid,
+          ...tls,
+          sendEvent: () => {}
+        }), signal);
+      signal?.throwIfAborted();
+      methods = entry.methods;
+    }
+    const definition = methods.get(method);
+    if (!definition) {
+      throw new Error(`Method ${method} not found, please refresh the methods`);
+    }
+    return definition;
+  };
+
   const pendingStarts = new Map<string, AbortController>();
   registerHandler('grpc:start-connection', async (args) => {
     const [params] = args as [{
@@ -375,28 +404,8 @@ const registerGrpcEventHandlers = (): void => {
       // In @usebruno/requests 0.23.0 startConnection refreshes missing methods
       // asynchronously and skips onBeforeMessageSend for client and bidi streams.
       // Discover in isolation so a late refresh cannot replace a live call or its codec.
-      const protoPath = preparedRequest.protoPath
-        ? resolveProtoPath(preparedRequest.protoPath, collection.pathname) : undefined;
-      const includeDirs = protoPath ? protoImportDirs(collection) : [];
-      const source = protoPath ? protoSource(protoPath, includeDirs) : reflectionSource(preparedRequest, collection.uid, tls);
-      let methods = cachedMethods(source)?.methods;
-      if (!methods?.has(method)) {
-        const discovery = new GrpcClient(() => {});
-        const entry = await discoverSource(source, discovery, () => protoPath
-          ? discovery.loadMethodsFromProtoFile(protoPath, includeDirs)
-          : discovery.loadMethodsFromReflection({
-            request: preparedRequest,
-            collectionUid: collection.uid,
-            ...tls,
-            sendEvent: () => {}
-          }), start.signal);
-        start.signal.throwIfAborted();
-        methods = entry.methods;
-      }
-      const definition = methods.get(method);
-      if (!definition) {
-        throw new Error(`Method ${method} not found, please refresh the methods`);
-      }
+      const definition = await resolveMethod(preparedRequest, collection, tls, method, start.signal);
+      start.signal.throwIfAborted();
       client.methods.set(method, definition);
 
       await client.startConnection({
@@ -559,11 +568,6 @@ const registerGrpcEventHandlers = (): void => {
         ...tls,
         sendEvent: reflectionSendEvent
       }));
-      // Maintain the legacy sample-message lookup for the explicit refresh.
-      for (const [method, definition] of entry.methods) {
-        grpcClient?.methods.set(method, definition);
-      }
-
       return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
     } catch (error) {
       console.error('Error loading gRPC methods from reflection:', error);
@@ -582,9 +586,6 @@ const registerGrpcEventHandlers = (): void => {
       const source = protoSource(absolutePath, imports);
       const discovery = new GrpcClient(() => {});
       const entry = await discoverSource(source, discovery, () => discovery.loadMethodsFromProtoFile(absolutePath, imports));
-      for (const [method, definition] of entry.methods) {
-        grpcClient?.methods.set(method, definition);
-      }
       return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
     } catch (error) {
       console.error('Error loading gRPC methods from proto file:', error);
@@ -594,14 +595,55 @@ const registerGrpcEventHandlers = (): void => {
 
   // Generate a sample gRPC message based on method path
   registerHandler('grpc:generate-sample-message', async (args) => {
-    const [params] = args as [{ methodPath: string; existingMessage?: string; options?: Record<string, unknown> }];
+    const [params] = args as [{
+      methodPath: string; existingMessage?: string; options?: Record<string, unknown>;
+      request?: GrpcRequestItem; collection?: Collection; environment?: Environment | null;
+    }];
 
-    const { methodPath, existingMessage, options = {} } = params;
+    const { methodPath, existingMessage, options = {}, request, collection, environment } = params;
 
     try {
-      // Generate the sample message
+      let methodMetadata = options.methodMetadata;
+      if (request && collection) {
+        const runtimeVariables = getRuntimeVariables(collection.uid);
+        const requestCopy = cloneDeep(request);
+        const prepared = await prepareGrpcRequest(requestCopy, collection, environment ?? null, runtimeVariables);
+        if (prepared.method !== methodPath) {
+          throw new Error('Selected gRPC method changed; retry sample generation');
+        }
+        const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
+        if (!protocolRegex.test(prepared.url)) {
+          prepared.url = `http://${prepared.url}`;
+        }
+        const certsAndProxyConfig = await getCertsAndProxyConfig({
+          collectionUid: collection.uid,
+          collection: collection as never,
+          request: prepared as never,
+          envVars: prepared.envVars,
+          runtimeVariables,
+          processEnvVars: prepared.processEnvVars,
+          collectionPath: collection.pathname,
+          globalEnvironmentVariables: collection.globalEnvironmentVariables
+        });
+        await configureRequest(
+          prepared, requestCopy, collection, prepared.envVars, runtimeVariables,
+          prepared.processEnvVars, prepared.promptVariables, certsAndProxyConfig
+        );
+        const fields = certsAndProxyConfig.httpsAgentRequestFields;
+        const tls = {
+          rootCertificate: fields.ca, privateKey: fields.key, certificateChain: fields.cert,
+          passphrase: fields.passphrase, pfx: fields.pfx,
+          verifyOptions: { rejectUnauthorized: fields.rejectUnauthorized !== false }
+        };
+        // Never trust a renderer URL/path-only metadata cache for a contextual
+        // request. Resolve the same source and method as invocation.
+        methodMetadata = await resolveMethod(prepared, collection, tls, methodPath);
+      }
+      if (!methodMetadata) {
+        throw new Error('gRPC sample generation requires method metadata or request context');
+      }
       const result = grpcClient?.generateSampleMessage(methodPath, {
-        ...options,
+        ...options, methodMetadata,
         existingMessage: existingMessage ? safeParseJSON(existingMessage) : null
       });
 

@@ -29,6 +29,9 @@ vi.mock('@usebruno/requests', () => ({
       return connect.call(this, params);
     }
     cancel = vi.fn();
+    generateSampleMessage(_method: string, options: { methodMetadata?: unknown }) {
+      return { success: true, message: options.methodMetadata };
+    }
     async loadMethodsFromReflection() {
       const definition = await discover('reflection');
       this.methods.set('/test', definition);
@@ -266,4 +269,43 @@ it('rejects an older discovery even after the newer cache entry is evicted', asy
     finish();
   }
   await expect(pending).resolves.toMatchObject({ success: false, error: expect.stringContaining('superseded') });
+});
+
+it.each(['reflection', 'proto'])('generates samples from the current %s source, not another invocation or renderer metadata', async (mode) => {
+  const start = handlers.get('grpc:start-connection')!;
+  const sample = handlers.get('grpc:generate-sample-message')!;
+  const params = (source: string, method: string) => ({
+    request: { uid: 'tab', request: {
+      url: mode === 'reflection' ? 'grpc://' + source : 'grpc://test',
+      method, protoPath: mode === 'proto' ? source + '.proto' : undefined
+    } },
+    collection: { uid: 'collection', pathname: path.resolve('collection') }
+  });
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  await expect(start([params('first', '/test')])).resolves.toEqual({ success: true });
+  await expect(start([params('second', '/test')])).resolves.toEqual({ success: true });
+  const generate = (source: string, method: string) => sample([{
+    ...params(source, method), methodPath: method, options: { methodMetadata: { version: 'wrong' } }
+  }]);
+  await expect(generate('first', '/sibling')).resolves.toEqual({
+    success: true, message: JSON.stringify({ version: 'first' }, null, 2)
+  });
+  await expect(generate('second', '/test')).resolves.toEqual({
+    success: true, message: JSON.stringify({ version: 'second' }, null, 2)
+  });
+  expect(discover).toHaveBeenCalledTimes(2);
+  discover.mockResolvedValueOnce({ version: 'cold' });
+  await expect(generate('cold', '/test')).resolves.toEqual({
+    success: true, message: JSON.stringify({ version: 'cold' }, null, 2)
+  });
+  expect(discover).toHaveBeenCalledTimes(3);
+});
+
+it('retains explicit sample metadata without request context and rejects ambiguous fallback', async () => {
+  const sample = handlers.get('grpc:generate-sample-message')!;
+  await expect(sample([{ methodPath: '/test', options: { methodMetadata: { version: 'explicit' } } }]))
+    .resolves.toEqual({ success: true, message: JSON.stringify({ version: 'explicit' }, null, 2) });
+  await expect(sample([{ methodPath: '/test' }])).resolves.toMatchObject({ success: false });
+  expect(discover).not.toHaveBeenCalled();
 });

@@ -1841,6 +1841,34 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
   });
 };
 
+export const generateGrpcSampleForRequest = (
+  item: AppItem, collectionUid: string, methodPath: string, existingMessage: string
+): ThunkAction<Promise<unknown>> => async (_dispatch, getState) => {
+  const state = getState();
+  const collection = findCollectionByUid(state.collections.collections, collectionUid);
+  if (!collection) {
+    throw new Error('Collection not found');
+  }
+  const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
+  const itemCopy = safeCloneItem(item);
+  const collectionCopy = safeCloneCollection(collection);
+  collectionCopy.globalEnvironmentVariables = getGlobalEnvironmentVariables({
+    globalEnvironments, activeGlobalEnvironmentUid
+  });
+  try {
+    collectionCopy.promptVariables = await extractPromptVariablesForRequest(itemCopy, collectionCopy) ?? {};
+  } catch (error) {
+    if (error === 'cancelled') return { success: false, cancelled: true };
+    throw error;
+  }
+  const environment = findEnvironmentInCollection(collectionCopy, collectionCopy.activeEnvironmentUid);
+  return window.ipcRenderer.invoke('grpc:generate-sample-message', {
+    methodPath, existingMessage, options: { arraySize: 2 },
+    request: itemCopy.draft ? itemCopy.draft : itemCopy,
+    collection: collectionCopy, environment
+  });
+};
+
 export const generateGrpcurlCommand = (item: AppItem, collectionUid: string): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
