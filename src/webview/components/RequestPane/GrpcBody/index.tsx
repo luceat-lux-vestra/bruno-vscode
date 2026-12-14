@@ -3,9 +3,8 @@ import { get } from 'lodash';
 import { useDispatch, useSelector } from 'react-redux';
 import { useTheme } from 'providers/Theme';
 import { updateRequestBody } from 'providers/ReduxStore/slices/collections';
-import { saveRequest } from 'providers/ReduxStore/slices/collections/actions';
-import { sendGrpcMessage, generateGrpcSampleMessage } from 'utils/network/index';
-import useLocalStorage from 'hooks/useLocalStorage';
+import { saveRequest, generateGrpcSampleForRequest } from 'providers/ReduxStore/slices/collections/actions';
+import { sendGrpcMessage } from 'utils/network/index';
 
 import CodeEditor from 'components/CodeEditor/index';
 import Button from 'ui/Button';
@@ -14,7 +13,6 @@ import { IconSend, IconRefresh, IconWand, IconPlus, IconTrash } from '@tabler/ic
 import ToolHint from 'components/ToolHint/index';
 import { toastError } from 'utils/common/error';
 import toast from 'react-hot-toast';
-import { getAbsoluteFilePath } from 'utils/common/path';
 import { prettifyJsonString } from 'utils/common/index';
 
 interface MessageToolbarProps {
@@ -103,9 +101,6 @@ const SingleGrpcMessage = ({
   const body = item.draft ? get(item, 'draft.request.body') : get(item, 'request.body');
   const isConnectionActive = useSelector((state: any) => state.collections.activeConnections.includes(item.uid));
 
-  const [reflectionCache] = useLocalStorage<Record<string, any[]>>('bruno.grpc.reflectionCache', {});
-  const [protofileCache] = useLocalStorage<Record<string, any[]>>('bruno.grpc.protofileCache', {});
-
   const canClientStream = methodType === 'client-streaming' || methodType === 'bidi-streaming';
   const { name, content } = message;
 
@@ -140,27 +135,10 @@ const SingleGrpcMessage = ({
         return;
       }
 
-      const url = item.draft?.request?.url || item.request?.url;
-      const protoPath = item.draft?.request?.protoPath || item.request?.protoPath;
-
-      let methodMetadata = null;
-      if (protoPath) {
-        const absolutePath = getAbsoluteFilePath(collection.pathname, protoPath);
-        const cachedMethods = protofileCache[absolutePath];
-        if (cachedMethods) {
-          methodMetadata = cachedMethods.find((method: any) => method.path === methodPath);
-        }
-      } else if (url) {
-        const cachedMethods = reflectionCache[url];
-        if (cachedMethods) {
-          methodMetadata = cachedMethods.find((method: any) => method.path === methodPath);
-        }
-      }
-
-      const result = await generateGrpcSampleMessage(methodPath, content, {
-        arraySize: 2,
-        methodMetadata
-      }) as { success: boolean; message?: string; error?: string };
+      const result = await dispatch(generateGrpcSampleForRequest(item, collection.uid, methodPath, content)) as unknown as {
+        success: boolean; message?: string; error?: string; cancelled?: boolean
+      };
+      if (result.cancelled) return;
 
       if (result.success) {
         const currentMessages = [...(body.grpc || [])];
