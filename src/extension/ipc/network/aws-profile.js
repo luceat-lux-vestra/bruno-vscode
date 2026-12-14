@@ -31,6 +31,9 @@ const { Readable } = require('node:stream');
 // A detached Node worker does not inherit VS Code's HTTP proxy support.
 // Keep profile resolution (including credential_process) in this worker,
 // but send signed Smithy requests through the extension host, one at a time.
+// Node system-error classifications recognized by Smithy's retry policy.
+// Keep this boundary limited to known codes; never forward raw errors.
+const retryableProfileCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN']);
 let pending = false;
 const requestHandler = {
   metadata: { handlerProtocol: 'http/1.1' },
@@ -49,7 +52,7 @@ const requestHandler = {
         if (!reply?.response) {
           reject(Object.assign(new Error('AWS host request failed'), {
             name: reply?.errorName || 'Error',
-            ...((reply?.errorCode === 'EAI_AGAIN' || reply?.errorCode === 'ECONNREFUSED') && { code: reply.errorCode })
+            ...(retryableProfileCodes.has(reply?.errorCode) && { code: reply.errorCode })
           }));
 
           return;
