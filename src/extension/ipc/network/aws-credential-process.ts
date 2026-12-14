@@ -29,7 +29,13 @@ const requestProfile = async (request: ProfileRequest['request'], abortSignal: A
 
     return { response: { ...response, body: Buffer.concat(chunks, size) } };
   } catch (error) {
-    return { errorName: (error as Error)?.name === 'TimeoutError' ? 'TimeoutError' : 'Error' };
+    const code = (error as NodeJS.ErrnoException)?.code;
+    // Preserve known transient classifications for the SDK retry policy,
+    // not arbitrary error codes, messages, endpoints or credentials.
+    return {
+      errorName: (error as Error)?.name === 'TimeoutError' ? 'TimeoutError' : 'Error',
+      ...((code === 'EAI_AGAIN' || code === 'ECONNREFUSED') && { errorCode: code })
+    };
   } finally {
     handler.destroy();
   }

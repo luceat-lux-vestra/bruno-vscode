@@ -47,7 +47,10 @@ const requestHandler = {
       const receive = (reply) => {
         pending = false;
         if (!reply?.response) {
-          reject(Object.assign(new Error('AWS host request failed'), { name: reply?.errorName || 'Error' }));
+          reject(Object.assign(new Error('AWS host request failed'), {
+            name: reply?.errorName || 'Error',
+            ...((reply?.errorCode === 'EAI_AGAIN' || reply?.errorCode === 'ECONNREFUSED') && { code: reply.errorCode })
+          }));
 
           return;
         }
