@@ -8,6 +8,7 @@ import { resolveAwsV4Credentials } from './awsv4auth-helper';
 import { activateAwsProfileWorkers, disposeAwsProfileWorkers } from './aws-credential-process';
 
 const timeoutError = { code: 'ETIMEDOUT', message: 'AWS profile lookup timed out' };
+const transientCodes = ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN'] as const;
 
 const helperStopped = async (pid: number) => {
   try {
@@ -328,8 +329,9 @@ describe('AWS credential_process', () => {
 });
 
 it.each([
-  [false, undefined], [true, undefined], [false, 'EAI_AGAIN'], [true, 'ECONNREFUSED']
-] as const)('uses the extension host for a profile STS request (web identity=%s, transient error=%s)', async (webIdentity, transientError) => {
+  [false, undefined] as const, [true, undefined] as const,
+  ...transientCodes.map((code, index) => [index % 2 === 1, code] as const)
+])('uses the extension host for a profile STS request (web identity=%s, transient error=%s)', async (webIdentity, transientError) => {
   const { NodeHttpHandler } = await import('@smithy/node-http-handler');
   const { Readable } = await import('node:stream');
   const directory = await mkdtemp(join(tmpdir(), 'bruno-aws-sts-'));
@@ -378,7 +380,7 @@ it.each([
   }
 });
 
-it.each(['oversize', 'error', 'unknown-code', 'EAI_AGAIN', 'ECONNREFUSED', 'cancel'])('bounds profile HTTP work and sanitizes worker replies (%s)', async (mode) => {
+it.each(['oversize', 'error', 'unknown-code', ...transientCodes, 'cancel'])('bounds profile HTTP work and sanitizes worker replies (%s)', async (mode) => {
   const { NodeHttpHandler } = await import('@smithy/node-http-handler');
   const { Readable } = await import('node:stream');
   const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, send: vi.fn() });
@@ -403,7 +405,7 @@ it.each(['oversize', 'error', 'unknown-code', 'EAI_AGAIN', 'ECONNREFUSED', 'canc
     child.emit('message', { kind: 'http', request: { protocol: 'https:' } });
     expect(handle).toHaveBeenCalledOnce();
     if (mode !== 'cancel') {
-      const errorCode = mode === 'EAI_AGAIN' || mode === 'ECONNREFUSED' ? mode : undefined;
+      const errorCode = transientCodes.find((code) => code === mode);
       await vi.waitFor(() => expect(child.send).toHaveBeenNthCalledWith(2, {
         errorName: 'Error', ...(errorCode && { errorCode })
       }, expect.any(Function)));

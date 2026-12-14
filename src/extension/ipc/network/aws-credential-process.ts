@@ -11,6 +11,9 @@ type ProfileRequest = { kind: 'http'; request: Parameters<NodeHttpHandler['handl
 // Credential responses are small XML or JSON documents. Bound the IPC copy
 // independently of the profile deadline and never forward raw error messages.
 const MAX_PROFILE_RESPONSE_BYTES = 1024 * 1024;
+// Node system-error classifications recognized by Smithy's retry policy.
+// Keep this boundary limited to known codes; never forward raw errors.
+const retryableProfileCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN']);
 const requestProfile = async (request: ProfileRequest['request'], abortSignal: AbortSignal) => {
   const handler = new NodeHttpHandler();
   try {
@@ -34,7 +37,7 @@ const requestProfile = async (request: ProfileRequest['request'], abortSignal: A
     // not arbitrary error codes, messages, endpoints or credentials.
     return {
       errorName: (error as Error)?.name === 'TimeoutError' ? 'TimeoutError' : 'Error',
-      ...((code === 'EAI_AGAIN' || code === 'ECONNREFUSED') && { errorCode: code })
+      ...((typeof code === 'string' && retryableProfileCodes.has(code) && !abortSignal.aborted && (error as Error)?.name !== 'AbortError') && { errorCode: code })
     };
   } finally {
     handler.destroy();
