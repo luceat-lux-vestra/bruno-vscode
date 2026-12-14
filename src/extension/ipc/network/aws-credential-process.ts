@@ -1,6 +1,7 @@
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import childProcess from 'child_process';
 import { isAbsolute, join } from 'path';
+import { addAbortSignal } from 'node:stream';
 import type { AwsV4Config } from './awsv4auth-helper';
 
 type ProfileCredentials = Pick<AwsV4Config, 'accessKeyId' | 'secretAccessKey' | 'sessionToken'>;
@@ -16,7 +17,9 @@ const requestProfile = async (request: ProfileRequest['request'], abortSignal: A
     const { response } = await handler.handle(request, { abortSignal });
     const chunks: Buffer[] = [];
     let size = 0;
-    for await (const chunk of response.body) {
+    // The handler's request promise settles at headers. Own cancellation
+    // of the response stream until its body has actually settled.
+    for await (const chunk of addAbortSignal(abortSignal, response.body)) {
       size += chunk.length;
       if (size > MAX_PROFILE_RESPONSE_BYTES) {
         throw workerFailure();

@@ -408,3 +408,41 @@ it.each(['oversize', 'error', 'cancel'])('bounds profile HTTP work and sanitizes
     fork.mockRestore();
   }
 });
+
+it('cancels a stalled profile response body after headers have arrived', async () => {
+  const { NodeHttpHandler } = await import('@smithy/node-http-handler');
+  const { Readable } = await import('node:stream');
+  let reading = false;
+  const body = new Readable({
+    read() {
+      reading = true;
+      // Leave the response open without producing a chunk or EOF.
+    }
+  });
+  const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, send: vi.fn() });
+  const fork = vi.spyOn(childProcess, 'fork').mockReturnValue(child as unknown as childProcess.ChildProcess);
+  const handle = vi.spyOn(NodeHttpHandler.prototype, 'handle').mockResolvedValue({
+    response: { statusCode: 200, headers: {}, body }
+  });
+  try {
+    const result = expect(resolveAwsV4Credentials({ awsv4config: { profileName: 'stalled-body' } }))
+      .rejects.toMatchObject({ code: 'EAWSPROFILE' });
+    child.emit('message', { kind: 'http', request: { protocol: 'https:' } });
+    await vi.waitFor(() => expect(reading).toBe(true));
+    child.emit('close', 1);
+    await vi.waitFor(() => expect(body.destroyed).toBe(true));
+    await result;
+    expect(child.send).toHaveBeenCalledOnce();
+    // A settled body must not strand the profile's bounded lookup slot.
+    const retry = resolveAwsV4Credentials({ awsv4config: { profileName: 'stalled-body' } });
+    expect(fork).toHaveBeenCalledTimes(2);
+    child.emit('message', { accessKeyId: 'new', secretAccessKey: 'secret' });
+    child.emit('close', 0);
+    await expect(retry).resolves.toMatchObject({ accessKeyId: 'new' });
+  } finally {
+    body.destroy();
+    child.emit('close', 1);
+    handle.mockRestore();
+    fork.mockRestore();
+  }
+});
