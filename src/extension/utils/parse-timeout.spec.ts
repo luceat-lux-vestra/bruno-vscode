@@ -157,6 +157,23 @@ describe('saved HTTP timeout inheritance', () => {
     expect(parseRequest(saved, { format: 'yml' }).settings.timeout).toBe(timeout ?? 'inherit');
   });
 
+  it.each([undefined, 0, 500, 'inherit'])('preserves YAML timeout when moving to Bru and back: %s', async (timeout) => {
+    const { stringifyRequest } = require('@usebruno/filestore');
+    const source = [
+      'info:', '  name: move', '  type: http', '  seq: 1',
+      'http:', '  method: GET', '  url: http://example.test',
+      'settings:', '  encodeUrl: true',
+      ...(timeout === undefined ? [] : ['  timeout: ' + timeout])
+    ].join('\n');
+    const item = parseRequest(source, { format: 'yml' });
+    const bru = await stringifyRequest(preserveTimeoutForSerialization(item, 'bru'), { format: 'bru' });
+    const restored = parseRequest(bru, { format: 'bru' });
+    // Bru may represent inheritance by omission or the explicit sentinel.
+    expect(restored.settings.timeout ?? 'inherit').toBe(timeout ?? 'inherit');
+    const yaml = await stringifyRequest(preserveTimeoutForSerialization(restored, 'yml'), { format: 'yml' });
+    expect(parseRequest(yaml, { format: 'yml' }).settings.timeout).toBe(timeout ?? 'inherit');
+  });
+
   it.each([undefined, 0])('preserves YAML timeout through rename and serialization: %s', async (timeout) => {
     const { stringifyRequest } = require('@usebruno/filestore');
     const source = [
