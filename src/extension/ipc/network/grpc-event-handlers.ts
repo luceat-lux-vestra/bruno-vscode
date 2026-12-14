@@ -326,6 +326,14 @@ const registerGrpcEventHandlers = (): void => {
         if (!definition) {
           throw new Error(`Method ${method} not found, please refresh the methods`);
         }
+        // Both discovery loaders populate sibling definitions. Restore the
+        // shared client's previous cache behavior without replacing entries
+        // already published by another discovery or an explicit refresh.
+        for (const [path, discovered] of discovery.methods) {
+          if (!client.methods.has(path)) {
+            client.methods.set(path, discovered);
+          }
+        }
         client.methods.set(method, definition);
       }
 

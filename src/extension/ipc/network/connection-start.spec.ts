@@ -26,10 +26,16 @@ vi.mock('@usebruno/requests', () => ({
     startConnection = connect;
     cancel = vi.fn();
     async loadMethodsFromReflection() {
-      this.methods.set('/test', await discover('reflection'));
+      const definition = await discover('reflection');
+      this.methods.set('/test', definition);
+      this.methods.set('/sibling', definition);
+      this.methods.set('/cached', definition);
     }
     async loadMethodsFromProtoFile() {
-      this.methods.set('/test', await discover('proto'));
+      const definition = await discover('proto');
+      this.methods.set('/test', definition);
+      this.methods.set('/sibling', definition);
+      this.methods.set('/cached', definition);
     }
   }
 }));
@@ -125,7 +131,9 @@ it.each(['reflection', 'proto'])('does not dispatch a superseded streaming call 
   }
   await expect(old).resolves.toEqual({ success: false });
   expect(connect).toHaveBeenCalledOnce();
-  expect(connect.mock.instances[0]).toMatchObject({ methods: new Map([['/cached', {}], ['/test', { version: 'new' }]]) });
+  expect(connect.mock.instances[0]).toMatchObject({
+    methods: new Map([['/cached', {}], ['/test', { version: 'new' }], ['/sibling', { version: 'new' }]])
+  });
 });
 
 it('stops a cancelled unary call at the shared client send hook', async () => {
@@ -141,4 +149,23 @@ it('stops a cancelled unary call at the shared client send hook', async () => {
   const request = { uid: 'tab', request: { url: 'grpc://test', method: '/cached' } };
   await expect(start([{ request, collection: { uid: 'collection' } }])).resolves.toEqual({ success: false });
   expect(sent).not.toHaveBeenCalled();
+});
+
+it.each(['reflection', 'proto'])('reuses sibling methods after %s discovery without replacing existing definitions', async (mode) => {
+  const start = handlers.get('grpc:start-connection')!;
+  const params = (method: string) => ({
+    request: { uid: 'tab', request: {
+      url: 'grpc://test', method, protoPath: mode === 'proto' ? 'test.proto' : undefined
+    } },
+    collection: { uid: 'collection', pathname: '/collection' }
+  });
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  discover.mockResolvedValueOnce({ version: 'discovered' });
+  await expect(start([params('/test')])).resolves.toEqual({ success: true });
+  await expect(start([params('/sibling')])).resolves.toEqual({ success: true });
+  expect(discover).toHaveBeenCalledExactlyOnceWith(mode);
+  expect(connect).toHaveBeenCalledTimes(2);
+  expect(connect.mock.instances[1]).toMatchObject({
+    methods: new Map([['/cached', {}], ['/test', { version: 'discovered' }], ['/sibling', { version: 'discovered' }]])
+  });
 });
