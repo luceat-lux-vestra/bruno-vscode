@@ -327,7 +327,9 @@ describe('AWS credential_process', () => {
   }, 15000);
 });
 
-it.each([false, true])('uses the extension host for a profile STS request (web identity=%s)', async (webIdentity) => {
+it.each([
+  [false, undefined], [true, undefined], [false, 'EAI_AGAIN'], [true, 'ECONNREFUSED']
+] as const)('uses the extension host for a profile STS request (web identity=%s, transient error=%s)', async (webIdentity, transientError) => {
   const { NodeHttpHandler } = await import('@smithy/node-http-handler');
   const { Readable } = await import('node:stream');
   const directory = await mkdtemp(join(tmpdir(), 'bruno-aws-sts-'));
@@ -349,7 +351,11 @@ it.each([false, true])('uses the extension host for a profile STS request (web i
     vi.stubEnv('AWS_CONFIG_FILE', config);
     vi.stubEnv('AWS_SHARED_CREDENTIALS_FILE', join(directory, 'credentials'));
     vi.stubEnv('AWS_ENDPOINT_URL_STS', 'http://127.0.0.1:1');
-    vi.stubEnv('AWS_MAX_ATTEMPTS', '1');
+    vi.stubEnv('AWS_MAX_ATTEMPTS', transientError ? '2' : '1');
+    vi.stubEnv('AWS_RETRY_MODE', 'standard');
+    if (transientError) {
+      handle.mockRejectedValueOnce(Object.assign(new Error('private request details'), { code: transientError }));
+    }
     await writeFile(token, 'test-token');
     await writeFile(config, [
       '[profile target]', 'role_arn = arn:aws:iam::123456789012:role/test', 'region = us-east-1',
@@ -357,7 +363,7 @@ it.each([false, true])('uses the extension host for a profile STS request (web i
       '[profile source]', 'aws_access_key_id = source', 'aws_secret_access_key = test'
     ].join('\n'));
     const result = await resolveAwsV4Credentials({ awsv4config: { profileName: 'target' } });
-    expect(handle).toHaveBeenCalledOnce();
+    expect(handle).toHaveBeenCalledTimes(transientError ? 2 : 1);
     const [request, options] = handle.mock.calls[0];
     expect(request.body).toContain('Action=' + operation);
     if (!webIdentity) {
@@ -372,7 +378,7 @@ it.each([false, true])('uses the extension host for a profile STS request (web i
   }
 });
 
-it.each(['oversize', 'error', 'cancel'])('bounds profile HTTP work and sanitizes worker replies (%s)', async (mode) => {
+it.each(['oversize', 'error', 'unknown-code', 'EAI_AGAIN', 'ECONNREFUSED', 'cancel'])('bounds profile HTTP work and sanitizes worker replies (%s)', async (mode) => {
   const { NodeHttpHandler } = await import('@smithy/node-http-handler');
   const { Readable } = await import('node:stream');
   const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, send: vi.fn() });
@@ -382,7 +388,9 @@ it.each(['oversize', 'error', 'cancel'])('bounds profile HTTP work and sanitizes
       await new Promise<void>((resolve) => (abortSignal as AbortSignal).addEventListener('abort', () => resolve(), { once: true }));
     }
     if (mode !== 'oversize') {
-      throw new Error('private request details');
+      throw Object.assign(new Error('private request details'), {
+        code: mode === 'unknown-code' ? 'private code' : mode
+      });
     }
 
     return {
@@ -395,7 +403,10 @@ it.each(['oversize', 'error', 'cancel'])('bounds profile HTTP work and sanitizes
     child.emit('message', { kind: 'http', request: { protocol: 'https:' } });
     expect(handle).toHaveBeenCalledOnce();
     if (mode !== 'cancel') {
-      await vi.waitFor(() => expect(child.send).toHaveBeenNthCalledWith(2, { errorName: 'Error' }, expect.any(Function)));
+      const errorCode = mode === 'EAI_AGAIN' || mode === 'ECONNREFUSED' ? mode : undefined;
+      await vi.waitFor(() => expect(child.send).toHaveBeenNthCalledWith(2, {
+        errorName: 'Error', ...(errorCode && { errorCode })
+      }, expect.any(Function)));
     }
     child.emit('close', 1);
     await result;
