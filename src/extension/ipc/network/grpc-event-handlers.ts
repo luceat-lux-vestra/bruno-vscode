@@ -3,6 +3,7 @@
 import { GrpcClient } from '@usebruno/requests';
 import { cloneDeep, each, get } from 'lodash';
 import path from 'path';
+import { createHash } from 'node:crypto';
 import { registerHandler, sendToWebview } from '../handlers';
 import { interpolateVars } from './interpolate-vars';
 import { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth } from '../../utils/collection';
@@ -230,6 +231,41 @@ const registerGrpcEventHandlers = (): void => {
   const sendEvent = createSendEvent();
   grpcClient = new GrpcClient(sendEvent);
 
+  // The shared client indexes codecs only by RPC path. Keep discovery
+  // results by source, and install the selected codec immediately before
+  // dispatch (startConnection captures it before its first await).
+  const maxCachedSources = 32;
+  const sourceMethods = new Map<string, { generation: number; methods: Map<string, unknown> }>();
+  let discoveryGeneration = 0;
+  const protoSource = (filePath: string) => 'proto:' + path.resolve(filePath);
+  const reflectionSource = (request: PreparedGrpcRequest, collectionUid: string, tls: Record<string, unknown>) =>
+    'reflection:' + createHash('sha256').update(JSON.stringify([
+      collectionUid, request.url,
+      Object.entries(request.headers).sort(([left], [right]) => left.localeCompare(right)), tls
+    ])).digest('hex');
+  const cachedMethods = (source: string) => {
+    const entry = sourceMethods.get(source);
+    if (entry) {
+      sourceMethods.delete(source);
+      sourceMethods.set(source, entry);
+    }
+    return entry;
+  };
+  const publishMethods = (source: string, generation: number, discovered: Map<string, unknown>) => {
+    const current = cachedMethods(source);
+    if (current && current.generation > generation) {
+      return current.methods;
+    }
+    const methods = new Map(discovered);
+    sourceMethods.delete(source);
+    sourceMethods.set(source, { generation, methods });
+    while (sourceMethods.size > maxCachedSources) {
+      const oldest = sourceMethods.keys().next().value;
+      if (oldest !== undefined) sourceMethods.delete(oldest);
+    }
+    return methods;
+  };
+
   const pendingStarts = new Map<string, AbortController>();
   registerHandler('grpc:start-connection', async (args) => {
     const [params] = args as [{
@@ -309,10 +345,15 @@ const registerGrpcEventHandlers = (): void => {
       // In @usebruno/requests 0.23.0 startConnection refreshes missing methods
       // asynchronously and skips onBeforeMessageSend for client and bidi streams.
       // Discover in isolation so a late refresh cannot replace a live call or its codec.
-      if (!client.methods.has(method)) {
+      const protoPath = preparedRequest.protoPath
+        ? path.resolve(collection.pathname, preparedRequest.protoPath) : undefined;
+      const source = protoPath ? protoSource(protoPath) : reflectionSource(preparedRequest, collection.uid, tls);
+      let methods = cachedMethods(source)?.methods;
+      if (!methods?.has(method)) {
+        const generation = ++discoveryGeneration;
         const discovery = new GrpcClient(() => {});
-        if (preparedRequest.protoPath) {
-          await discovery.loadMethodsFromProtoFile(path.resolve(collection.pathname, preparedRequest.protoPath), []);
+        if (protoPath) {
+          await discovery.loadMethodsFromProtoFile(protoPath, []);
         } else {
           await discovery.loadMethodsFromReflection({
             request: preparedRequest,
@@ -322,20 +363,13 @@ const registerGrpcEventHandlers = (): void => {
           });
         }
         start.signal.throwIfAborted();
-        const definition = discovery.methods.get(method);
-        if (!definition) {
-          throw new Error(`Method ${method} not found, please refresh the methods`);
-        }
-        // Both discovery loaders populate sibling definitions. Restore the
-        // shared client's previous cache behavior without replacing entries
-        // already published by another discovery or an explicit refresh.
-        for (const [path, discovered] of discovery.methods) {
-          if (!client.methods.has(path)) {
-            client.methods.set(path, discovered);
-          }
-        }
-        client.methods.set(method, definition);
+        methods = publishMethods(source, generation, discovery.methods);
       }
+      const definition = methods.get(method);
+      if (!definition) {
+        throw new Error(`Method ${method} not found, please refresh the methods`);
+      }
+      client.methods.set(method, definition);
 
       await client.startConnection({
         request: preparedRequest,
@@ -488,17 +522,21 @@ const registerGrpcEventHandlers = (): void => {
         sendEvent(eventName, ...eventArgs);
       };
 
-      const methods = await grpcClient?.loadMethodsFromReflection({
+      const tls = { rootCertificate, privateKey, certificateChain, passphrase, pfx, verifyOptions };
+      const source = reflectionSource(preparedRequest, collection.uid, tls);
+      const generation = ++discoveryGeneration;
+      const discovery = new GrpcClient(reflectionSendEvent);
+      const methods = await discovery.loadMethodsFromReflection({
         request: preparedRequest as never,
         collectionUid: collection.uid,
-        rootCertificate,
-        privateKey,
-        certificateChain,
-        passphrase,
-        pfx,
-        verifyOptions,
+        ...tls,
         sendEvent: reflectionSendEvent
       });
+      const published = publishMethods(source, generation, discovery.methods);
+      // Maintain the legacy sample-message lookup for the explicit refresh.
+      for (const [method, definition] of published) {
+        grpcClient?.methods.set(method, definition);
+      }
 
       return { success: true, methods: safeParseJSON(safeStringifyJSON(methods)) };
     } catch (error) {
@@ -513,7 +551,14 @@ const registerGrpcEventHandlers = (): void => {
     const { filePath, includeDirs } = params;
 
     try {
-      const methods = await grpcClient?.loadMethodsFromProtoFile(filePath, includeDirs);
+      const source = protoSource(filePath);
+      const generation = ++discoveryGeneration;
+      const discovery = new GrpcClient(() => {});
+      const methods = await discovery.loadMethodsFromProtoFile(filePath, includeDirs);
+      const published = publishMethods(source, generation, discovery.methods);
+      for (const [method, definition] of published) {
+        grpcClient?.methods.set(method, definition);
+      }
       return { success: true, methods: safeParseJSON(safeStringifyJSON(methods)) };
     } catch (error) {
       console.error('Error loading gRPC methods from proto file:', error);

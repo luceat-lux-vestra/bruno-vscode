@@ -2,9 +2,9 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { registerWsEventHandlers } from './ws-event-handlers';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
 
-const { handlers, read, connect, queue, status, discover } = vi.hoisted(() => ({
+const { handlers, read, connect, queue, status, discover, selected } = vi.hoisted(() => ({
   handlers: new Map<string, (args: unknown[]) => Promise<unknown>>(),
-  discover: vi.fn(), read: vi.fn(), connect: vi.fn(), queue: vi.fn(), status: vi.fn()
+  discover: vi.fn(), read: vi.fn(), connect: vi.fn(), queue: vi.fn(), status: vi.fn(), selected: vi.fn()
 }));
 
 vi.mock('../handlers', () => ({ registerHandler: handlers.set.bind(handlers), sendToWebview: vi.fn() }));
@@ -22,26 +22,32 @@ vi.mock('@usebruno/requests', () => ({
     close = vi.fn();
   },
   GrpcClient: class {
-    methods = new Map([['/cached', {}]]);
-    startConnection = connect;
+    methods = new Map<string, unknown>();
+    startConnection(params: { request: { method: string } }) {
+      selected(this.methods.get(params.request.method));
+      return connect.call(this, params);
+    }
     cancel = vi.fn();
     async loadMethodsFromReflection() {
       const definition = await discover('reflection');
       this.methods.set('/test', definition);
       this.methods.set('/sibling', definition);
       this.methods.set('/cached', definition);
+      return [...this.methods.values()];
     }
     async loadMethodsFromProtoFile() {
       const definition = await discover('proto');
       this.methods.set('/test', definition);
       this.methods.set('/sibling', definition);
       this.methods.set('/cached', definition);
+      return [...this.methods.values()];
     }
   }
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  discover.mockReset().mockResolvedValue({ version: 'default' });
   registerWsEventHandlers();
   registerGrpcEventHandlers();
 });
@@ -131,9 +137,7 @@ it.each(['reflection', 'proto'])('does not dispatch a superseded streaming call 
   }
   await expect(old).resolves.toEqual({ success: false });
   expect(connect).toHaveBeenCalledOnce();
-  expect(connect.mock.instances[0]).toMatchObject({
-    methods: new Map([['/cached', {}], ['/test', { version: 'new' }], ['/sibling', { version: 'new' }]])
-  });
+  expect(selected).toHaveBeenCalledExactlyOnceWith({ version: 'new' });
 });
 
 it('stops a cancelled unary call at the shared client send hook', async () => {
@@ -151,21 +155,49 @@ it('stops a cancelled unary call at the shared client send hook', async () => {
   expect(sent).not.toHaveBeenCalled();
 });
 
-it.each(['reflection', 'proto'])('reuses sibling methods after %s discovery without replacing existing definitions', async (mode) => {
+it.each(['reflection', 'proto'])('reuses siblings only from the same %s source', async (mode) => {
   const start = handlers.get('grpc:start-connection')!;
-  const params = (method: string) => ({
+  const params = (method: string, source: string) => ({
     request: { uid: 'tab', request: {
-      url: 'grpc://test', method, protoPath: mode === 'proto' ? 'test.proto' : undefined
+      url: mode === 'reflection' ? 'grpc://' + source : 'grpc://test',
+      method, protoPath: mode === 'proto' ? source + '.proto' : undefined
     } },
     collection: { uid: 'collection', pathname: '/collection' }
   });
   read.mockResolvedValue({ httpsAgentRequestFields: {} });
-  discover.mockResolvedValueOnce({ version: 'discovered' });
-  await expect(start([params('/test')])).resolves.toEqual({ success: true });
-  await expect(start([params('/sibling')])).resolves.toEqual({ success: true });
-  expect(discover).toHaveBeenCalledExactlyOnceWith(mode);
-  expect(connect).toHaveBeenCalledTimes(2);
-  expect(connect.mock.instances[1]).toMatchObject({
-    methods: new Map([['/cached', {}], ['/test', { version: 'discovered' }], ['/sibling', { version: 'discovered' }]])
-  });
+  discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  for (const [method, source] of [
+    ['/test', 'first'], ['/sibling', 'first'], ['/sibling', 'second'], ['/test', 'second'], ['/test', 'first']
+  ]) {
+    await expect(start([params(method, source)])).resolves.toEqual({ success: true });
+  }
+  expect(discover).toHaveBeenCalledTimes(2);
+  expect(selected.mock.calls.map(([definition]) => definition.version))
+    .toEqual(['first', 'first', 'second', 'second', 'first']);
+});
+
+it.each(['reflection', 'proto'])('preserves newer explicit %s refresh while startup discovery is pending', async (mode) => {
+  const start = handlers.get('grpc:start-connection')!;
+  const refresh = handlers.get(mode === 'proto' ? 'grpc:load-methods-proto' : 'grpc:load-methods-reflection')!;
+  const params = {
+    request: { uid: 'tab', request: {
+      url: 'grpc://test', method: '/test', protoPath: mode === 'proto' ? 'test.proto' : undefined
+    } },
+    collection: { uid: 'collection', pathname: '/collection' }
+  };
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  let finish!: () => void;
+  discover.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ version: 'old' }); }))
+    .mockResolvedValueOnce({ version: 'new' });
+  const pending = start([params]);
+  await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
+  try {
+    await expect(refresh([mode === 'proto' ? { filePath: '/collection/test.proto' } : params]))
+      .resolves.toMatchObject({ success: true });
+  } finally {
+    finish();
+  }
+  await expect(pending).resolves.toEqual({ success: true });
+  expect(selected).toHaveBeenCalledExactlyOnceWith({ version: 'new' });
+  expect(discover).toHaveBeenCalledTimes(2);
 });
