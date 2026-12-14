@@ -40,6 +40,47 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Temporary fork-only inspection of the installed public package.
+      - name: Inspect pinned gRPC reflection implementation
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const root = path.resolve('node_modules/@usebruno/requests');
+          const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+          console.log('requests version:', pkg.version, 'gitHead:', pkg.gitHead || '(unavailable)');
+          if (pkg.version !== '0.23.0') throw new Error('Unexpected requests version');
+          const candidates = [];
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const file = path.join(dir, entry.name);
+              if (entry.isDirectory() && entry.name !== 'node_modules') walk(file);
+              else if (entry.isFile() && /\.(?:[cm]?js|ts)$/.test(entry.name)) candidates.push(file);
+            }
+          }
+          walk(root);
+          let found = 0;
+          for (const file of candidates) {
+            const source = fs.readFileSync(file, 'utf8');
+            if (!source.includes('loadMethodsFromReflection') || !source.includes('listServices')) continue;
+            const lines = source.split('\n');
+            const anchors = /(?:async\s+loadMethodsFromReflection|async\s+loadMethodsFromProtoFile|#getReflectionClient|#closeReflectionClient|new\s+\w*ReflectionClient|\.listServices\(|\.listMethods\()/;
+            const include = new Set();
+            for (let i = 0; i < lines.length; i++) {
+              if (anchors.test(lines[i])) for (let j = Math.max(0, i - 12); j < Math.min(lines.length, i + 85); j++) include.add(j);
+            }
+            console.log('Public package file:', path.relative(root, file));
+            for (const i of [...include].sort((a, b) => a - b).slice(0, 400)) console.log((i + 1) + ': ' + lines[i].slice(0, 1500));
+            if (++found >= 3) break;
+          }
+          if (!found) {
+            const { GrpcClient } = require('@usebruno/requests');
+            console.log('Reflection method:', String(GrpcClient.prototype.loadMethodsFromReflection).slice(0, 16000));
+            console.log('Proto method:', String(GrpcClient.prototype.loadMethodsFromProtoFile).slice(0, 8000));
+            console.log('Public prototype:', Object.getOwnPropertyNames(GrpcClient.prototype));
+          }
+          NODE
+
       - name: Typecheck
         run: npm run typecheck
 
