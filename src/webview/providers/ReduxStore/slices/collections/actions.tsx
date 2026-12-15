@@ -1795,7 +1795,7 @@ export const newWsRequest = (params: NewWsRequestParams): ThunkAction<Promise<vo
   });
 };
 
-export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: string, url: string): ThunkAction<Promise<void>> => async (dispatch, getState) => {
+export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: string, url: string, refresh = true): ThunkAction<Promise<void>> => async (dispatch, getState) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
   const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
@@ -1805,7 +1805,9 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
       return reject(new Error('Collection not found'));
     }
 
-    const itemCopy = safeCloneItem(item);
+    const currentItem = findItemInCollection(collection, item.uid);
+    if (!currentItem) return reject(new Error('Request not found'));
+    const itemCopy = safeCloneItem(currentItem);
     const requestItem = itemCopy.draft ? itemCopy.draft : itemCopy;
     requestItem.request.url = url;
     const collectionCopy = safeCloneCollection(collection);
@@ -1835,7 +1837,8 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
         request: requestItem,
         collection: collectionCopy,
         environment,
-        runtimeVariables
+        runtimeVariables,
+        refresh
       })
       .then(resolve)
       .catch(reject);
@@ -1877,11 +1880,13 @@ export const generateGrpcSampleForRequest = (
     collection: collectionCopy, environment
   }) as { success: boolean; message?: string; error?: string };
   if (!result.success) return result;
-  const latest = findCollectionByUid(getState().collections.collections, collectionUid);
+  const latestState = getState();
+  const latest = findCollectionByUid(latestState.collections.collections, collectionUid);
   const latestItem = latest && findItemInCollection(latest, item.uid);
   const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
   // Discard delayed results rather than overwriting edits or a changed schema.
-  if (latestRequest !== initialRequest) {
+  if (latestRequest !== initialRequest || latest !== collection ||
+    latestState.globalEnvironments !== state.globalEnvironments) {
     return { success: false, error: 'Request changed during sample generation; retry' };
   }
   const updated = [...messages];

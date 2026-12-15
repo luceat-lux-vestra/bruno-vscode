@@ -4,6 +4,7 @@ import { GrpcClient } from '@usebruno/requests';
 import { cloneDeep, each, get } from 'lodash';
 import path from 'path';
 import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
 import { registerHandler, sendToWebview } from '../handlers';
 import { interpolateVars } from './interpolate-vars';
 import { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth } from '../../utils/collection';
@@ -251,9 +252,18 @@ const registerGrpcEventHandlers = (): void => {
     (collection.brunoConfig?.protobuf?.importPaths ?? [])
       .filter((entry) => entry.enabled)
       .map((entry) => resolveProtoPath(entry.path, collection.pathname));
-  const protoSource = (filePath: string, includeDirs: string[]) =>
-    'proto:' + JSON.stringify([filePath, includeDirs]);
-  const reflectionSource = (request: PreparedGrpcRequest, collectionUid: string, tls: Record<string, unknown>) =>
+  const pathIdentity = async (pathname: string) => {
+    try {
+      return [pathname, await realpath(pathname)];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // Missing paths are still passed to the loader, which reports the error.
+      return [pathname, null];
+    }
+  };
+  const protoSource = async (filePath: string, includeDirs: string[]) =>
+    'proto:' + JSON.stringify(await Promise.all([filePath, ...includeDirs].map(pathIdentity)));
+  const reflectionSource = (request: Pick<PreparedGrpcRequest, 'url' | 'headers'>, collectionUid: string, tls: Record<string, unknown>) =>
     'reflection:' + createHash('sha256').update(JSON.stringify([
       collectionUid, request.url,
       Object.entries(request.headers).sort(([left], [right]) => left.localeCompare(right)), tls
@@ -305,7 +315,7 @@ const registerGrpcEventHandlers = (): void => {
     const protoPath = request.protoPath
       ? resolveProtoPath(request.protoPath, collection.pathname) : undefined;
     const includeDirs = protoPath ? protoImportDirs(collection) : [];
-    const source = protoPath ? protoSource(protoPath, includeDirs) : reflectionSource(request, collection.uid, tls);
+    const source = protoPath ? await protoSource(protoPath, includeDirs) : reflectionSource(request, collection.uid, tls);
     let methods = cachedMethods(source)?.methods;
     if (!methods?.has(method)) {
       const discovery = new GrpcClient(() => {});
@@ -504,6 +514,7 @@ const registerGrpcEventHandlers = (): void => {
       collection: Collection;
       environment: Environment | null;
       runtimeVariables: Record<string, string>;
+      refresh?: boolean;
     }];
 
     const { request, collection, environment } = params;
@@ -564,7 +575,7 @@ const registerGrpcEventHandlers = (): void => {
       const tls = { rootCertificate, privateKey, certificateChain, passphrase, pfx, verifyOptions };
       const source = reflectionSource(preparedRequest, collection.uid, tls);
       const discovery = new GrpcClient(reflectionSendEvent);
-      const entry = await discoverSource(source, discovery, () => discovery.loadMethodsFromReflection({
+      const entry = (params.refresh === false && cachedMethods(source)) || await discoverSource(source, discovery, () => discovery.loadMethodsFromReflection({
         request: preparedRequest as never,
         collectionUid: collection.uid,
         ...tls,
@@ -578,16 +589,16 @@ const registerGrpcEventHandlers = (): void => {
   });
 
   registerHandler('grpc:load-methods-proto', async (args) => {
-    const [params] = args as [{ filePath: string; includeDirs?: string[]; basePath?: string }];
+    const [params] = args as [{ filePath: string; includeDirs?: string[]; basePath?: string; refresh?: boolean }];
 
-    const { filePath, includeDirs, basePath = process.cwd() } = params;
+    const { filePath, includeDirs, basePath = process.cwd(), refresh = true } = params;
 
     try {
       const absolutePath = resolveProtoPath(filePath, basePath);
       const imports = (includeDirs ?? []).map((directory) => resolveProtoPath(directory, basePath));
-      const source = protoSource(absolutePath, imports);
+      const source = await protoSource(absolutePath, imports);
       const discovery = new GrpcClient(() => {});
-      const entry = await discoverSource(source, discovery, () => discovery.loadMethodsFromProtoFile(absolutePath, imports));
+      const entry = (!refresh && cachedMethods(source)) || await discoverSource(source, discovery, () => discovery.loadMethodsFromProtoFile(absolutePath, imports));
       return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
     } catch (error) {
       console.error('Error loading gRPC methods from proto file:', error);

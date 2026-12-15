@@ -344,3 +344,36 @@ it.skipIf(process.platform === 'win32')('keeps a chained proto symlink local', a
     await rm(pathname, { recursive: true, force: true });
   }
 });
+
+it.skipIf(process.platform === 'win32')('reloads the selected proto when a symlink is retargeted', async () => {
+  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-target-'));
+  try {
+    const selectedPath = path.join(pathname, 'selected.proto');
+    await writeFile(path.join(pathname, 'first.proto'), 'syntax = "proto3";');
+    await writeFile(path.join(pathname, 'second.proto'), 'syntax = "proto3";');
+    await symlink('first.proto', selectedPath);
+    const sample = handlers.get('grpc:generate-sample-message')!;
+    const params = { request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: 'selected.proto' } },
+      collection: { uid: 'collection', pathname }, methodPath: '/test' };
+    discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+    await expect(sample([params])).resolves.toEqual({ success: true, message: JSON.stringify({ version: 'first' }, null, 2) });
+    await rm(selectedPath);
+    await symlink('second.proto', selectedPath);
+    await expect(sample([params])).resolves.toEqual({ success: true, message: JSON.stringify({ version: 'second' }, null, 2) });
+    expect(discover).toHaveBeenCalledTimes(2);
+  } finally {
+    await rm(pathname, { recursive: true, force: true });
+  }
+});
+
+it('uses the host proto picker cache only for the same ordered imports', async () => {
+  const refresh = handlers.get('grpc:load-methods-proto')!;
+  const basePath = path.resolve('collection');
+  const params = { filePath: 'service.proto', basePath, includeDirs: ['one', 'two'], refresh: false };
+  discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' }).mockResolvedValueOnce({ version: 'refresh' });
+  const first = await refresh([params]);
+  await expect(refresh([params])).resolves.toEqual(first);
+  await expect(refresh([{ ...params, includeDirs: ['two', 'one'] }])).resolves.toMatchObject({ success: true, methods: [{ version: 'second' }, { version: 'second' }, { version: 'second' }] });
+  await expect(refresh([{ ...params, refresh: true }])).resolves.toMatchObject({ success: true, methods: [{ version: 'refresh' }, { version: 'refresh' }, { version: 'refresh' }] });
+  expect(discover).toHaveBeenCalledTimes(3);
+});

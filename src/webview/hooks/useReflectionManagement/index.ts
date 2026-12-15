@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { loadGrpcMethodsFromReflection } from 'providers/ReduxStore/slices/collections/actions';
-import useLocalStorage from 'hooks/useLocalStorage/index';
 import { useAppDispatch } from 'providers/ReduxStore/hooks';
 import type { AppItem, UID } from '@bruno-types';
 
@@ -33,7 +32,8 @@ interface UseReflectionManagementReturn {
 export default function useReflectionManagement(item: AppItem, collectionUid: UID): UseReflectionManagementReturn {
   const dispatch = useAppDispatch();
 
-  const [reflectionCache, setReflectionCache] = useLocalStorage<ReflectionCache>('bruno.grpc.reflectionCache', {});
+  // The host is the authority for source identity; never reuse URL-only localStorage entries.
+  const [reflectionCache, setReflectionCache] = useState<ReflectionCache>({});
   const [isLoadingMethods, setIsLoadingMethods] = useState(false);
 
   const loadMethodsFromReflection = async (url: string, isManualRefresh = false): Promise<LoadMethodsResult> => {
@@ -41,14 +41,9 @@ export default function useReflectionManagement(item: AppItem, collectionUid: UI
       return { methods: [], error: new Error('No URL provided') };
     }
 
-    const cachedMethods = reflectionCache[url];
-    if (!isManualRefresh && cachedMethods && !isLoadingMethods) {
-      return { methods: cachedMethods, error: null as Error | null };
-    }
-
     setIsLoadingMethods(true);
     try {
-      const result = await dispatch(loadGrpcMethodsFromReflection(item, collectionUid, url)) as unknown as { methods?: GrpcMethod[]; error?: Error | null };
+      const result = await dispatch(loadGrpcMethodsFromReflection(item, collectionUid, url, isManualRefresh)) as unknown as { methods?: GrpcMethod[]; error?: Error | null };
       const methods = result?.methods || [];
       const error = result?.error || null;
 
