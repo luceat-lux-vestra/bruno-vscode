@@ -56,6 +56,11 @@ const GrpcQueryUrl = ({
 
   const [grpcMethods, setGrpcMethods] = useState([]);
   const [isLoadingMethods, setIsLoadingMethods] = useState(false);
+  const reflectionSnapshot = useRef<{ sourceId: string; methods: any[] } | null>(null);
+  const connectionActiveRef = useRef(isConnectionActive);
+  useLayoutEffect(() => {
+    connectionActiveRef.current = isConnectionActive;
+  }, [isConnectionActive]);
   const selectedGrpcMethod = method ? { path: method, type } : null;
   // Read the latest committed request rather than a discovery's captured selection.
   const selectedMethodRef = useRef(selectedGrpcMethod);
@@ -148,6 +153,7 @@ const GrpcQueryUrl = ({
       // Invalidate the old endpoint immediately, not after the debounce.
       const generation = ++methodLoadGeneration.current;
       setIsLoadingMethods(false);
+      reflectionSnapshot.current = null;
       setGrpcMethods([]);
       debouncedReflection.cancel();
       if (finalUrl) {
@@ -159,7 +165,8 @@ const GrpcQueryUrl = ({
 
   const reconcileSelection = (methods: Array<{ path?: unknown; type?: unknown }>) => {
     const selected = selectedMethodRef.current;
-    if (!selected || !methods.length) {
+    // Preserve the active stream's selected type and controls until it ends.
+    if (connectionActiveRef.current || !selected || !methods.length) {
       return;
     }
     const current = methods.find((descriptor) => descriptor.path === selected.path);
@@ -170,8 +177,18 @@ const GrpcQueryUrl = ({
     }
   };
 
+  useEffect(() => {
+    if (!isConnectionActive) {
+      reconcileSelection(grpcMethods);
+    }
+  }, [isConnectionActive]);
+
   const handleReflection = async (url: any, isManualRefresh = false) => {
     const generation = ++methodLoadGeneration.current;
+    const previous = isManualRefresh ? reflectionSnapshot.current : null;
+    if (!isManualRefresh) {
+      reflectionSnapshot.current = null;
+    }
     setGrpcMethods([]);
     const endpoint = url?.trim();
     reflectionUrlRef.current = endpoint ?? '';
@@ -180,21 +197,24 @@ const GrpcQueryUrl = ({
       return;
     }
     setIsLoadingMethods(true);
-    const { methods, error } = await reflectionManagement.loadMethodsFromReflection(endpoint, isManualRefresh);
+    const { methods, error, sourceId } = await reflectionManagement.loadMethodsFromReflection(endpoint, isManualRefresh);
     if (generation !== methodLoadGeneration.current) {
       return;
     }
     setIsLoadingMethods(false);
 
     if (error) {
-      toast.error(`Failed to load gRPC methods: ${(error as Error).message || 'Unknown error'}`);
-      // The host returns fallback methods only for the matching resolved source.
-      setGrpcMethods(methods);
-      reconcileSelection(methods);
+      toast.error(`Failed to load gRPC methods: ${typeof error === 'string' ? error : (error as Error).message || 'Unknown error'}`);
+      // After eviction, retain the previous list only if the host confirms its resolved identity.
+      const fallback = methods.length ? methods : sourceId && previous?.sourceId === sourceId ? previous.methods : [];
+      reflectionSnapshot.current = sourceId && fallback.length ? { sourceId, methods: fallback } : null;
+      setGrpcMethods(fallback);
+      reconcileSelection(fallback);
 
       return;
     }
 
+    reflectionSnapshot.current = sourceId ? { sourceId, methods } : null;
     setGrpcMethods(methods);
     setProtoFilePath('');
     setIsReflectionMode(true);
@@ -208,6 +228,7 @@ const GrpcQueryUrl = ({
 
   const handleProtoFileLoad = async (filePath: string) => {
     const generation = ++methodLoadGeneration.current;
+    reflectionSnapshot.current = null;
     // Selection is authoritative immediately, even while discovery is pending.
     selectedProtoPathRef.current = filePath;
     loadedProtoImportContext.current = protoImportContext;
@@ -300,6 +321,7 @@ const GrpcQueryUrl = ({
     ++methodLoadGeneration.current;
     debouncedReflection.cancel();
     explicitProtoModeRef.current = isReflectionMode;
+    reflectionSnapshot.current = null;
     setIsLoadingMethods(false);
     setIsReflectionMode(!isReflectionMode);
     if (!isReflectionMode) {

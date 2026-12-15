@@ -3,7 +3,7 @@
 import { GrpcClient } from '@usebruno/requests';
 import { cloneDeep, each, get } from 'lodash';
 import path from 'path';
-import { createHash } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { registerHandler, sendToWebview } from '../handlers';
 import { interpolateVars } from './interpolate-vars';
 import { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth } from '../../utils/collection';
@@ -237,6 +237,8 @@ const registerGrpcEventHandlers = (): void => {
   // reflection is cached across operations: the local loader does not expose
   // an atomic identity for the complete transitive proto import graph.
   const maxCachedSources = 32;
+  // Opaque per-host identity: do not expose a guessable hash of authentication metadata.
+  const reflectionSourceSecret = randomBytes(32);
   type SourceEntry = { generation: number; methods: Map<string, unknown>; descriptors: unknown };
   const sourceMethods = new Map<string, SourceEntry>();
   // Only retain ordering watermarks while there is outstanding work for
@@ -268,7 +270,7 @@ const registerGrpcEventHandlers = (): void => {
   const protoSource = (filePath: string, includeDirs: string[]) =>
     'proto:' + JSON.stringify([filePath, ...includeDirs]);
   const reflectionSource = (request: Pick<PreparedGrpcRequest, 'url' | 'headers'>, collectionUid: string, tls: Record<string, unknown>) =>
-    'reflection:' + createHash('sha256').update(JSON.stringify([
+    'reflection:' + createHmac('sha256', reflectionSourceSecret).update(JSON.stringify([
       collectionUid, request.url,
       // Stable sorting groups equivalent header names without reordering collisions.
       Object.entries(request.headers).sort(([left], [right]) => {
@@ -296,7 +298,28 @@ const registerGrpcEventHandlers = (): void => {
     pending.count++;
     pendingDiscoveries.set(source, pending);
     try {
-      const descriptors = await load();
+      signal?.throwIfAborted();
+      const operation = load();
+      // Settle the caller on cancellation without publishing a late result.
+      // The shared package does not expose cancellation of the underlying reflection RPC.
+      let onAbort: (() => void) | undefined;
+      let descriptors: unknown;
+      try {
+        descriptors = signal ? await Promise.race([
+          operation,
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener('abort', onAbort, { once: true });
+            if (signal.aborted) {
+              onAbort();
+            }
+          })
+        ]) : await operation;
+      } finally {
+        if (onAbort) {
+          signal?.removeEventListener('abort', onAbort);
+        }
+      }
       signal?.throwIfAborted();
       if (pending.published > generation) {
         const current = transient ? pending.latest : cachedMethods(source);
@@ -606,7 +629,7 @@ const registerGrpcEventHandlers = (): void => {
           sendEvent: reflectionSendEvent
         }));
 
-        return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
+        return { success: true, sourceId: source, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
       } catch (error) {
         // Only the host can identify a matching resolved URL, headers and TLS.
         // Never restore descriptors based on a raw renderer URL alone.
@@ -614,6 +637,7 @@ const registerGrpcEventHandlers = (): void => {
 
         return {
           success: false,
+          sourceId: source,
           error: (error as Error).message,
           ...(cached ? { methods: safeParseJSON(safeStringifyJSON(cached.descriptors)) } : {})
         };

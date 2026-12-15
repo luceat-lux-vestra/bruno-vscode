@@ -199,15 +199,47 @@ it('returns cached methods on failed reflection refresh only for the exact resol
   });
   read.mockResolvedValue({ httpsAgentRequestFields: {} });
   discover.mockResolvedValueOnce({ version: 'previous' });
-  await expect(refresh([params('grpc://test', 'first')])).resolves.toMatchObject({ success: true });
+  const original = await refresh([params('grpc://test', 'first')]) as { sourceId: string };
+  expect(original).toMatchObject({ success: true, sourceId: expect.any(String) });
   discover.mockRejectedValue(new Error('offline'));
   await expect(refresh([params('grpc://test', 'first')])).resolves.toMatchObject({
-    success: false, error: 'offline', methods: [{ version: 'previous' }, { version: 'previous' }, { version: 'previous' }]
+    success: false, sourceId: original.sourceId, error: 'offline', methods: [{ version: 'previous' }, { version: 'previous' }, { version: 'previous' }]
   });
-  await expect(refresh([params('grpc://other', 'first')])).resolves.toEqual({ success: false, error: 'offline' });
-  await expect(refresh([params('grpc://test', 'second')])).resolves.toEqual({ success: false, error: 'offline' });
+  await expect(refresh([params('grpc://other', 'first')])).resolves.toEqual({
+    success: false, error: 'offline', sourceId: expect.not.stringMatching(original.sourceId)
+  });
+  await expect(refresh([params('grpc://test', 'second')])).resolves.toEqual({
+    success: false, error: 'offline', sourceId: expect.not.stringMatching(original.sourceId)
+  });
   read.mockResolvedValue({ httpsAgentRequestFields: { rejectUnauthorized: false } });
-  await expect(refresh([params('grpc://test', 'first')])).resolves.toEqual({ success: false, error: 'offline' });
+  await expect(refresh([params('grpc://test', 'first')])).resolves.toEqual({
+    success: false, error: 'offline', sourceId: expect.not.stringMatching(original.sourceId)
+  });
+});
+
+it('settles a cancelled Send while reflection discovery is still pending and never publishes its late result', async () => {
+  const start = handlers.get('grpc:start-connection')!;
+  const cancel = handlers.get('grpc:cancel-request')!;
+  const refresh = handlers.get('grpc:load-methods-reflection')!;
+  const params = { request: { uid: 'tab', request: { url: 'grpc://test', method: '/test' } },
+    collection: { uid: 'collection' } };
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  let finish!: (value: unknown) => void;
+  discover.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const pending = start([params]);
+  await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
+  try {
+    await cancel([{ requestId: 'tab' }]);
+    await expect(pending).resolves.toEqual({ success: false });
+    expect(connect).not.toHaveBeenCalled();
+  } finally {
+    finish({ version: 'obsolete' });
+  }
+  discover.mockResolvedValueOnce({ version: 'current' });
+  await expect(refresh([{ ...params, refresh: false }])).resolves.toMatchObject({
+    success: true, methods: [{ version: 'current' }, { version: 'current', sibling: true }, { version: 'current' }]
+  });
+  expect(discover).toHaveBeenCalledTimes(2);
 });
 
 it('preserves the order of case-insensitive reflection header collisions', async () => {

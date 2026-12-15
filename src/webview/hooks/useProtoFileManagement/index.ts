@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from 'react';
+import { useMemo } from 'react';
 import { browseFiles, updateBrunoConfig } from 'providers/ReduxStore/slices/collections/actions';
 import { updateCollectionProtobuf } from 'providers/ReduxStore/slices/collections';
 import { getRelativePath, getAbsoluteFilePath } from 'utils/common/path';
@@ -59,7 +59,6 @@ interface LoadMethodsResult {
 interface UseProtoFileManagementReturn {
   protoFiles: ProtoFileWithExistence[];
   importPaths: ImportPathWithExistence[];
-  isLoadingMethods: boolean;
   loadMethodsFromProtoFile: (filePath: string) => Promise<LoadMethodsResult>;
   addProtoFileToCollection: (filePath: string) => Promise<OperationResult>;
   addImportPathToCollection: (directoryPath: string) => Promise<OperationResult>;
@@ -80,9 +79,6 @@ interface UseProtoFileManagementReturn {
  */
 export default function useProtoFileManagement(collection: AppCollection): UseProtoFileManagementReturn {
   const dispatch = useAppDispatch();
-
-  const [isLoadingMethods, setIsLoadingMethods] = useState(false);
-  const loadGeneration = useRef(0);
 
   // Get protobuf config from draft if exists, otherwise from brunoConfig
   const protobufConfig: ProtobufConfig = collection?.draft?.brunoConfig
@@ -112,8 +108,6 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
 
     const absolutePath = getAbsoluteFilePath(collection.pathname, filePath);
 
-    const generation = ++loadGeneration.current;
-    setIsLoadingMethods(true);
     try {
       const result = await loadGrpcMethodsFromProtoFile(absolutePath, collection) as { methods?: GrpcMethod[]; error?: Error | null };
       const methods = result.methods || [];
@@ -128,10 +122,6 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
     } catch (err) {
       console.error('Error loading gRPC methods:', err);
       return { methods: [], error: err };
-    } finally {
-      if (generation === loadGeneration.current) {
-        setIsLoadingMethods(false);
-      }
     }
   };
 
@@ -453,7 +443,6 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
   return {
     protoFiles: protoFilesWithExistence,
     importPaths: importPathsWithExistence,
-    isLoadingMethods,
     loadMethodsFromProtoFile,
     addProtoFileToCollection,
     addImportPathToCollection,
