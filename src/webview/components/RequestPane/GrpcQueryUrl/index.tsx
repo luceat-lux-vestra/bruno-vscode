@@ -60,7 +60,7 @@ const GrpcQueryUrl = ({
     type: type
   });
   const [isReflectionMode, setIsReflectionMode] = useState(false);
-  const [protoFilePath, setProtoFilePath] = useState(item?.request?.protoPath || '');
+  const [protoFilePath, setProtoFilePath] = useState(item?.draft?.request?.protoPath ?? item?.request?.protoPath ?? '');
   const [showGrpcurlModal, setShowGrpcurlModal] = useState(false);
   const [grpcurlCommand, setGrpcurlCommand] = useState('');
   const [showProtoDropdown, setShowProtoDropdown] = useState(false);
@@ -68,6 +68,7 @@ const GrpcQueryUrl = ({
   const methodDropdownRef = useRef(null);
   const protoDropdownRef = useRef(null);
   const haveFetchedMethodsRef = useRef(false);
+  const methodLoadGeneration = useRef(0);
 
   const protoFileManagement = useProtoFileManagement(collection);
   const reflectionManagement = useReflectionManagement(item, collection.uid);
@@ -134,7 +135,10 @@ const GrpcQueryUrl = ({
   };
 
   const handleReflection = async (url: any, isManualRefresh = false) => {
+    const generation = ++methodLoadGeneration.current;
+    setGrpcMethods([]);
     const { methods, error } = await reflectionManagement.loadMethodsFromReflection(url, isManualRefresh);
+    if (generation !== methodLoadGeneration.current) return;
 
     if (error) {
       toast.error(`Failed to load gRPC methods: ${(error as Error).message || 'Unknown error'}`);
@@ -144,16 +148,6 @@ const GrpcQueryUrl = ({
     setGrpcMethods(methods);
     setProtoFilePath('');
     setIsReflectionMode(true);
-
-    // Only update protoPath if it was previously set (to avoid creating unnecessary draft state)
-    const currentProtoPath = getPropertyFromDraftOrRequest(item, 'request.protoPath', '');
-    if (currentProtoPath) {
-      dispatch(updateRequestProtoPath({
-        protoPath: '',
-        itemUid: item.uid,
-        collectionUid: collection.uid
-      }));
-    }
 
     if (methods && methods.length > 0) {
       toast.success(`Loaded ${methods.length} gRPC methods from reflection`);
@@ -177,7 +171,10 @@ const GrpcQueryUrl = ({
   };
 
   const handleProtoFileLoad = async (filePath: any, isManualRefresh = false) => {
+    const generation = ++methodLoadGeneration.current;
+    setGrpcMethods([]);
     const { methods, error } = await protoFileManagement.loadMethodsFromProtoFile(filePath, isManualRefresh);
+    if (generation !== methodLoadGeneration.current) return;
 
     if (error) {
       console.error('Failed to load gRPC methods:', error);
@@ -274,6 +271,7 @@ const GrpcQueryUrl = ({
   const handleReflectionModeToggle = (e: React.MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
+    ++methodLoadGeneration.current;
     setIsReflectionMode(!isReflectionMode);
     if (!isReflectionMode) {
       setProtoFilePath('');
@@ -308,6 +306,7 @@ const GrpcQueryUrl = ({
     if (!url) return;
     setIsReflectionMode(true);
     handleReflection(url);
+    return () => { ++methodLoadGeneration.current; };
   }, []);
 
   return (
