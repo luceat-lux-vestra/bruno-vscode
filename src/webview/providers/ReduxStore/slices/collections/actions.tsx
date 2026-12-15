@@ -1848,12 +1848,14 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
 const grpcSampleSourceInputs = (collection: AppCollection, item: AppItem, state: RootState, local: boolean) => {
   if (local) {
     const imports = get(collection, 'brunoConfig.protobuf.importPaths', []) as Array<{ path: string; enabled?: boolean }>;
+
     return {
       pathname: collection.pathname,
-      imports: imports.filter(entry => entry.enabled).map(entry => entry.path)
+      imports: imports.filter(entry => entry.enabled && entry.path.trim()).map(entry => entry.path)
     };
   }
   const globalState = state.globalEnvironments;
+
   return {
     pathname: collection.pathname,
     root: get(collection, 'draft.root') ?? collection.root,

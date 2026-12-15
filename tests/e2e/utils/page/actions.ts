@@ -995,15 +995,18 @@ export async function closeRequestEditorDiscardingChanges(page: Page, title: str
   const workbench = buildCommonLocators(page).workbench;
   const tab = workbench.editorTab(title);
   const discard = workbench.dialogButton("Don't Save");
-  await expect(tab).toHaveCount(1);
+  await tab.waitFor({ state: 'visible' });
   await tab.hover();
   await workbench.editorTabClose(title).click();
-  // Wait for the named tab to disappear or for its dirty-editor dialog.
-  await expect.poll(async () => (await tab.count()) === 0 || await discard.isVisible()).toBe(true);
+  // Wait for either completion path; assertions belong to the caller.
+  await Promise.race([
+    tab.waitFor({ state: 'detached', timeout: 5_000 }),
+    discard.waitFor({ state: 'visible', timeout: 5_000 })
+  ]);
   if (await discard.isVisible()) {
     await discard.click();
   }
-  await expect(tab).toHaveCount(0);
+  await tab.waitFor({ state: 'detached', timeout: 5_000 });
 }
 
 /**

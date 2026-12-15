@@ -344,6 +344,7 @@ const registerGrpcEventHandlers = (): void => {
     if (!definition) {
       throw new Error(`Method ${method} not found, please refresh the methods`);
     }
+
     return definition;
   };
 
