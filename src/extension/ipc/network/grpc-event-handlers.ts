@@ -265,7 +265,13 @@ const registerGrpcEventHandlers = (): void => {
   const reflectionSource = (request: Pick<PreparedGrpcRequest, 'url' | 'headers'>, collectionUid: string, tls: Record<string, unknown>) =>
     'reflection:' + createHash('sha256').update(JSON.stringify([
       collectionUid, request.url,
-      Object.entries(request.headers).sort(([left], [right]) => left.localeCompare(right)), tls
+      // Stable sorting groups equivalent header names without reordering collisions.
+      Object.entries(request.headers).sort(([left], [right]) => {
+        const a = left.toLowerCase();
+        const b = right.toLowerCase();
+
+        return a < b ? -1 : a > b ? 1 : 0;
+      }), tls
     ])).digest('hex');
   const cachedMethods = (source: string) => {
     const entry = sourceMethods.get(source);

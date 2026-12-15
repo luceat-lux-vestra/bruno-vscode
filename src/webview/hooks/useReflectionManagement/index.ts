@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { loadGrpcMethodsFromReflection } from 'providers/ReduxStore/slices/collections/actions';
 import { useAppDispatch } from 'providers/ReduxStore/hooks';
 import type { AppItem, UID } from '@bruno-types';
@@ -24,12 +24,14 @@ export default function useReflectionManagement(item: AppItem, collectionUid: UI
   const dispatch = useAppDispatch();
 
   const [isLoadingMethods, setIsLoadingMethods] = useState(false);
+  const loadGeneration = useRef(0);
 
   const loadMethodsFromReflection = async (url: string, isManualRefresh = false): Promise<LoadMethodsResult> => {
     if (!url) {
       return { methods: [], error: new Error('No URL provided') };
     }
 
+    const generation = ++loadGeneration.current;
     setIsLoadingMethods(true);
     try {
       const result = await dispatch(loadGrpcMethodsFromReflection(item, collectionUid, url, isManualRefresh)) as unknown as { methods?: GrpcMethod[]; error?: Error | null };
@@ -47,7 +49,9 @@ export default function useReflectionManagement(item: AppItem, collectionUid: UI
       console.error('Error loading gRPC methods:', error);
       return { methods: [], error };
     } finally {
-      setIsLoadingMethods(false);
+      if (generation === loadGeneration.current) {
+        setIsLoadingMethods(false);
+      }
     }
   };
 

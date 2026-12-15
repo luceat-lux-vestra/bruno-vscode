@@ -670,62 +670,56 @@ export const wsConnectOnly = (item: AppItem, collectionUid: string): ThunkAction
  * @returns {Promise<Object>} A promise that resolves with the prompt variables or null if no prompt variables are found
  */
 const extractPromptVariablesForRequest = async (item: AppItem, collection: AppCollection): Promise<Record<string, string> | null> => {
-  return new Promise(async (resolve, reject) => {
-    if (typeof window === 'undefined' || typeof window.promptForVariables !== 'function') {
-      console.error('Failed to initialize prompt variables: window.promptForVariables is not available. '
-        + 'This may indicate an initialization issue with the app environment.');
-      return resolve(null);
-    }
+  if (typeof window === 'undefined' || typeof window.promptForVariables !== 'function') {
+    console.error('Failed to initialize prompt variables: window.promptForVariables is not available. '
+      + 'This may indicate an initialization issue with the app environment.');
+    return null;
+  }
 
-    const prompts = [];
-    const request = item.draft?.request ?? item.request ?? {};
-    const allVariables = getAllVariables(collection, item);
-    const clientCertConfig = get(collection, 'brunoConfig.clientCertificates.certs', []);
-    const requestTreePath = getTreePathFromCollectionToItem(collection, item);
-    const headers = mergeHeaders(collection, request, requestTreePath);
-    const resolvedAuthRequest = resolveInheritedAuth(item, collection);
+  const prompts = [];
+  const request = item.draft?.request ?? item.request ?? {};
+  const allVariables = getAllVariables(collection, item);
+  const clientCertConfig = get(collection, 'brunoConfig.clientCertificates.certs', []);
+  const requestTreePath = getTreePathFromCollectionToItem(collection, item);
+  const headers = mergeHeaders(collection, request, requestTreePath);
+  const resolvedAuthRequest = resolveInheritedAuth(item, collection);
 
-    for (let clientCert of clientCertConfig) {
-      const domain = interpolateUrl({ url: clientCert?.domain, variables: allVariables });
+  for (let clientCert of clientCertConfig) {
+    const domain = interpolateUrl({ url: clientCert?.domain, variables: allVariables });
 
-      if (domain) {
-        const hostRegex = '^(https:\\/\\/|grpc:\\/\\/|grpcs:\\/\\/)?' + domain.replaceAll('.', '\\.').replaceAll('*', '.*');
-        const requestUrl = interpolateUrl({ url: request.url, variables: allVariables });
-        if (requestUrl.match(hostRegex)) {
-          prompts.push(...extractPromptVariables(clientCert));
-        }
+    if (domain) {
+      const hostRegex = '^(https:\\/\\/|grpc:\\/\\/|grpcs:\\/\\/)?' + domain.replaceAll('.', '\\.').replaceAll('*', '.*');
+      const requestUrl = interpolateUrl({ url: request.url, variables: allVariables });
+      if (requestUrl?.match(hostRegex)) {
+        prompts.push(...extractPromptVariables(clientCert));
       }
     }
+  }
 
-    // Attempt to extract unique prompt variables from anywhere in the request and environment variables.
-    prompts.push(...extractPromptVariables(allVariables));
-    prompts.push(...extractPromptVariables(getPromptScannableBody(request.body)));
-    prompts.push(...extractPromptVariables(headers as any));
-    prompts.push(...extractPromptVariables(getPromptScannableParams((request as any).params)));
-    prompts.push(...extractPromptVariables(resolvedAuthRequest.auth));
-    prompts.push(...extractPromptVariables(request.url));
+  // Attempt to extract unique prompt variables from anywhere in the request and environment variables.
+  prompts.push(...extractPromptVariables(allVariables));
+  prompts.push(...extractPromptVariables(getPromptScannableBody(request.body)));
+  prompts.push(...extractPromptVariables(headers as any));
+  prompts.push(...extractPromptVariables(getPromptScannableParams((request as any).params)));
+  prompts.push(...extractPromptVariables(resolvedAuthRequest.auth));
+  prompts.push(...extractPromptVariables(request.url));
 
-    const uniquePrompts = Array.from(new Set(prompts));
+  const uniquePrompts = Array.from(new Set(prompts));
 
-    // If no prompt variables are found, return null
-    if (!uniquePrompts?.length) {
-      return resolve(null);
-    }
+  // If no prompt variables are found, return null
+  if (!uniquePrompts?.length) {
+    return null;
+  }
 
-    try {
-      // Prompt user for values if any prompt variables are found
-      const userValues = await window.promptForVariables(uniquePrompts);
-      const promptVariables: Record<string, string> = {};
-      // Populate runtimeVariables with user input for prompt variables
-      for (const prompt of uniquePrompts) {
-        promptVariables[`?${prompt}`] = (userValues as Record<string, string>)[prompt] ?? '';
-      }
+  // Prompt user for values if any prompt variables are found
+  const userValues = await window.promptForVariables(uniquePrompts);
+  const promptVariables: Record<string, string> = {};
+  // Populate runtimeVariables with user input for prompt variables
+  for (const prompt of uniquePrompts) {
+    promptVariables[`?${prompt}`] = (userValues as Record<string, string>)[prompt] ?? '';
+  }
 
-      return resolve(promptVariables);
-    } catch (error) {
-      return reject(error);
-    }
-  });
+  return promptVariables;
 };
 
 export const sendRequest = (item: AppItem, collectionUid: string): ThunkAction<Promise<void>> => (dispatch, getState) => {
@@ -1913,6 +1907,9 @@ export const generateGrpcSampleForRequest = (
     return { success: false, cancelled: true };
   }
   const local = Boolean(get(initialRequest, 'protoPath'));
+  if (!local && !initialRequest.url?.trim()) {
+    return { success: false, error: 'A reflection URL is required' };
+  }
   const sourceInputs = grpcSampleSourceInputs(collection, currentItem!, state, local);
   const sourceIsCurrent = () => {
     const latestState = getState();

@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef } from 'react';
 import { browseFiles, updateBrunoConfig } from 'providers/ReduxStore/slices/collections/actions';
 import { updateCollectionProtobuf } from 'providers/ReduxStore/slices/collections';
 import { getRelativePath, getAbsoluteFilePath } from 'utils/common/path';
@@ -39,10 +39,6 @@ interface ImportPathWithExistence {
 
 interface GrpcMethod {
   [key: string]: unknown;
-}
-
-interface ProtofileCache {
-  [path: string]: GrpcMethod[];
 }
 
 interface OperationResult {
@@ -86,6 +82,7 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
   const dispatch = useAppDispatch();
 
   const [isLoadingMethods, setIsLoadingMethods] = useState(false);
+  const loadGeneration = useRef(0);
 
   // Get protobuf config from draft if exists, otherwise from brunoConfig
   const protobufConfig: ProtobufConfig = collection?.draft?.brunoConfig
@@ -115,6 +112,7 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
 
     const absolutePath = getAbsoluteFilePath(collection.pathname, filePath);
 
+    const generation = ++loadGeneration.current;
     setIsLoadingMethods(true);
     try {
       const result = await loadGrpcMethodsFromProtoFile(absolutePath, collection) as { methods?: GrpcMethod[]; error?: Error | null };
@@ -131,7 +129,9 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
       console.error('Error loading gRPC methods:', err);
       return { methods: [], error: err };
     } finally {
-      setIsLoadingMethods(false);
+      if (generation === loadGeneration.current) {
+        setIsLoadingMethods(false);
+      }
     }
   };
 

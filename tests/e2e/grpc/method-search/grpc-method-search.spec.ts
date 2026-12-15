@@ -123,13 +123,18 @@ test.describe('gRPC method search', () => {
         const w = window as any;
         const invoke = w.ipcRenderer.invoke.bind(w.ipcRenderer);
         w.ipcRenderer.invoke = (channel: string, ...args: any[]) => {
-          if (channel !== 'grpc:load-methods-reflection') return invoke(channel, ...args);
+          if (channel !== 'grpc:load-methods-reflection') {
+            return invoke(channel, ...args);
+          }
           const endpoint = args[0]?.request?.request?.url;
           const result = { methods: [{ path: '/review.Echo/Run', type: 'unary' }], error: null };
-          if (endpoint === 'grpc://localhost:2') return Promise.resolve(result);
+          if (endpoint === 'grpc://localhost:2') {
+            return Promise.resolve(result);
+          }
           if (endpoint === 'grpc://localhost:3') {
             return new Promise(resolve => { w.__releaseReflection = () => resolve(result); });
           }
+
           return Promise.resolve({ methods: [], error: null });
         };
       });
@@ -175,8 +180,10 @@ test.describe('gRPC method search', () => {
         w.ipcRenderer.invoke = (channel: string, ...args: any[]) => {
           if (channel === 'grpc:load-methods-reflection' && args[0]?.request?.request?.url === 'grpc://localhost:2') {
             w.__replacementReflectionCalls++;
+
             return Promise.resolve({ methods: [], error: null });
           }
+
           return invoke(channel, ...args);
         };
       });

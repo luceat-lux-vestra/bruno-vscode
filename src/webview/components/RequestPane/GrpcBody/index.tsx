@@ -129,7 +129,7 @@ const SingleGrpcMessage = ({
 
   const onRegenerateMessage = async () => {
     try {
-      const methodPath = item.draft?.request?.method || item.request?.method;
+      const methodPath = (item.draft?.request ?? item.request)?.method;
       if (!methodPath) {
         toastError(new Error('Method path not found in request'));
         return;
