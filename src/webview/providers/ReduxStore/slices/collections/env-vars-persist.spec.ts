@@ -235,3 +235,23 @@ test('blank reflection URL settles without prompting or invoking discovery; loca
   }));
   expect(dispatch).toHaveBeenCalledOnce();
 });
+
+test('applies a pending sample after saving an unchanged draft', async () => {
+  const { generateGrpcSampleForRequest } = await import('./actions');
+  const request = { url: '', protoPath: 'test.proto', method: '/test', body: { mode: 'grpc', grpc: [{ content: '{}' }] } };
+  const item = { uid: 'grpc', type: 'grpc-request', request, draft: { request: structuredClone(request) } };
+  const state = makeState([]);
+  state.collections.collections[0].items = [item];
+  state.globalEnvironments = { globalEnvironments: [], activeGlobalEnvironmentUid: null };
+  let finish!: (value: unknown) => void;
+  invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const dispatch = vi.fn();
+  const pending = generateGrpcSampleForRequest(item as any, COLLECTION_UID, '/test', '{}', 0)(dispatch, () => state);
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+  state.collections.collections[0].items = [{ ...item, draft: undefined, request: structuredClone(item.draft.request) }];
+  finish({ success: true, message: '{"generated":true}' });
+  await expect(pending).resolves.toMatchObject({ success: true });
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    payload: { collectionUid: COLLECTION_UID, itemUid: 'grpc', content: [{ content: '{"generated":true}' }] }
+  }));
+});

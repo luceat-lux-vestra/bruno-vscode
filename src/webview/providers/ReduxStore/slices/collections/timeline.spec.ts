@@ -259,3 +259,16 @@ describe('collectionAddOauth2CredentialsByUrl', () => {
     expect(result.collections[0].oauth2Credentials).toHaveLength(1);
   });
 });
+
+test('uses the running invocation type instead of the edited request for gRPC response status', () => {
+  const item = { ...makeItem('grpc-1'), type: 'grpc-request', request: { url: 'grpc://test', method: '/test', methodType: 'unary' } };
+  const result = collectionsReducer(makeState([item]), runGrpcRequestEvent({
+    collectionUid: 'col-1', itemUid: 'grpc-1', eventType: 'request',
+    eventData: { url: 'grpc://test', method: '/test', methodType: 'bidi-streaming' }
+  }));
+  expect(result.collections[0].items[0]).toMatchObject({
+    request: { methodType: 'unary' },
+    requestSent: { methodType: 'bidi-streaming' },
+    response: { statusText: 'STREAMING' }
+  });
+});
