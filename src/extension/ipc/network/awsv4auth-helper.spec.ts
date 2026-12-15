@@ -1,12 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import axios, { AxiosAdapter, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { addAwsV4Interceptor, resolveAwsV4Credentials, AwsV4Config } from './awsv4auth-helper';
+import { createRequestDeadline, waitForProxyResolution } from './request-lifecycle';
 
 const mockFromIni = vi.hoisted(() => vi.fn());
-// Stub the process boundary. The integration tests exercise the real SDK.
-vi.mock('./aws-credential-process', () => ({
-  lookupAwsProfile: (options: unknown) => mockFromIni(options)()
-}));
+vi.mock('@aws-sdk/credential-providers', () => ({ fromIni: mockFromIni }));
 
 const accessKeyId = 'AKIAEXAMPLE';
 const profileAccessKeyId = 'PROFILE-KEY';
@@ -80,31 +78,99 @@ describe('resolveAwsV4Credentials', () => {
   });
 });
 
-describe('AWS profile lookup ownership', () => {
+describe('AWS profile lookup lifetime', () => {
   beforeEach(() => mockFromIni.mockReset());
-  it('shares pending profile lookups and bounds distinct profiles until settlement', async () => {
-    const releases: Array<(value: { accessKeyId: string; secretAccessKey: string }) => void> = [];
-    const provider = mockFromIni.mockImplementation(() => () => new Promise((resolve) => { releases.push(resolve); }));
+  const credentials = { accessKeyId: 'test-key', secretAccessKey: 'test-secret' };
+
+  it('shares unsettled lookups for one profile without blocking unrelated profiles', async () => {
+    const releases = new Map<string, (value: typeof credentials) => void>();
+    mockFromIni.mockImplementation(({ profile }) => () => new Promise((resolve) => {
+      releases.set(profile, resolve);
+    }));
     const lookup = (index: number) => resolveAwsV4Credentials({ awsv4config: { profileName: 'profile-' + index } });
     const requests = Array.from({ length: 8 }, (_, index) => lookup(index));
     const duplicate = lookup(0);
-    const credentials = { accessKeyId: 'test-key', secretAccessKey: 'test-secret' };
+    const unrelated = lookup(8);
     try {
-      await expect(lookup(8)).rejects.toMatchObject({ code: 'EBUSY' });
-      expect(provider).toHaveBeenCalledTimes(8);
-      expect(releases).toHaveLength(8);
-      releases[0](credentials);
+      await Promise.resolve();
+      expect(mockFromIni).toHaveBeenCalledTimes(9);
+      expect(releases.size).toBe(9);
+      releases.get('profile-8')!(credentials);
+      await expect(unrelated).resolves.toMatchObject(credentials);
+      releases.get('profile-0')!(credentials);
       await expect(requests[0]).resolves.toMatchObject(credentials);
       await expect(duplicate).resolves.toMatchObject(credentials);
-      const retry = lookup(8);
+      const retry = lookup(0);
       await Promise.resolve();
-      releases[8](credentials);
+      expect(mockFromIni).toHaveBeenCalledTimes(10);
+      releases.get('profile-0')!(credentials);
       await expect(retry).resolves.toMatchObject(credentials);
-      expect(provider).toHaveBeenCalledTimes(9);
     } finally {
       releases.forEach((release) => release(credentials));
-      await Promise.allSettled([...requests, duplicate]);
-      provider.mockReset();
+      await Promise.allSettled([...requests, duplicate, unrelated]);
     }
+  });
+
+  it('retains the SDK lookup after the caller cancels', async () => {
+    let release!: (value: typeof credentials) => void;
+    mockFromIni.mockImplementation(() => () => new Promise((resolve) => { release = resolve; }));
+    const original = { awsv4config: { profileName: 'cancelled' } };
+    const lookup = () => resolveAwsV4Credentials(original);
+    const controller = new AbortController();
+    const first = waitForProxyResolution(lookup, controller.signal);
+    const cancelled = expect(first).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+    let retry: Promise<AwsV4Config> | undefined;
+    try {
+      await vi.waitFor(() => expect(mockFromIni).toHaveBeenCalledOnce());
+      controller.abort();
+      await cancelled;
+      retry = lookup();
+      expect(mockFromIni).toHaveBeenCalledOnce();
+      release(credentials);
+      await expect(retry).resolves.toMatchObject(credentials);
+      expect(original.awsv4config).toEqual({ profileName: 'cancelled' });
+    } finally {
+      controller.abort();
+      release?.(credentials);
+      await Promise.allSettled([first, ...(retry ? [retry] : [])]);
+    }
+  });
+
+  it('retains the SDK lookup after the caller deadline expires', async () => {
+    let release!: (value: typeof credentials) => void;
+    mockFromIni.mockImplementation(() => () => new Promise((resolve) => { release = resolve; }));
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const controller = new AbortController();
+    const lookup = () => resolveAwsV4Credentials({ awsv4config: { profileName: 'deadline' } });
+    const first = waitForProxyResolution(lookup, controller.signal, createRequestDeadline(100));
+    const expired = expect(first).rejects.toMatchObject({ code: 'ECONNABORTED' });
+    let retry: Promise<AwsV4Config> | undefined;
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockFromIni).toHaveBeenCalledOnce();
+      clock.mockReturnValue(100);
+      await vi.advanceTimersByTimeAsync(100);
+      await expired;
+      retry = lookup();
+      expect(mockFromIni).toHaveBeenCalledOnce();
+      release(credentials);
+      await expect(retry).resolves.toMatchObject(credentials);
+    } finally {
+      controller.abort();
+      release?.(credentials);
+      await Promise.allSettled([first, ...(retry ? [retry] : [])]);
+      vi.useRealTimers();
+      clock.mockRestore();
+    }
+  });
+
+  it('releases failed lookups so the same profile can be retried', async () => {
+    mockFromIni.mockImplementationOnce(() => async () => { throw new Error('provider failed'); })
+      .mockImplementationOnce(() => async () => credentials);
+    const request = { awsv4config: { profileName: 'retry' } };
+    await expect(resolveAwsV4Credentials(request)).resolves.toEqual(request.awsv4config);
+    await expect(resolveAwsV4Credentials(request)).resolves.toMatchObject(credentials);
+    expect(mockFromIni).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,6 +1,6 @@
 import type { AxiosInstance } from 'axios';
 import { aws4Interceptor } from 'aws4-axios';
-import { lookupAwsProfile } from './aws-credential-process';
+import { fromIni } from '@aws-sdk/credential-providers';
 
 export interface AwsV4Config {
   profileName?: string;
@@ -19,10 +19,11 @@ function isStrPresent(str: string | undefined | null): boolean {
   return Boolean(str && str !== '' && str !== 'undefined');
 }
 
-// SDK profile resolution can outlive a caller's preparation deadline. Keep
-// ownership until actual settlement; do not cache resolved credentials.
-type ProfileCredentials = Awaited<ReturnType<typeof lookupAwsProfile>>;
-const MAX_PENDING_PROFILE_LOOKUPS = 8;
+// Preserve upstream's extension-host SDK transport. The SDK does not expose
+// credential_process cancellation through fromIni. A caller can stop waiting,
+// but share its pending profile lookup until actual settlement. Do not impose
+// a cross-profile worker quota or cache resolved credentials.
+type ProfileCredentials = Awaited<ReturnType<ReturnType<typeof fromIni>>>;
 const pendingProfiles = new Map<string, Promise<ProfileCredentials>>();
 
 const lookupProfile = (profile: string): Promise<ProfileCredentials> => {
@@ -30,20 +31,11 @@ const lookupProfile = (profile: string): Promise<ProfileCredentials> => {
   if (pending) {
     return pending;
   }
-  if (pendingProfiles.size >= MAX_PENDING_PROFILE_LOOKUPS) {
-    return Promise.reject(Object.assign(new Error('AWS profile resolution is busy; retry the request'), { code: 'EBUSY' }));
-  }
-  // Callers can fail before the OS finishes cleanup. Keep sharing that
-  // result until close so retries cannot start another worker in its place.
-  const operation = new Promise<ProfileCredentials>((resolve, reject) => {
-    const lookup = lookupAwsProfile({ profile, ignoreCache: true }, () =>
-      reject(Object.assign(new Error('AWS profile lookup timed out'), { code: 'ETIMEDOUT' }))
-    );
-    const release = () => pendingProfiles.delete(profile);
-    void lookup.then(release, release);
-    void lookup.then(resolve, reject);
-  });
+
+  const operation = Promise.resolve().then(() => fromIni({ profile, ignoreCache: true })());
   pendingProfiles.set(profile, operation);
+  const release = () => pendingProfiles.delete(profile);
+  void operation.then(release, release);
 
   return operation;
 };
@@ -60,11 +52,7 @@ async function resolveAwsV4Credentials(request: RequestWithAwsConfig): Promise<A
       awsv4.accessKeyId = credentials.accessKeyId;
       awsv4.secretAccessKey = credentials.secretAccessKey;
       awsv4.sessionToken = credentials.sessionToken;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === 'EBUSY' || code === 'ETIMEDOUT' || code === 'EAWSPROFILE') {
-        throw error;
-      }
+    } catch {
       console.error('Failed to fetch credentials from AWS profile.');
     }
   }
