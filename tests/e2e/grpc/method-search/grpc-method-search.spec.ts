@@ -70,17 +70,20 @@ test.describe('gRPC method search', () => {
     const editor = await openGrpcRequest(page, sidebar, collectionName, 'ReflectionUrl');
     const grpc = buildCommonLocators(editor).grpc;
     const cm = grpc.queryUrlContainer().locator('.CodeMirror');
-    // Stub only the reflection IPC in the real mounted picker. The second
-    // discovery is held until the URL is cleared to exercise the stale result.
+    // Match endpoints instead of counting IPC calls: the mount discovery
+    // for localhost:1 may overlap installation of the stub.
     await editor.evaluate(() => {
       const w = window as any;
       const invoke = w.ipcRenderer.invoke.bind(w.ipcRenderer);
-      w.__reflectionCalls = 0;
       w.ipcRenderer.invoke = (channel: string, ...args: any[]) => {
         if (channel !== 'grpc:load-methods-reflection') return invoke(channel, ...args);
+        const endpoint = args[0]?.request?.request?.url;
         const result = { methods: [{ path: '/review.Echo/Run', type: 'unary' }], error: null };
-        if (++w.__reflectionCalls === 1) return Promise.resolve(result);
-        return new Promise(resolve => { w.__releaseReflection = () => resolve(result); });
+        if (endpoint === 'grpc://localhost:2') return Promise.resolve(result);
+        if (endpoint === 'grpc://localhost:3') {
+          return new Promise(resolve => { w.__releaseReflection = () => resolve(result); });
+        }
+        return Promise.resolve({ methods: [], error: null });
       };
     });
     const clearUrl = async () => {
@@ -94,7 +97,7 @@ test.describe('gRPC method search', () => {
     await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
 
     await setCodeMirrorValue(page, cm, 'grpc://localhost:3');
-    await expect.poll(() => editor.evaluate(() => (window as any).__reflectionCalls)).toBe(2);
+    await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseReflection)).toBe('function');
     await clearUrl();
     await editor.evaluate(async () => {
       (window as any).__releaseReflection();
