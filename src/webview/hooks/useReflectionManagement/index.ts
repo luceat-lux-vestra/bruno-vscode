@@ -38,7 +38,8 @@ export default function useReflectionManagement(item: AppItem, collectionUid: UI
 
       if (error) {
         console.error('Error loading gRPC methods:', error);
-        return { methods: [] as GrpcMethod[], error };
+        // Failed refresh may include descriptors for the exact host-resolved source.
+        return { methods, error };
       }
 
       return { methods, error: null };

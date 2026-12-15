@@ -587,13 +587,26 @@ const registerGrpcEventHandlers = (): void => {
       const tls = { rootCertificate, privateKey, certificateChain, passphrase, pfx, verifyOptions };
       const source = reflectionSource(preparedRequest, collection.uid, tls);
       const discovery = new GrpcClient(reflectionSendEvent);
-      const entry = (params.refresh === false && cachedMethods(source)) || await discoverSource(source, discovery, () => discovery.loadMethodsFromReflection({
-        request: preparedRequest as never,
-        collectionUid: collection.uid,
-        ...tls,
-        sendEvent: reflectionSendEvent
-      }));
-      return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
+      try {
+        const entry = (params.refresh === false && cachedMethods(source)) || await discoverSource(source, discovery, () => discovery.loadMethodsFromReflection({
+          request: preparedRequest as never,
+          collectionUid: collection.uid,
+          ...tls,
+          sendEvent: reflectionSendEvent
+        }));
+
+        return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
+      } catch (error) {
+        // Only the host can identify a matching resolved URL, headers and TLS.
+        // Never restore descriptors based on a raw renderer URL alone.
+        const cached = cachedMethods(source);
+
+        return {
+          success: false,
+          error: (error as Error).message,
+          ...(cached ? { methods: safeParseJSON(safeStringifyJSON(cached.descriptors)) } : {})
+        };
+      }
     } catch (error) {
       console.error('Error loading gRPC methods from reflection:', error);
       return { success: false, error: (error as Error).message };
@@ -642,7 +655,8 @@ const registerGrpcEventHandlers = (): void => {
           methodMetadata = await resolveMethod({ protoPath: raw.protoPath, url: raw.url, headers: {} }, collection, {}, methodPath);
         } else {
           const runtimeVariables = getRuntimeVariables(collection.uid);
-          const requestCopy = cloneDeep(request);
+          // Preparation mutates the active request, not the item metadata.
+          const requestCopy = { uid: request.uid, request: cloneDeep(raw) };
           const prepared = await prepareGrpcRequest(requestCopy, collection, environment ?? null, runtimeVariables);
           if (prepared.method !== methodPath) {
             throw new Error('Selected gRPC method changed; retry sample generation');

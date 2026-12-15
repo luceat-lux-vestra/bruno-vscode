@@ -1789,6 +1789,28 @@ export const newWsRequest = (params: NewWsRequestParams): ThunkAction<Promise<vo
   });
 };
 
+// Redux data is immutable. Only the request URL and collection-level prompt/global
+// variables are edited here; IPC serializes the projected request ancestry.
+// Do not copy sibling responses, timelines or unrelated request trees.
+const grpcDiscoveryContext = (collection: AppCollection, item: AppItem, url?: string) => {
+  const itemCopy = {
+    uid: item.uid, type: item.type, pathname: item.pathname,
+    request: item.draft ? item.request : { ...item.request, ...(url === undefined ? {} : { url }) },
+    draft: item.draft ? { ...item.draft, request: { ...item.draft.request, ...(url === undefined ? {} : { url }) } } : undefined
+  } as AppItem;
+  const ancestors = getTreePathFromCollectionToItem(collection, item)
+    .filter((ancestor: AppItem) => ancestor.type === 'folder');
+  const items = ancestors.reduceRight((children: AppItem[], ancestor: AppItem) => [{
+    uid: ancestor.uid, type: ancestor.type, pathname: ancestor.pathname,
+    root: ancestor.root, draft: ancestor.draft, items: children
+  } as AppItem], [itemCopy]);
+  const collectionCopy = {
+    ...collection, items, timeline: undefined
+  };
+
+  return { itemCopy, collectionCopy };
+};
+
 export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: string, url: string, refresh = true): ThunkAction<Promise<void>> => async (dispatch, getState) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
@@ -1803,10 +1825,8 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
     if (!currentItem) {
       return reject(new Error('Request not found'));
     }
-    const itemCopy = safeCloneItem(currentItem);
-    const requestItem = itemCopy.draft ? itemCopy.draft : itemCopy;
-    requestItem.request.url = url;
-    const collectionCopy = safeCloneCollection(collection);
+    const { itemCopy, collectionCopy } = grpcDiscoveryContext(collection, currentItem, url);
+    const requestItem = { uid: itemCopy.uid, request: itemCopy.draft?.request ?? itemCopy.request };
     const globalEnvironmentVariables = getGlobalEnvironmentVariables({
       globalEnvironments,
       activeGlobalEnvironmentUid
@@ -1904,8 +1924,7 @@ export const generateGrpcSampleForRequest = (
     return Boolean(latest && latestItem && latestRequest === initialRequest &&
       isEqual(sourceInputs, grpcSampleSourceInputs(latest, latestItem, latestState, local)));
   };
-  const itemCopy = safeCloneItem(currentItem);
-  const collectionCopy = safeCloneCollection(collection);
+  const { itemCopy, collectionCopy } = grpcDiscoveryContext(collection, currentItem!);
   collectionCopy.globalEnvironmentVariables = getGlobalEnvironmentVariables({
     globalEnvironments, activeGlobalEnvironmentUid
   });
@@ -1926,7 +1945,7 @@ export const generateGrpcSampleForRequest = (
   const environment = findEnvironmentInCollection(collectionCopy, collectionCopy.activeEnvironmentUid);
   const result = await window.ipcRenderer.invoke('grpc:generate-sample-message', {
     methodPath, existingMessage, options: { arraySize: 2 },
-    request: itemCopy.draft ? itemCopy.draft : itemCopy,
+    request: { uid: itemCopy.uid, request: itemCopy.draft?.request ?? itemCopy.request },
     collection: collectionCopy, environment
   }) as { success: boolean; message?: string; error?: string };
   if (!result.success) {
