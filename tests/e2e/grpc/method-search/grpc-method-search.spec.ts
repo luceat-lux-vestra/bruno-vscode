@@ -122,7 +122,7 @@ test.describe('gRPC method search', () => {
     await grpc.methodDropdownTrigger().click();
     await expect(grpc.methodItems()).toHaveCount(4);
   });
-  test('clearing an endpoint preserves Proto File mode before choosing a file', async ({ page, tmpDir }) => {
+  test('clearing and replacing an endpoint preserves Proto File mode before choosing a file', async ({ page, tmpDir }) => {
     const collectionName = 'gRPC Empty Proto Mode';
     const sidebar = await openBrunoSidebar(page);
     await createCollection(sidebar, collectionName, tmpDir);
@@ -135,9 +135,28 @@ test.describe('gRPC method search', () => {
     await grpc.protoDropdownIcon().click();
     await grpc.modeToggleLabel().click();
     await expect(grpc.browseButton()).toBeVisible();
-    await grpc.queryUrlContainer().locator('.CodeMirror').click();
+    await editor.evaluate(() => {
+      const w = window as any;
+      const invoke = w.ipcRenderer.invoke.bind(w.ipcRenderer);
+      w.__replacementReflectionCalls = 0;
+      w.ipcRenderer.invoke = (channel: string, ...args: any[]) => {
+        if (channel === 'grpc:load-methods-reflection' && args[0]?.request?.request?.url === 'grpc://localhost:2') {
+          w.__replacementReflectionCalls++;
+          return Promise.resolve({ methods: [], error: null });
+        }
+        return invoke(channel, ...args);
+      };
+    });
+    const cm = grpc.queryUrlContainer().locator('.CodeMirror');
+    await cm.click();
     await page.keyboard.press(`${process.platform === 'darwin' ? 'Meta' : 'Control'}+a`);
     await page.keyboard.press('Backspace');
+    await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
+    await setCodeMirrorValue(page, cm, 'grpc://localhost:2');
+    await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
+    // Observe beyond the one-second reflection debounce before checking the negative case.
+    await editor.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 1200)));
+    expect(await editor.evaluate(() => (window as any).__replacementReflectionCalls)).toBe(0);
     await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
   });
 });

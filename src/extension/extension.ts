@@ -44,7 +44,6 @@ import { registerDirtyStateHandlers, registerSaveHandler } from './editors/dirty
 import { createOAuth2UriHandler } from './ipc/network/authorize-user-in-system-browser';
 import { openTransientRequestPanel } from './panels/transient-request-panel';
 import { activateTimeoutProbe, disposeTimeoutProbe } from './utils/parse';
-import { activateAwsProfileWorkers, disposeAwsProfileWorkers } from './ipc/network/aws-credential-process';
 
 import type { NewTransientRequest } from '../utils/collection';
 
@@ -112,8 +111,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
   extensionActivated = true;
   activateTimeoutProbe();
-  activateAwsProfileWorkers();
-  context.subscriptions.push({ dispose: disposeTimeoutProbe }, { dispose: disposeAwsProfileWorkers });
+  context.subscriptions.push({ dispose: disposeTimeoutProbe });
 
   initializeStores(context);
   cookiesStore.initializeCookies();
@@ -266,7 +264,6 @@ function setupGlobalEnvironments() {
 export function deactivate(): void {
   extensionActivated = false;
   disposeTimeoutProbe();
-  disposeAwsProfileWorkers();
   stateManager.dispose();
   collectionWatcher.dispose();
 }
