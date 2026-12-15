@@ -256,19 +256,25 @@ const registerGrpcEventHandlers = (): void => {
     try {
       return [pathname, await realpath(pathname)];
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      // Missing paths are still passed to the loader, which reports the error.
+      // An inaccessible include directory may be unused by the actual
+      // loader. An unknown identity must bypass caching, not fail discovery.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+      // Known missing paths are distinct from resolved paths.
       return [pathname, null];
     }
   };
-  const protoSource = async (filePath: string, includeDirs: string[]) =>
-    'proto:' + JSON.stringify(await Promise.all([filePath, ...includeDirs].map(pathIdentity)));
+  const protoSource = async (filePath: string, includeDirs: string[]) => {
+    const identities = await Promise.all([filePath, ...includeDirs].map(pathIdentity));
+    return identities.some((identity) => identity === undefined)
+      ? undefined : 'proto:' + JSON.stringify(identities);
+  };
   const reflectionSource = (request: Pick<PreparedGrpcRequest, 'url' | 'headers'>, collectionUid: string, tls: Record<string, unknown>) =>
     'reflection:' + createHash('sha256').update(JSON.stringify([
       collectionUid, request.url,
       Object.entries(request.headers).sort(([left], [right]) => left.localeCompare(right)), tls
     ])).digest('hex');
-  const cachedMethods = (source: string) => {
+  const cachedMethods = (source: string | undefined) => {
+    if (source === undefined) return undefined;
     const entry = sourceMethods.get(source);
     if (entry) {
       sourceMethods.delete(source);
@@ -277,9 +283,14 @@ const registerGrpcEventHandlers = (): void => {
     return entry;
   };
   const discoverSource = async (
-    source: string, discovery: GrpcClient, load: () => Promise<unknown>, signal?: AbortSignal
+    source: string | undefined, discovery: GrpcClient, load: () => Promise<unknown>, signal?: AbortSignal
   ): Promise<SourceEntry> => {
     const generation = ++discoveryGeneration;
+    if (source === undefined) {
+      const descriptors = await load();
+      signal?.throwIfAborted();
+      return { generation, methods: new Map<string, unknown>(discovery.methods), descriptors };
+    }
     const pending = pendingDiscoveries.get(source) ?? { count: 0, published: 0 };
     pending.count++;
     pendingDiscoveries.set(source, pending);
