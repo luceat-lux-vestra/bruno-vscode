@@ -1,4 +1,6 @@
 import React from 'react';
+import cloneDeep from 'lodash/cloneDeep';
+import { resolvePath } from 'utils/filesystem';
 import type { RequestSent, ResponseTimeline } from '@bruno-types';
 
 interface HttpResponse {
@@ -176,11 +178,25 @@ export const endGrpcStream = async (requestId: any) => {
   });
 };
 
-export const loadGrpcMethodsFromProtoFile = async (filePath: any, collection: any = null, refresh = true) => {
-  const includeDirs = (collection?.brunoConfig?.protobuf?.importPaths ?? [])
-    .filter((entry: any) => entry.enabled).map((entry: any) => entry.path);
-  return window.ipcRenderer.invoke('grpc:load-methods-proto', {
-    filePath, includeDirs, basePath: collection?.pathname, refresh
+export const loadGrpcMethodsFromProtoFile = async (filePath: any, collection: any = null) => {
+  return new Promise(async (resolve, reject) => {
+    const { ipcRenderer } = window;
+
+    let importPaths = [];
+
+    if (collection) {
+      const config = cloneDeep(collection.brunoConfig);
+
+      if (config.protobuf && config.protobuf.importPaths) {
+        // Use Promise.all to wait for all resolvePath calls to complete
+        const enabledImportPaths = config.protobuf.importPaths.filter((importPath: any) => importPath.enabled);
+        importPaths = await Promise.all(enabledImportPaths.map((importPath: any) => {
+          return resolvePath(importPath.path, collection.pathname);
+        }));
+      }
+    }
+
+    ipcRenderer.invoke('grpc:load-methods-proto', { filePath, includeDirs: importPaths }).then(resolve).catch(reject);
   });
 };
 
