@@ -154,14 +154,15 @@ it('preserves ordered proto import directories on every load', async () => {
     request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: 'test.proto' } },
     collection: { uid: 'collection', pathname, brunoConfig: { protobuf: {
       importPaths: [...dirs.map((dir) => ({ path: dir, enabled: true })),
-        { path: '', enabled: true }, { path: '   ', enabled: true }, { path: 'disabled', enabled: false }]
+        { path: '', enabled: true }, { path: '   ', enabled: true }, { enabled: true },
+        { path: 42, enabled: true }, null, { path: 'disabled', enabled: false }]
     } } }
   });
   const first = ['one', 'two'].map((dir) => path.join(pathname, dir));
   const second = [...first].reverse();
   read.mockResolvedValue({ httpsAgentRequestFields: {} });
   discover.mockImplementation(async (_mode, _file, dirs) => ({ version: dirs[0] === first[0] ? 'first' : 'second' }));
-  await expect(refresh([{ filePath, includeDirs: ['', ...first, '   '] }])).resolves.toMatchObject({ success: true });
+  await expect(refresh([{ filePath, includeDirs: ['', ...first, '   ', null, 42] }])).resolves.toMatchObject({ success: true });
   await expect(start([config(['one', 'two'])])).resolves.toEqual({ success: true });
   await expect(start([config(['two', 'one'])])).resolves.toEqual({ success: true });
   expect(selected.mock.calls.map(([definition]) => definition.version)).toEqual(['first', 'second']);
