@@ -92,11 +92,18 @@ const GrpcQueryUrl = ({
   const protoFileManagement = useProtoFileManagement(collection);
   const reflectionManagement = useReflectionManagement(item, collection.uid);
 
-  const onMethodSelect = ({
-    path,
-    type
-  }: any) => {
-    if (isConnectionActive) {
+  const updateSelectedMethod = ({ path, type }: any) => {
+    selectedMethodRef.current = path ? { path, type } : null;
+    dispatch(updateRequestMethod({
+      method: path,
+      methodType: type,
+      itemUid: item.uid,
+      collectionUid: collection.uid
+    }));
+  };
+
+  const onMethodSelect = ({ path, type }: any) => {
+    if (connectionActiveRef.current) {
       cancelGrpcConnection(item.uid)
         .then(() => {
           toast.success('gRPC connection cancelled');
@@ -106,13 +113,7 @@ const GrpcQueryUrl = ({
         });
     }
 
-    selectedMethodRef.current = path ? { path, type } : null;
-    dispatch(updateRequestMethod({
-      method: path,
-      methodType: type,
-      itemUid: item.uid,
-      collectionUid: collection.uid
-    }));
+    updateSelectedMethod({ path, type });
   };
 
   const onMethodDropdownCreate = (ref: any) => methodDropdownRef.current = ref;
@@ -171,9 +172,9 @@ const GrpcQueryUrl = ({
     }
     const current = methods.find((descriptor) => descriptor.path === selected.path);
     if (!current) {
-      onMethodSelect({ path: '', type: '' });
+      updateSelectedMethod({ path: '', type: '' });
     } else if (current.type !== selected.type) {
-      onMethodSelect({ path: selected.path, type: current.type });
+      updateSelectedMethod({ path: selected.path, type: current.type });
     }
   };
 

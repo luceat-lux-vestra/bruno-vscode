@@ -141,7 +141,23 @@ test.describe('gRPC method search', () => {
             return Promise.resolve(result);
           }
           if (endpoint === 'grpc://127.0.0.1:3') {
-            return new Promise(resolve => { w.__releaseReflection = () => resolve(result); });
+            return new Promise(resolve => {
+              w.__releaseReflection = () => resolve({
+                ...result,
+                get methods() {
+                  // The hook reads the response; the obsolete picker must not consume its list.
+                  w.__obsoleteResponseRead = true;
+
+                  return new Proxy(result.methods, {
+                    get(target, property, receiver) {
+                      w.__obsoleteMethodsRead = true;
+
+                      return Reflect.get(target, property, receiver);
+                    }
+                  });
+                }
+              });
+            });
           }
           if (endpoint === 'grpc://127.0.0.1:4') {
             return new Promise(resolve => { w.__releaseNewReflection = () => resolve({
@@ -183,10 +199,9 @@ test.describe('gRPC method search', () => {
       await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseNewReflection)).toBe('function');
       await expect(refresh).toContainClass('animate-spin');
       // The obsolete completion must neither populate methods nor settle the new load.
-      await editor.evaluate(async () => {
-        (window as any).__releaseReflection();
-        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-      });
+      await editor.evaluate(() => (window as any).__releaseReflection());
+      await expect.poll(() => editor.evaluate(() => (window as any).__obsoleteResponseRead)).toBe(true);
+      expect(await editor.evaluate(() => Boolean((window as any).__obsoleteMethodsRead))).toBe(false);
       await expect(refresh).toContainClass('animate-spin');
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
       await editor.evaluate(() => (window as any).__releaseNewReflection());
@@ -194,6 +209,7 @@ test.describe('gRPC method search', () => {
       await grpc.methodDropdownTrigger().click();
       await expect(grpc.methodItem('NewRun')).toBeVisible();
       await expect(grpc.methodItems()).toHaveCount(1);
+      expect(await editor.evaluate(() => Boolean((window as any).__obsoleteMethodsRead))).toBe(false);
       await closeAndDelete('ReflectionUrl');
     });
 
