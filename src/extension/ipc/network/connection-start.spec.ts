@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import path from 'path';
-import { mkdtemp, writeFile, symlink, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, symlink, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { registerWsEventHandlers } from './ws-event-handlers';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
@@ -9,6 +9,11 @@ const { handlers, read, connect, queue, status, discover, selected } = vi.hoiste
   handlers: new Map<string, (args: unknown[]) => Promise<unknown>>(),
   discover: vi.fn(), read: vi.fn(), connect: vi.fn(), queue: vi.fn(), status: vi.fn(), selected: vi.fn()
 }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, realpath: vi.fn(actual.realpath) };
+});
 
 vi.mock('../handlers', () => ({ registerHandler: handlers.set.bind(handlers), sendToWebview: vi.fn() }));
 vi.mock('../../store/runtime-variables', () => ({ getRuntimeVariables: () => ({}) }));
@@ -376,4 +381,28 @@ it('uses the host proto picker cache only for the same ordered imports', async (
   await expect(refresh([{ ...params, includeDirs: ['two', 'one'] }])).resolves.toMatchObject({ success: true, methods: [{ version: 'second' }, { version: 'second' }, { version: 'second' }] });
   await expect(refresh([{ ...params, refresh: true }])).resolves.toMatchObject({ success: true, methods: [{ version: 'refresh' }, { version: 'refresh' }, { version: 'refresh' }] });
   expect(discover).toHaveBeenCalledTimes(3);
+});
+
+it('bypasses proto discovery cache when an unused include path identity is inaccessible', async () => {
+  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-identity-'));
+  try {
+    const proto = path.join(pathname, 'service.proto');
+    const include = path.join(pathname, 'inaccessible');
+    await writeFile(proto, 'syntax = "proto3";');
+    const denied = Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+    const picker = handlers.get('grpc:load-methods-proto')!;
+    const params = { filePath: proto, includeDirs: [include], refresh: false };
+    discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+    for (const version of ['first', 'second']) {
+      vi.mocked(realpath).mockResolvedValueOnce(proto).mockRejectedValueOnce(denied);
+      await expect(picker([params])).resolves.toMatchObject({
+        success: true, methods: [{ version }, { version }, { version }]
+      });
+    }
+    expect(discover).toHaveBeenCalledTimes(2);
+    expect(discover).toHaveBeenNthCalledWith(1, 'proto', proto, [include]);
+    expect(discover).toHaveBeenNthCalledWith(2, 'proto', proto, [include]);
+  } finally {
+    await rm(pathname, { recursive: true, force: true });
+  }
 });

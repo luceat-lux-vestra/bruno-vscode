@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { requestUrlChanged, updateRequestMethod, updateRequestProtoPath } from 'providers/ReduxStore/slices/collections';
 import { saveRequest, generateGrpcurlCommand } from 'providers/ReduxStore/slices/collections/actions';
@@ -67,7 +67,7 @@ const GrpcQueryUrl = ({
 
   const methodDropdownRef = useRef(null);
   const protoDropdownRef = useRef(null);
-  const haveFetchedMethodsRef = useRef(false);
+  const selectedProtoPathRef = useRef(protoFilePath);
   const methodLoadGeneration = useRef(0);
 
   const protoFileManagement = useProtoFileManagement(collection);
@@ -128,7 +128,7 @@ const GrpcQueryUrl = ({
       }, 0);
     }
 
-    if (!protoFilePath && value) {
+    if (!selectedProtoPathRef.current && value) {
       setIsReflectionMode(true);
       handleReflection(finalUrl);
     }
@@ -172,6 +172,10 @@ const GrpcQueryUrl = ({
 
   const handleProtoFileLoad = async (filePath: any, isManualRefresh = false) => {
     const generation = ++methodLoadGeneration.current;
+    // Selection is authoritative immediately, even while discovery is pending.
+    selectedProtoPathRef.current = filePath;
+    setProtoFilePath(filePath);
+    setIsReflectionMode(false);
     setGrpcMethods([]);
     const { methods, error } = await protoFileManagement.loadMethodsFromProtoFile(filePath, isManualRefresh);
     if (generation !== methodLoadGeneration.current) return;
@@ -183,9 +187,7 @@ const GrpcQueryUrl = ({
       return;
     }
 
-    setProtoFilePath(filePath);
     setGrpcMethods(methods);
-    setIsReflectionMode(false);
 
     toast.success(`Loaded ${methods.length} gRPC methods from proto file`);
 
@@ -274,6 +276,7 @@ const GrpcQueryUrl = ({
     ++methodLoadGeneration.current;
     setIsReflectionMode(!isReflectionMode);
     if (!isReflectionMode) {
+      selectedProtoPathRef.current = '';
       setProtoFilePath('');
       dispatch(updateRequestProtoPath({
         protoPath: '',
@@ -290,24 +293,27 @@ const GrpcQueryUrl = ({
     }
   };
 
-  const debouncedOnUrlChange = debounce(onUrlChange, 1000);
+  const onUrlChangeRef = useRef(onUrlChange);
+  useEffect(() => { onUrlChangeRef.current = onUrlChange; });
+  const debouncedOnUrlChange = useMemo(
+    () => debounce((value: string) => onUrlChangeRef.current(value), 1000),
+    []
+  );
 
   useEffect(() => {
-    if (haveFetchedMethodsRef.current) {
-      return;
+    if (selectedProtoPathRef.current) {
+      handleProtoFileLoad(selectedProtoPathRef.current);
+    } else if (url) {
+      setIsReflectionMode(true);
+      handleReflection(url);
     }
-    haveFetchedMethodsRef.current = true;
-
-    if (protoFilePath) {
-      setIsReflectionMode(false);
-      handleProtoFileLoad(protoFilePath);
-      return;
-    }
-    if (!url) return;
-    setIsReflectionMode(true);
-    handleReflection(url);
-    return () => { ++methodLoadGeneration.current; };
-  }, []);
+    // StrictMode replays setup; invalidate old completions on every cleanup
+    // without preventing the next setup from loading the current source.
+    return () => {
+      ++methodLoadGeneration.current;
+      debouncedOnUrlChange.cancel();
+    };
+  }, [debouncedOnUrlChange]);
 
   return (
     <StyledWrapper className="flex items-center relative" data-testid="grpc-query-url-container">
