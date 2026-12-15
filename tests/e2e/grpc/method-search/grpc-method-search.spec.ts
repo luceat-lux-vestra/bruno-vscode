@@ -140,6 +140,11 @@ test.describe('gRPC method search', () => {
           if (endpoint === 'grpc://localhost:3') {
             return new Promise(resolve => { w.__releaseReflection = () => resolve(result); });
           }
+          if (endpoint === 'grpc://localhost:4') {
+            return new Promise(resolve => { w.__releaseNewReflection = () => resolve({
+              methods: [{ path: '/review.Echo/NewRun', type: 'unary' }], error: null
+            }); });
+          }
 
           return Promise.resolve({ methods: [], error: null });
         };
@@ -159,13 +164,26 @@ test.describe('gRPC method search', () => {
 
       await replaceUrl('grpc://localhost:3');
       await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseReflection)).toBe('function');
-      await clearUrl();
       const refresh = grpc.refreshMethodsIcon();
       await expect(refresh).toContainClass('animate-spin');
-      await editor.evaluate(() => (window as any).__releaseReflection());
-      // Observe discovery's loading state rather than a fixed number of frames.
+      await clearUrl();
       await expect(refresh).not.toContainClass('animate-spin');
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
+      await replaceUrl('grpc://localhost:4');
+      await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseNewReflection)).toBe('function');
+      await expect(refresh).toContainClass('animate-spin');
+      // The obsolete completion must neither populate methods nor settle the new load.
+      await editor.evaluate(async () => {
+        (window as any).__releaseReflection();
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      });
+      await expect(refresh).toContainClass('animate-spin');
+      await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
+      await editor.evaluate(() => (window as any).__releaseNewReflection());
+      await expect(refresh).not.toContainClass('animate-spin');
+      await grpc.methodDropdownTrigger().click();
+      await expect(grpc.methodItem('NewRun')).toBeVisible();
+      await expect(grpc.methodItems()).toHaveCount(1);
       await closeAndDelete('ReflectionUrl');
     });
 
