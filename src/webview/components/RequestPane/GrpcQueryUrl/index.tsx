@@ -110,7 +110,7 @@ const GrpcQueryUrl = ({
     const editor = editorRef.current.editor;
     const cursor = editor.getCursor();
 
-    const finalUrl = value?.trim() || value;
+    const finalUrl = value.trim();
 
     dispatch(
       requestUrlChanged({
@@ -128,16 +128,24 @@ const GrpcQueryUrl = ({
       }, 0);
     }
 
-    if (!selectedProtoPathRef.current && value) {
+    if (!selectedProtoPathRef.current) {
+      // Invalidate the old endpoint immediately, not after the debounce.
+      const generation = ++methodLoadGeneration.current;
+      setGrpcMethods([]);
       setIsReflectionMode(true);
-      handleReflection(finalUrl);
+      debouncedReflection.cancel();
+      if (finalUrl) {
+        debouncedReflection(finalUrl, generation);
+      }
     }
   };
 
   const handleReflection = async (url: any, isManualRefresh = false) => {
     const generation = ++methodLoadGeneration.current;
     setGrpcMethods([]);
-    const { methods, error } = await reflectionManagement.loadMethodsFromReflection(url, isManualRefresh);
+    const endpoint = url?.trim();
+    if (!endpoint) return;
+    const { methods, error } = await reflectionManagement.loadMethodsFromReflection(endpoint, isManualRefresh);
     if (generation !== methodLoadGeneration.current) return;
 
     if (error) {
@@ -283,9 +291,7 @@ const GrpcQueryUrl = ({
         itemUid: item.uid,
         collectionUid: collection.uid
       }));
-      if (url) {
-        handleReflection(url);
-      }
+      handleReflection(url);
     } else {
       setGrpcMethods([]);
       setSelectedGrpcMethod(null);
@@ -293,10 +299,14 @@ const GrpcQueryUrl = ({
     }
   };
 
-  const onUrlChangeRef = useRef(onUrlChange);
-  useEffect(() => { onUrlChangeRef.current = onUrlChange; });
-  const debouncedOnUrlChange = useMemo(
-    () => debounce((value: string) => onUrlChangeRef.current(value), 1000),
+  const handleReflectionRef = useRef(handleReflection);
+  useEffect(() => { handleReflectionRef.current = handleReflection; });
+  const debouncedReflection = useMemo(
+    () => debounce((endpoint: string, generation: number) => {
+      if (generation === methodLoadGeneration.current && !selectedProtoPathRef.current) {
+        void handleReflectionRef.current(endpoint);
+      }
+    }, 1000),
     []
   );
 
@@ -311,9 +321,9 @@ const GrpcQueryUrl = ({
     // without preventing the next setup from loading the current source.
     return () => {
       ++methodLoadGeneration.current;
-      debouncedOnUrlChange.cancel();
+      debouncedReflection.cancel();
     };
-  }, [debouncedOnUrlChange]);
+  }, [debouncedReflection]);
 
   return (
     <StyledWrapper className="flex items-center relative" data-testid="grpc-query-url-container">
@@ -328,7 +338,7 @@ const GrpcQueryUrl = ({
           value={url}
           onSave={onSave}
           theme={storedTheme}
-          onChange={(newValue: string) => debouncedOnUrlChange(newValue)}
+          onChange={onUrlChange}
           onRun={handleRun}
           collection={collection}
           highlightPathParams={true}
