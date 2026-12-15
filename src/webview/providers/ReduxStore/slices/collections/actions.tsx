@@ -1804,9 +1804,8 @@ const grpcDiscoveryContext = (collection: AppCollection, item: AppItem, url?: st
     uid: ancestor.uid, type: ancestor.type, pathname: ancestor.pathname,
     root: ancestor.root, draft: ancestor.draft, items: children
   } as AppItem], [itemCopy]);
-  const collectionCopy = {
-    ...collection, items, timeline: undefined
-  };
+  const { timeline, ...metadata } = collection;
+  const collectionCopy: AppCollection = { ...metadata, items };
 
   return { itemCopy, collectionCopy };
 };
