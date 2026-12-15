@@ -12,10 +12,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+  # Fork-only validation. Never merge this overlay into the contribution.
+  native-network:
+    name: Network lifecycle (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -26,25 +31,8 @@ jobs:
           node-version: 22
           cache: 'npm'
 
-      # The @usebruno packages pin each other at exact versions, so a nested copy means
-      # a partial update (e.g. Dependabot ran while a release was still being published).
-      - name: Check @usebruno packages are not duplicated
-        run: |
-          NESTED=$(jq -r '.packages | keys[] | select(test("/node_modules/@usebruno/"))' package-lock.json)
-          if [ -n "$NESTED" ]; then
-            echo "$NESTED"
-            echo "::error title=Duplicate @usebruno packages::Nested @usebruno copies in package-lock.json; bump the whole @usebruno set to matching versions"
-            exit 1
-          fi
-
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Unit tests
-        run: npm test
-
-      - name: Package VSIX
-        run: npm run package
+      - name: Network lifecycle and platform tests
+        run: npm test -- src/extension/ipc/network/aws-credential-process.spec.ts src/extension/ipc/network/system-proxy-discovery.spec.ts src/extension/ipc/network/proxy-utils.spec.ts src/extension/ipc/network/connection-start.spec.ts
