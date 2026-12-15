@@ -6,6 +6,7 @@ import cloneDeep from 'lodash/cloneDeep';
 import filter from 'lodash/filter';
 import find from 'lodash/find';
 import get from 'lodash/get';
+import isEqual from 'lodash/isEqual';
 import set from 'lodash/set';
 import trim from 'lodash/trim';
 import type { RootState, AppDispatch } from 'providers/ReduxStore/index';
@@ -179,7 +180,8 @@ import {
   addCollectionVar,
   updateCollectionVar,
   updatePathParam,
-  scriptUpdateCollectionVars
+  scriptUpdateCollectionVars,
+  updateRequestBody
 } from './index';
 
 import { each, omit } from 'lodash';
@@ -1787,7 +1789,7 @@ export const newWsRequest = (params: NewWsRequestParams): ThunkAction<Promise<vo
   });
 };
 
-export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: string, url: string): ThunkAction<Promise<void>> => async (dispatch, getState) => {
+export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: string, url: string, refresh = true): ThunkAction<Promise<void>> => async (dispatch, getState) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
   const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
@@ -1797,7 +1799,9 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
       return reject(new Error('Collection not found'));
     }
 
-    const itemCopy = safeCloneItem(item);
+    const currentItem = findItemInCollection(collection, item.uid);
+    if (!currentItem) return reject(new Error('Request not found'));
+    const itemCopy = safeCloneItem(currentItem);
     const requestItem = itemCopy.draft ? itemCopy.draft : itemCopy;
     requestItem.request.url = url;
     const collectionCopy = safeCloneCollection(collection);
@@ -1827,11 +1831,99 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
         request: requestItem,
         collection: collectionCopy,
         environment,
-        runtimeVariables
+        runtimeVariables,
+        refresh
       })
       .then(resolve)
       .catch(reject);
   });
+};
+
+// Match the inputs used by the host's local-schema and reflection paths.
+// Do not compare the whole collection: sibling response/timeline changes
+// do not change the schema, and local proto generation does not use TLS or
+// environment variables.
+const grpcSampleSourceInputs = (collection: AppCollection, item: AppItem, state: RootState, local: boolean) => {
+  if (local) {
+    const imports = get(collection, 'brunoConfig.protobuf.importPaths', []) as Array<{ path: string; enabled?: boolean }>;
+    return {
+      pathname: collection.pathname,
+      imports: imports.filter(entry => entry.enabled).map(entry => entry.path)
+    };
+  }
+  const globalState = state.globalEnvironments;
+  return {
+    pathname: collection.pathname,
+    root: get(collection, 'draft.root') ?? collection.root,
+    // Host preparation merges the ancestor folders' headers, auth and vars.
+    // Include identities as well so moving the request invalidates its inputs.
+    ancestors: getTreePathFromCollectionToItem(collection, item)
+      .filter((ancestor: AppItem) => ancestor.type === 'folder')
+      .map((ancestor: AppItem) => [ancestor.uid, get(ancestor, 'draft.root') ?? get(ancestor, 'root')]),
+    brunoConfig: collection.brunoConfig,
+    draftConfig: get(collection, 'draft.brunoConfig'),
+    activeEnvironmentUid: collection.activeEnvironmentUid,
+    environment: findEnvironmentInCollection(collection, collection.activeEnvironmentUid),
+    activeGlobalEnvironmentUid: globalState.activeGlobalEnvironmentUid,
+    globalVariables: getGlobalEnvironmentVariables(globalState),
+    runtimeVariables: get(collection, 'runtimeVariables'),
+    oauth2Credentials: get(collection, 'oauth2Credentials'),
+    processEnvVariables: get(collection, 'processEnvVariables'),
+    promptVariables: get(collection, 'promptVariables'),
+    globalEnvSecrets: get(collection, 'globalEnvSecrets')
+  };
+};
+
+export const generateGrpcSampleForRequest = (
+  item: AppItem, collectionUid: string, methodPath: string, existingMessage: string, messageIndex: number
+): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {
+  const state = getState();
+  const collection = findCollectionByUid(state.collections.collections, collectionUid);
+  if (!collection) {
+    throw new Error('Collection not found');
+  }
+  const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
+  const currentItem = findItemInCollection(collection, item.uid);
+  const initialRequest = currentItem?.draft?.request ?? currentItem?.request;
+  const messages = get(initialRequest, 'body.grpc') as Array<{ name?: string; content?: string }> | undefined;
+  if (!initialRequest || !messages?.[messageIndex] || messages[messageIndex].content !== existingMessage) {
+    return { success: false, cancelled: true };
+  }
+  const local = Boolean(get(initialRequest, 'protoPath'));
+  const sourceInputs = grpcSampleSourceInputs(collection, currentItem!, state, local);
+  const itemCopy = safeCloneItem(currentItem);
+  const collectionCopy = safeCloneCollection(collection);
+  collectionCopy.globalEnvironmentVariables = getGlobalEnvironmentVariables({
+    globalEnvironments, activeGlobalEnvironmentUid
+  });
+  if (!local) {
+    try {
+      collectionCopy.promptVariables = await extractPromptVariablesForRequest(itemCopy, collectionCopy) ?? {};
+    } catch (error) {
+      if (error === 'cancelled') return { success: false, cancelled: true };
+      throw error;
+    }
+  }
+  const environment = findEnvironmentInCollection(collectionCopy, collectionCopy.activeEnvironmentUid);
+  const result = await window.ipcRenderer.invoke('grpc:generate-sample-message', {
+    methodPath, existingMessage, options: { arraySize: 2 },
+    request: itemCopy.draft ? itemCopy.draft : itemCopy,
+    collection: collectionCopy, environment
+  }) as { success: boolean; message?: string; error?: string };
+  if (!result.success) return result;
+  const latestState = getState();
+  const latest = findCollectionByUid(latestState.collections.collections, collectionUid);
+  const latestItem = latest && findItemInCollection(latest, item.uid);
+  const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
+  // Discard delayed results rather than overwriting edits or a changed schema.
+  if (!latest || !latestItem || latestRequest !== initialRequest ||
+    !isEqual(sourceInputs, grpcSampleSourceInputs(latest, latestItem, latestState, local))) {
+    return { success: false, error: 'Request changed during sample generation; retry' };
+  }
+  const updated = [...messages];
+  updated[messageIndex] = { ...updated[messageIndex], content: result.message ?? '' };
+  dispatch(updateRequestBody({ collectionUid, itemUid: item.uid, content: updated }));
+  return result;
 };
 
 export const generateGrpcurlCommand = (item: AppItem, collectionUid: string): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {
