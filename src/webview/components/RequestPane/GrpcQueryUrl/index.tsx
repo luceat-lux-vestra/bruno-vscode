@@ -55,6 +55,7 @@ const GrpcQueryUrl = ({
   const isConnectionActive = useSelector((state: any) => state.collections.activeConnections.includes(item.uid));
 
   const [grpcMethods, setGrpcMethods] = useState([]);
+  const [isLoadingMethods, setIsLoadingMethods] = useState(false);
   const selectedGrpcMethod = method ? { path: method, type } : null;
   // Read the latest committed request rather than a discovery's captured selection.
   const selectedMethodRef = useRef(selectedGrpcMethod);
@@ -146,6 +147,7 @@ const GrpcQueryUrl = ({
     if (!selectedProtoPathRef.current && !explicitProtoModeRef.current) {
       // Invalidate the old endpoint immediately, not after the debounce.
       const generation = ++methodLoadGeneration.current;
+      setIsLoadingMethods(false);
       setGrpcMethods([]);
       debouncedReflection.cancel();
       if (finalUrl) {
@@ -174,12 +176,15 @@ const GrpcQueryUrl = ({
     const endpoint = url?.trim();
     reflectionUrlRef.current = endpoint ?? '';
     if (!endpoint) {
+      setIsLoadingMethods(false);
       return;
     }
+    setIsLoadingMethods(true);
     const { methods, error } = await reflectionManagement.loadMethodsFromReflection(endpoint, isManualRefresh);
     if (generation !== methodLoadGeneration.current) {
       return;
     }
+    setIsLoadingMethods(false);
 
     if (error) {
       toast.error(`Failed to load gRPC methods: ${(error as Error).message || 'Unknown error'}`);
@@ -210,10 +215,12 @@ const GrpcQueryUrl = ({
     setProtoFilePath(filePath);
     setIsReflectionMode(false);
     setGrpcMethods([]);
+    setIsLoadingMethods(true);
     const { methods, error } = await protoFileManagement.loadMethodsFromProtoFile(filePath);
     if (generation !== methodLoadGeneration.current) {
       return;
     }
+    setIsLoadingMethods(false);
 
     if (error) {
       console.error('Failed to load gRPC methods:', error);
@@ -293,6 +300,7 @@ const GrpcQueryUrl = ({
     ++methodLoadGeneration.current;
     debouncedReflection.cancel();
     explicitProtoModeRef.current = isReflectionMode;
+    setIsLoadingMethods(false);
     setIsReflectionMode(!isReflectionMode);
     if (!isReflectionMode) {
       selectedProtoPathRef.current = '';
@@ -428,7 +436,7 @@ const GrpcQueryUrl = ({
               color={theme.requestTabs.icon.color}
               strokeWidth={1.5}
               size={20}
-              className={`${(isReflectionMode ? reflectionManagement.isLoadingMethods : protoFileManagement.isLoadingMethods) ? 'animate-spin' : 'cursor-pointer'}`}
+              className={`${isLoadingMethods ? 'animate-spin' : 'cursor-pointer'}`}
               data-testid="refresh-methods-icon"
             />
             <span className="infotip-text text-xs">

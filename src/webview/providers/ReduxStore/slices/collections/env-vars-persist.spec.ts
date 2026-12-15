@@ -205,3 +205,33 @@ test('does not invoke sample discovery with inputs changed while prompting', asy
   expect(invoke).not.toHaveBeenCalled();
   expect(dispatch).not.toHaveBeenCalled();
 });
+
+test('blank reflection URL settles without prompting or invoking discovery; local proto remains URL-free', async () => {
+  const { generateGrpcSampleForRequest } = await import('./actions');
+  const item = { uid: 'grpc', type: 'grpc-request', request: {
+    url: '', method: '/test', body: { mode: 'grpc', grpc: [{ content: '{}' }] }
+  } };
+  const state = makeState([]);
+  state.collections.collections[0].items = [item];
+  state.collections.collections[0].brunoConfig = { clientCertificates: { certs: [{ domain: 'localhost' }] } };
+  state.globalEnvironments = { globalEnvironments: [], activeGlobalEnvironmentUid: null };
+  const prompt = vi.fn();
+  (globalThis as any).window.promptForVariables = prompt;
+  const dispatch = vi.fn();
+  await expect(generateGrpcSampleForRequest(item as any, COLLECTION_UID, '/test', '{}', 0)(dispatch, () => state))
+    .resolves.toMatchObject({ success: false, error: 'A reflection URL is required' });
+  expect(prompt).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+  expect(dispatch).not.toHaveBeenCalled();
+
+  const local = { ...item, request: { ...item.request, protoPath: 'service.proto' } };
+  state.collections.collections[0].items = [local];
+  invoke.mockResolvedValueOnce({ success: true, message: '{"sample":true}' });
+  await expect(generateGrpcSampleForRequest(local as any, COLLECTION_UID, '/test', '{}', 0)(dispatch, () => state))
+    .resolves.toMatchObject({ success: true, message: '{"sample":true}' });
+  expect(prompt).not.toHaveBeenCalled();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('grpc:generate-sample-message', expect.objectContaining({
+    request: expect.objectContaining({ request: expect.objectContaining({ url: '', protoPath: 'service.proto' }) })
+  }));
+  expect(dispatch).toHaveBeenCalledOnce();
+});
