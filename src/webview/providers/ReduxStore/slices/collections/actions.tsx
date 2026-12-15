@@ -182,7 +182,8 @@ import {
   addCollectionVar,
   updateCollectionVar,
   updatePathParam,
-  scriptUpdateCollectionVars
+  scriptUpdateCollectionVars,
+  updateRequestBody
 } from './index';
 
 import { each, omit } from 'lodash';
@@ -1842,31 +1843,51 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
 };
 
 export const generateGrpcSampleForRequest = (
-  item: AppItem, collectionUid: string, methodPath: string, existingMessage: string
-): ThunkAction<Promise<unknown>> => async (_dispatch, getState) => {
+  item: AppItem, collectionUid: string, methodPath: string, existingMessage: string, messageIndex: number
+): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
   if (!collection) {
     throw new Error('Collection not found');
   }
   const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
-  const itemCopy = safeCloneItem(item);
+  const currentItem = findItemInCollection(collection, item.uid);
+  const initialRequest = currentItem?.draft?.request ?? currentItem?.request;
+  const messages = get(initialRequest, 'body.grpc') as Array<{ name?: string; content?: string }> | undefined;
+  if (!initialRequest || !messages?.[messageIndex] || messages[messageIndex].content !== existingMessage) {
+    return { success: false, cancelled: true };
+  }
+  const itemCopy = safeCloneItem(currentItem);
   const collectionCopy = safeCloneCollection(collection);
   collectionCopy.globalEnvironmentVariables = getGlobalEnvironmentVariables({
     globalEnvironments, activeGlobalEnvironmentUid
   });
-  try {
-    collectionCopy.promptVariables = await extractPromptVariablesForRequest(itemCopy, collectionCopy) ?? {};
-  } catch (error) {
-    if (error === 'cancelled') return { success: false, cancelled: true };
-    throw error;
+  if (!get(initialRequest, 'protoPath')) {
+    try {
+      collectionCopy.promptVariables = await extractPromptVariablesForRequest(itemCopy, collectionCopy) ?? {};
+    } catch (error) {
+      if (error === 'cancelled') return { success: false, cancelled: true };
+      throw error;
+    }
   }
   const environment = findEnvironmentInCollection(collectionCopy, collectionCopy.activeEnvironmentUid);
-  return window.ipcRenderer.invoke('grpc:generate-sample-message', {
+  const result = await window.ipcRenderer.invoke('grpc:generate-sample-message', {
     methodPath, existingMessage, options: { arraySize: 2 },
     request: itemCopy.draft ? itemCopy.draft : itemCopy,
     collection: collectionCopy, environment
-  });
+  }) as { success: boolean; message?: string; error?: string };
+  if (!result.success) return result;
+  const latest = findCollectionByUid(getState().collections.collections, collectionUid);
+  const latestItem = latest && findItemInCollection(latest, item.uid);
+  const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
+  // Discard delayed results rather than overwriting edits or a changed schema.
+  if (latestRequest !== initialRequest) {
+    return { success: false, error: 'Request changed during sample generation; retry' };
+  }
+  const updated = [...messages];
+  updated[messageIndex] = { ...updated[messageIndex], content: result.message ?? '' };
+  dispatch(updateRequestBody({ collectionUid, itemUid: item.uid, content: updated }));
+  return result;
 };
 
 export const generateGrpcurlCommand = (item: AppItem, collectionUid: string): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {
