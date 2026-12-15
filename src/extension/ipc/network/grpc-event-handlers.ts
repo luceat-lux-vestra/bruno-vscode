@@ -13,7 +13,6 @@ import { getPreferences } from '../../store/preferences';
 import { getRuntimeVariables } from '../../store/runtime-variables';
 import { setAuthHeaders, applyWsseHeader } from './prepare-request';
 import { interpolateString } from './interpolate-string';
-import { normalizeAndResolvePath } from '../../utils/filesystem';
 
 interface GrpcBody {
   mode?: string;
@@ -243,8 +242,11 @@ const registerGrpcEventHandlers = (): void => {
   // this source. A cache eviction must not make an older result current.
   const pendingDiscoveries = new Map<string, { count: number; published: number }>();
   let discoveryGeneration = 0;
-  const resolveProtoPath = (filePath: string, basePath: string) =>
-    normalizeAndResolvePath(path.resolve(basePath, filePath));
+  // Preserve the selected path, including chained symlinks, for the loader.
+  const resolveProtoPath = (filePath: string, basePath: string) => {
+    if (!filePath.trim()) throw new Error('A proto path is required');
+    return path.resolve(basePath, filePath);
+  };
   const protoImportDirs = (collection: Collection) =>
     (collection.brunoConfig?.protobuf?.importPaths ?? [])
       .filter((entry) => entry.enabled)
@@ -297,7 +299,7 @@ const registerGrpcEventHandlers = (): void => {
   };
 
   const resolveMethod = async (
-    request: PreparedGrpcRequest, collection: Collection, tls: Record<string, unknown>,
+    request: Pick<PreparedGrpcRequest, 'protoPath' | 'url' | 'headers'>, collection: Collection, tls: Record<string, unknown>,
     method: string, signal?: AbortSignal
   ) => {
     const protoPath = request.protoPath
@@ -310,7 +312,7 @@ const registerGrpcEventHandlers = (): void => {
       const entry = await discoverSource(source, discovery, () => protoPath
         ? discovery.loadMethodsFromProtoFile(protoPath, includeDirs)
         : discovery.loadMethodsFromReflection({
-          request: request,
+          request,
           collectionUid: collection.uid,
           ...tls,
           sendEvent: () => {}
@@ -576,13 +578,13 @@ const registerGrpcEventHandlers = (): void => {
   });
 
   registerHandler('grpc:load-methods-proto', async (args) => {
-    const [params] = args as [{ filePath: string; includeDirs?: string[] }];
+    const [params] = args as [{ filePath: string; includeDirs?: string[]; basePath?: string }];
 
-    const { filePath, includeDirs } = params;
+    const { filePath, includeDirs, basePath = process.cwd() } = params;
 
     try {
-      const absolutePath = resolveProtoPath(filePath, process.cwd());
-      const imports = (includeDirs ?? []).map((directory) => path.resolve(directory));
+      const absolutePath = resolveProtoPath(filePath, basePath);
+      const imports = (includeDirs ?? []).map((directory) => resolveProtoPath(directory, basePath));
       const source = protoSource(absolutePath, imports);
       const discovery = new GrpcClient(() => {});
       const entry = await discoverSource(source, discovery, () => discovery.loadMethodsFromProtoFile(absolutePath, imports));
@@ -605,39 +607,48 @@ const registerGrpcEventHandlers = (): void => {
     try {
       let methodMetadata = options.methodMetadata;
       if (request && collection) {
-        const runtimeVariables = getRuntimeVariables(collection.uid);
-        const requestCopy = cloneDeep(request);
-        const prepared = await prepareGrpcRequest(requestCopy, collection, environment ?? null, runtimeVariables);
-        if (prepared.method !== methodPath) {
+        const raw = request.draft ? request.draft.request : request.request;
+        if (!raw || raw.method !== methodPath) {
           throw new Error('Selected gRPC method changed; retry sample generation');
         }
-        const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
-        if (!protocolRegex.test(prepared.url)) {
-          prepared.url = `http://${prepared.url}`;
+        if (raw.protoPath) {
+          // Local schema generation does not require transport credentials.
+          methodMetadata = await resolveMethod({ protoPath: raw.protoPath, url: raw.url, headers: {} }, collection, {}, methodPath);
+        } else {
+          const runtimeVariables = getRuntimeVariables(collection.uid);
+          const requestCopy = cloneDeep(request);
+          const prepared = await prepareGrpcRequest(requestCopy, collection, environment ?? null, runtimeVariables);
+          if (prepared.method !== methodPath) {
+            throw new Error('Selected gRPC method changed; retry sample generation');
+          }
+          const protocolRegex = /^([-+\w]{1,25})(:?\/\/|:)/;
+          if (!protocolRegex.test(prepared.url)) {
+            prepared.url = `http://${prepared.url}`;
+          }
+          const certsAndProxyConfig = await getCertsAndProxyConfig({
+            collectionUid: collection.uid,
+            collection: collection as never,
+            request: prepared as never,
+            envVars: prepared.envVars,
+            runtimeVariables,
+            processEnvVars: prepared.processEnvVars,
+            collectionPath: collection.pathname,
+            globalEnvironmentVariables: collection.globalEnvironmentVariables
+          });
+          await configureRequest(
+            prepared, requestCopy, collection, prepared.envVars, runtimeVariables,
+            prepared.processEnvVars, prepared.promptVariables, certsAndProxyConfig
+          );
+          const fields = certsAndProxyConfig.httpsAgentRequestFields;
+          const tls = {
+            rootCertificate: fields.ca, privateKey: fields.key, certificateChain: fields.cert,
+            passphrase: fields.passphrase, pfx: fields.pfx,
+            verifyOptions: { rejectUnauthorized: fields.rejectUnauthorized !== false }
+          };
+          // Never trust a renderer URL/path-only metadata cache for a contextual
+          // request. Resolve the same source and method as invocation.
+          methodMetadata = await resolveMethod(prepared, collection, tls, methodPath);
         }
-        const certsAndProxyConfig = await getCertsAndProxyConfig({
-          collectionUid: collection.uid,
-          collection: collection as never,
-          request: prepared as never,
-          envVars: prepared.envVars,
-          runtimeVariables,
-          processEnvVars: prepared.processEnvVars,
-          collectionPath: collection.pathname,
-          globalEnvironmentVariables: collection.globalEnvironmentVariables
-        });
-        await configureRequest(
-          prepared, requestCopy, collection, prepared.envVars, runtimeVariables,
-          prepared.processEnvVars, prepared.promptVariables, certsAndProxyConfig
-        );
-        const fields = certsAndProxyConfig.httpsAgentRequestFields;
-        const tls = {
-          rootCertificate: fields.ca, privateKey: fields.key, certificateChain: fields.cert,
-          passphrase: fields.passphrase, pfx: fields.pfx,
-          verifyOptions: { rejectUnauthorized: fields.rejectUnauthorized !== false }
-        };
-        // Never trust a renderer URL/path-only metadata cache for a contextual
-        // request. Resolve the same source and method as invocation.
-        methodMetadata = await resolveMethod(prepared, collection, tls, methodPath);
       }
       if (!methodMetadata) {
         throw new Error('gRPC sample generation requires method metadata or request context');

@@ -3,7 +3,7 @@ import { describe, test, expect, vi } from 'vitest';
 vi.mock('vscode', () => ({}));
 
 const { default: collectionsReducer, runRequestEvent, initRunRequestEvent, runFolderEvent, requestCancelled, responseReceived,
-  testResultsReceived, assertionResultsReceived, preRequestTestResultsReceived, postResponseTestResultsReceived } = await import('./index');
+  testResultsReceived, assertionResultsReceived, preRequestTestResultsReceived, postResponseTestResultsReceived, updateRequestProtoPath } = await import('./index');
 
 const ERROR_CONTEXT = {
   errorType: 'Error',
@@ -295,4 +295,13 @@ test('nested phase results belong to the current parent run and preserve indepen
   const retry = collectionsReducer(state, initRunRequestEvent({ ...key, requestUid: 'retry' }));
   expect(itemOf(retry).nestedScriptTestResults).toEqual([]);
   expect(collectionsReducer(retry, preRequestTestResultsReceived(nested('nested-1', [{ uid: 'late' }])))).toBe(retry);
+});
+
+test('stores and clears the canonical proto selection', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  const state = makeState({ uid: 'req-1', type: 'grpc-request', request: { url: 'grpc://test', protoPath: 'old.proto', body: { mode: 'grpc', grpc: [] } } });
+  const selected = collectionsReducer(state, updateRequestProtoPath({ ...key, protoPath: 'new.proto' }));
+  expect(itemOf(selected).draft.request.protoPath).toBe('new.proto');
+  expect(itemOf(selected).draft.request.grpc).toBeUndefined();
+  expect(itemOf(collectionsReducer(selected, updateRequestProtoPath({ ...key, protoPath: '' }))).draft.request.protoPath).toBe('');
 });

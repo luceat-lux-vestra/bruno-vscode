@@ -135,22 +135,12 @@ const SingleGrpcMessage = ({
         return;
       }
 
-      const result = await dispatch(generateGrpcSampleForRequest(item, collection.uid, methodPath, content)) as unknown as {
+      const result = await dispatch(generateGrpcSampleForRequest(item, collection.uid, methodPath, content, index)) as unknown as {
         success: boolean; message?: string; error?: string; cancelled?: boolean
       };
       if (result.cancelled) return;
 
       if (result.success) {
-        const currentMessages = [...(body.grpc || [])];
-        currentMessages[index] = {
-          name: name ? name : `message ${index + 1}`,
-          content: result.message || ''
-        };
-        dispatch(updateRequestBody({
-          content: currentMessages,
-          itemUid: item.uid,
-          collectionUid: collection.uid
-        }));
         toast.success('Sample message generated');
       } else {
         toastError(new Error(result.error || 'Failed to generate sample message'));

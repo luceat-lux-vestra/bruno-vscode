@@ -1,5 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import path from 'path';
+import { mkdtemp, writeFile, symlink, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { registerWsEventHandlers } from './ws-event-handlers';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
 
@@ -308,4 +310,37 @@ it('retains explicit sample metadata without request context and rejects ambiguo
     .resolves.toEqual({ success: true, message: JSON.stringify({ version: 'explicit' }, null, 2) });
   await expect(sample([{ methodPath: '/test' }])).resolves.toMatchObject({ success: false });
   expect(discover).not.toHaveBeenCalled();
+});
+
+it('generates a local proto sample without transport credentials or reflection', async () => {
+  const sample = handlers.get('grpc:generate-sample-message')!;
+  read.mockRejectedValueOnce(new Error('unreadable client key'));
+  const pathname = path.resolve('collection');
+  try {
+    await expect(sample([{
+      request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: 'local.proto' } },
+      collection: { uid: 'collection', pathname }, methodPath: '/test'
+    }])).resolves.toMatchObject({ success: true });
+    expect(read).not.toHaveBeenCalled();
+    expect(discover).toHaveBeenCalledExactlyOnceWith('proto', path.join(pathname, 'local.proto'), []);
+  } finally {
+    read.mockReset();
+  }
+});
+
+it.skipIf(process.platform === 'win32')('keeps a chained proto symlink local', async () => {
+  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-proto-'));
+  try {
+    await writeFile(path.join(pathname, 'service.proto'), 'syntax = "proto3";');
+    await symlink('service.proto', path.join(pathname, 'current.proto'));
+    await symlink('current.proto', path.join(pathname, 'selected.proto'));
+    const sample = handlers.get('grpc:generate-sample-message')!;
+    await expect(sample([{
+      request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: 'selected.proto' } },
+      collection: { uid: 'collection', pathname }, methodPath: '/test'
+    }])).resolves.toMatchObject({ success: true });
+    expect(discover).toHaveBeenCalledExactlyOnceWith('proto', path.join(pathname, 'selected.proto'), []);
+  } finally {
+    await rm(pathname, { recursive: true, force: true });
+  }
 });

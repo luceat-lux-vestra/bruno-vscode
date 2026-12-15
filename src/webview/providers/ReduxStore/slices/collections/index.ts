@@ -707,7 +707,7 @@ export const collectionsSlice = createSlice({
         if (item) {
           const draft = ensureDraft(item);
           if (draft.request) {
-            set(draft.request, 'grpc.protoPath', protoPath);
+            (draft.request as { protoPath?: string }).protoPath = protoPath;
           }
         }
       }
