@@ -7,6 +7,7 @@ import cloneDeep from 'lodash/cloneDeep';
 import filter from 'lodash/filter';
 import find from 'lodash/find';
 import get from 'lodash/get';
+import isEqual from 'lodash/isEqual';
 import set from 'lodash/set';
 import trim from 'lodash/trim';
 import type { RootState, AppDispatch } from 'providers/ReduxStore/index';
@@ -1845,6 +1846,41 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
   });
 };
 
+// Match the inputs used by the host's local-schema and reflection paths.
+// Do not compare the whole collection: sibling response/timeline changes
+// do not change the schema, and local proto generation does not use TLS or
+// environment variables.
+const grpcSampleSourceInputs = (collection: AppCollection, item: AppItem, state: RootState, local: boolean) => {
+  if (local) {
+    const imports = get(collection, 'brunoConfig.protobuf.importPaths', []) as Array<{ path: string; enabled?: boolean }>;
+    return {
+      pathname: collection.pathname,
+      imports: imports.filter(entry => entry.enabled).map(entry => entry.path)
+    };
+  }
+  const globalState = state.globalEnvironments;
+  return {
+    pathname: collection.pathname,
+    root: get(collection, 'draft.root') ?? collection.root,
+    // Host preparation merges the ancestor folders' headers, auth and vars.
+    // Include identities as well so moving the request invalidates its inputs.
+    ancestors: getTreePathFromCollectionToItem(collection, item)
+      .filter((ancestor: AppItem) => ancestor.type === 'folder')
+      .map((ancestor: AppItem) => [ancestor.uid, get(ancestor, 'draft.root') ?? get(ancestor, 'root')]),
+    brunoConfig: collection.brunoConfig,
+    draftConfig: get(collection, 'draft.brunoConfig'),
+    activeEnvironmentUid: collection.activeEnvironmentUid,
+    environment: findEnvironmentInCollection(collection, collection.activeEnvironmentUid),
+    activeGlobalEnvironmentUid: globalState.activeGlobalEnvironmentUid,
+    globalVariables: getGlobalEnvironmentVariables(globalState),
+    runtimeVariables: get(collection, 'runtimeVariables'),
+    oauth2Credentials: get(collection, 'oauth2Credentials'),
+    processEnvVariables: get(collection, 'processEnvVariables'),
+    promptVariables: get(collection, 'promptVariables'),
+    globalEnvSecrets: get(collection, 'globalEnvSecrets')
+  };
+};
+
 export const generateGrpcSampleForRequest = (
   item: AppItem, collectionUid: string, methodPath: string, existingMessage: string, messageIndex: number
 ): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {
@@ -1860,12 +1896,14 @@ export const generateGrpcSampleForRequest = (
   if (!initialRequest || !messages?.[messageIndex] || messages[messageIndex].content !== existingMessage) {
     return { success: false, cancelled: true };
   }
+  const local = Boolean(get(initialRequest, 'protoPath'));
+  const sourceInputs = grpcSampleSourceInputs(collection, currentItem!, state, local);
   const itemCopy = safeCloneItem(currentItem);
   const collectionCopy = safeCloneCollection(collection);
   collectionCopy.globalEnvironmentVariables = getGlobalEnvironmentVariables({
     globalEnvironments, activeGlobalEnvironmentUid
   });
-  if (!get(initialRequest, 'protoPath')) {
+  if (!local) {
     try {
       collectionCopy.promptVariables = await extractPromptVariablesForRequest(itemCopy, collectionCopy) ?? {};
     } catch (error) {
@@ -1885,8 +1923,8 @@ export const generateGrpcSampleForRequest = (
   const latestItem = latest && findItemInCollection(latest, item.uid);
   const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
   // Discard delayed results rather than overwriting edits or a changed schema.
-  if (latestRequest !== initialRequest || latest !== collection ||
-    latestState.globalEnvironments !== state.globalEnvironments) {
+  if (!latest || !latestItem || latestRequest !== initialRequest ||
+    !isEqual(sourceInputs, grpcSampleSourceInputs(latest, latestItem, latestState, local))) {
     return { success: false, error: 'Request changed during sample generation; retry' };
   }
   const updated = [...messages];
