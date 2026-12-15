@@ -119,12 +119,11 @@ test.describe('gRPC method search', () => {
     await createCollection(sidebar, collectionName, tmpDir);
     await test.step('clearing a reflection URL rejects delayed discovery', async () => {
       await createRequestByType(sidebar, collectionName, {
-        name: 'ReflectionUrl', type: 'gRPC', url: 'grpc://localhost:1'
+        name: 'ReflectionUrl', type: 'gRPC', url: ''
       });
       const editor = await openGrpcRequest(page, sidebar, collectionName, 'ReflectionUrl');
       const grpc = buildCommonLocators(editor).grpc;
-      // Match endpoints instead of counting IPC calls: the mount discovery
-      // for localhost:1 may overlap installation of the stub.
+      // Install the stub before entering any nonempty endpoint.
       await editor.evaluate(() => {
         const w = window as any;
         const invoke = w.ipcRenderer.invoke.bind(w.ipcRenderer);
@@ -133,14 +132,18 @@ test.describe('gRPC method search', () => {
             return invoke(channel, ...args);
           }
           const endpoint = args[0]?.request?.request?.url;
-          const result = { methods: [{ path: '/review.Echo/Run', type: 'unary' }], error: null };
-          if (endpoint === 'grpc://localhost:2') {
+          const result = { methods: [{ path: '/review.Echo/Run', type: 'unary' }], sourceId: 'source-two', error: null };
+          if (endpoint === 'grpc://127.0.0.1:2') {
+            if (w.__failedRefreshSource) {
+              return Promise.resolve({ success: false, methods: [], sourceId: w.__failedRefreshSource, error: 'offline' });
+            }
+
             return Promise.resolve(result);
           }
-          if (endpoint === 'grpc://localhost:3') {
+          if (endpoint === 'grpc://127.0.0.1:3') {
             return new Promise(resolve => { w.__releaseReflection = () => resolve(result); });
           }
-          if (endpoint === 'grpc://localhost:4') {
+          if (endpoint === 'grpc://127.0.0.1:4') {
             return new Promise(resolve => { w.__releaseNewReflection = () => resolve({
               methods: [{ path: '/review.Echo/NewRun', type: 'unary' }], error: null
             }); });
@@ -157,19 +160,26 @@ test.describe('gRPC method search', () => {
         await setGrpcRequestUrl(page, editor, endpoint);
         await expect.poll(() => readGrpcRequestUrl(editor)).toBe(endpoint);
       };
-      await replaceUrl('grpc://localhost:2');
+      await replaceUrl('grpc://127.0.0.1:2');
       await expect(grpc.methodDropdownTrigger()).toBeVisible();
+      const refresh = grpc.refreshMethodsIcon();
+      await editor.evaluate(() => { (window as any).__failedRefreshSource = 'source-two'; });
+      await refresh.click();
+      await expect(refresh).not.toContainClass('animate-spin');
+      await expect(grpc.methodDropdownTrigger()).toBeVisible();
+      await editor.evaluate(() => { (window as any).__failedRefreshSource = 'different-source'; });
+      await refresh.click();
+      await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
       await clearUrl();
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
 
-      await replaceUrl('grpc://localhost:3');
+      await replaceUrl('grpc://127.0.0.1:3');
       await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseReflection)).toBe('function');
-      const refresh = grpc.refreshMethodsIcon();
       await expect(refresh).toContainClass('animate-spin');
       await clearUrl();
       await expect(refresh).not.toContainClass('animate-spin');
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
-      await replaceUrl('grpc://localhost:4');
+      await replaceUrl('grpc://127.0.0.1:4');
       await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseNewReflection)).toBe('function');
       await expect(refresh).toContainClass('animate-spin');
       // The obsolete completion must neither populate methods nor settle the new load.
@@ -189,21 +199,19 @@ test.describe('gRPC method search', () => {
 
     await test.step('replacement endpoint preserves explicit empty proto mode', async () => {
       await createRequestByType(sidebar, collectionName, {
-        name: 'EmptyProtoMode', type: 'gRPC', url: 'grpc://localhost:1'
+        name: 'EmptyProtoMode', type: 'gRPC', url: ''
       });
       const editor = await openGrpcRequest(page, sidebar, collectionName, 'EmptyProtoMode');
       const grpc = buildCommonLocators(editor).grpc;
-      await expect(grpc.protoDropdownIcon()).toContainText('Using Reflection');
-      await grpc.protoDropdownIcon().click();
-      await grpc.modeToggleLabel().click();
-      await expect(grpc.browseButton()).toBeVisible();
       await editor.evaluate(() => {
         const w = window as any;
         const invoke = w.ipcRenderer.invoke.bind(w.ipcRenderer);
         w.__replacementReflectionCalls = 0;
         w.ipcRenderer.invoke = (channel: string, ...args: any[]) => {
-          if (channel === 'grpc:load-methods-reflection' && args[0]?.request?.request?.url === 'grpc://localhost:2') {
-            w.__replacementReflectionCalls++;
+          if (channel === 'grpc:load-methods-reflection') {
+            if (args[0]?.request?.request?.url === 'grpc://127.0.0.1:2') {
+              w.__replacementReflectionCalls++;
+            }
 
             return Promise.resolve({ methods: [], error: null });
           }
@@ -211,13 +219,18 @@ test.describe('gRPC method search', () => {
           return invoke(channel, ...args);
         };
       });
+      await setGrpcRequestUrl(page, editor, 'grpc://127.0.0.1:1');
+      await expect(grpc.protoDropdownIcon()).toContainText('Using Reflection');
+      await grpc.protoDropdownIcon().click();
+      await grpc.modeToggleLabel().click();
+      await expect(grpc.browseButton()).toBeVisible();
       // The last step uses Playwright's controlled clock instead of a wall-clock sleep.
       await page.clock.install();
       await setGrpcRequestUrl(page, editor, '');
       await expect.poll(() => readGrpcRequestUrl(editor)).toBe('');
       await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
-      await setGrpcRequestUrl(page, editor, 'grpc://localhost:2');
-      await expect.poll(() => readGrpcRequestUrl(editor)).toBe('grpc://localhost:2');
+      await setGrpcRequestUrl(page, editor, 'grpc://127.0.0.1:2');
+      await expect.poll(() => readGrpcRequestUrl(editor)).toBe('grpc://127.0.0.1:2');
       await page.clock.runFor(1100);
       expect(await editor.evaluate(() => (window as any).__replacementReflectionCalls)).toBe(0);
       await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
