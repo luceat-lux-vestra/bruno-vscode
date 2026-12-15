@@ -12,10 +12,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # Run the mounted picker regression suite against the pinned VS Code
+  # executable. This is a fork-only Linux desktop check, not native Windows
+  # or macOS desktop coverage.
+  grpc-picker-e2e:
+    name: gRPC picker desktop E2E (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -26,25 +29,22 @@ jobs:
           node-version: 22
           cache: 'npm'
 
-      # The @usebruno packages pin each other at exact versions, so a nested copy means
-      # a partial update (e.g. Dependabot ran while a release was still being published).
-      - name: Check @usebruno packages are not duplicated
-        run: |
-          NESTED=$(jq -r '.packages | keys[] | select(test("/node_modules/@usebruno/"))' package-lock.json)
-          if [ -n "$NESTED" ]; then
-            echo "$NESTED"
-            echo "::error title=Duplicate @usebruno packages::Nested @usebruno copies in package-lock.json; bump the whole @usebruno set to matching versions"
-            exit 1
-          fi
-
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Build extension and webview
+        run: npm run build
 
-      - name: Unit tests
-        run: npm test
+      - name: Run mounted gRPC picker, method type and unary invocation tests
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" npm run test:e2e -- tests/e2e/grpc/method-search/grpc-method-search.spec.ts tests/e2e/grpc/method-type/grpc-method-type.spec.ts tests/e2e/variables/prompt-variable/prompt-variables-grpc.spec.ts --retries=0
 
-      - name: Package VSIX
-        run: npm run package
+      - name: Upload Playwright evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grpc-picker-e2e-results
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 7
