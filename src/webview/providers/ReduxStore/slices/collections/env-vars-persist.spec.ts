@@ -109,6 +109,10 @@ test.each(['local', 'reflection'])('guards delayed %s samples by source inputs',
     const dispatch = vi.fn();
     const pending = generateGrpcSampleForRequest(item as any, COLLECTION_UID, '/test', '{}', 0)(dispatch, () => state);
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('grpc:generate-sample-message', expect.anything()));
+    const payload = invoke.mock.calls[0][1];
+    expect(payload.collection.items).toHaveLength(1);
+    expect(payload.collection.items[0]).toMatchObject({ uid: 'folder', root: folder.root, items: [{ uid: 'grpc' }] });
+    expect(payload.request.uid).toBe('grpc');
     const next: any = { ...originalCollection };
     const globalState = state.globalEnvironments;
     switch (change) {

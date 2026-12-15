@@ -163,6 +163,9 @@ const GrpcQueryUrl = ({
 
     if (error) {
       toast.error(`Failed to load gRPC methods: ${(error as Error).message || 'Unknown error'}`);
+      // The host returns fallback methods only for the matching resolved source.
+      setGrpcMethods(methods);
+
       return;
     }
 

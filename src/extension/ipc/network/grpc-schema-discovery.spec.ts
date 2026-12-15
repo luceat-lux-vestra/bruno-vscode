@@ -188,6 +188,25 @@ it.each(['reflection', 'proto'])('returns winning %s descriptors after out-of-or
   await expect(pending).resolves.toEqual(newer);
 });
 
+it('returns cached methods on failed reflection refresh only for the exact resolved source', async () => {
+  const refresh = handlers.get('grpc:load-methods-reflection')!;
+  const params = (url: string, token: string) => ({
+    request: { uid: 'tab', request: { url, headers: [{ name: 'Authorization', value: token, enabled: true }] } },
+    collection: { uid: 'collection' }, refresh: true
+  });
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  discover.mockResolvedValueOnce({ version: 'previous' });
+  await expect(refresh([params('grpc://test', 'first')])).resolves.toMatchObject({ success: true });
+  discover.mockRejectedValue(new Error('offline'));
+  await expect(refresh([params('grpc://test', 'first')])).resolves.toMatchObject({
+    success: false, error: 'offline', methods: [{ version: 'previous' }, { version: 'previous' }, { version: 'previous' }]
+  });
+  await expect(refresh([params('grpc://other', 'first')])).resolves.toEqual({ success: false, error: 'offline' });
+  await expect(refresh([params('grpc://test', 'second')])).resolves.toEqual({ success: false, error: 'offline' });
+  read.mockResolvedValue({ httpsAgentRequestFields: { rejectUnauthorized: false } });
+  await expect(refresh([params('grpc://test', 'first')])).resolves.toEqual({ success: false, error: 'offline' });
+});
+
 it('rejects an older discovery even after the newer cache entry is evicted', async () => {
   const refresh = handlers.get('grpc:load-methods-reflection')!;
   const params = (host: string) => ({ request: { uid: 'tab', request: { url: 'grpc://' + host } }, collection: { uid: 'collection' } });
