@@ -246,7 +246,10 @@ const registerGrpcEventHandlers = (): void => {
   let discoveryGeneration = 0;
   // Preserve the selected path, including chained symlinks, for the loader.
   const resolveProtoPath = (filePath: string, basePath: string) => {
-    if (!filePath.trim()) throw new Error('A proto path is required');
+    if (!filePath.trim()) {
+      throw new Error('A proto path is required');
+    }
+
     return path.resolve(basePath, filePath);
   };
   const protoImportDirs = (collection: Collection) =>
@@ -267,6 +270,7 @@ const registerGrpcEventHandlers = (): void => {
       sourceMethods.delete(source);
       sourceMethods.set(source, entry);
     }
+
     return entry;
   };
   const discoverSource = async (
@@ -298,12 +302,16 @@ const registerGrpcEventHandlers = (): void => {
         sourceMethods.set(source, entry);
         while (sourceMethods.size > maxCachedSources) {
           const oldest = sourceMethods.keys().next().value;
-          if (oldest !== undefined) sourceMethods.delete(oldest);
+          if (oldest !== undefined) {
+            sourceMethods.delete(oldest);
+          }
         }
       }
       return entry;
     } finally {
-      if (--pending.count === 0) pendingDiscoveries.delete(source);
+      if (--pending.count === 0) {
+        pendingDiscoveries.delete(source);
+      }
     }
   };
 
@@ -566,7 +574,9 @@ const registerGrpcEventHandlers = (): void => {
       // `grpc:error` here — otherwise it paints a bogus status on the response
       // pane that lingers until a real invocation overwrites it.
       const reflectionSendEvent = (eventName: string, ...eventArgs: unknown[]) => {
-        if (eventName === 'grpc:error') return;
+        if (eventName === 'grpc:error') {
+          return;
+        }
         sendEvent(eventName, ...eventArgs);
       };
 
@@ -587,7 +597,7 @@ const registerGrpcEventHandlers = (): void => {
   });
 
   registerHandler('grpc:load-methods-proto', async (args) => {
-    const [params] = args as [{ filePath: string; includeDirs?: string[]; basePath?: string; refresh?: boolean }];
+    const [params] = args as [{ filePath: string; includeDirs?: string[]; basePath?: string }];
 
     const { filePath, includeDirs, basePath = process.cwd() } = params;
 

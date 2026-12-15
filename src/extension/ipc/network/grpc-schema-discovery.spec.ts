@@ -21,6 +21,7 @@ vi.mock('@usebruno/requests', () => ({
     methods = new Map<string, unknown>();
     startConnection(params: { request: { method: string } }) {
       selected(this.methods.get(params.request.method));
+
       return connect.call(this, params);
     }
     cancel = vi.fn();
@@ -32,6 +33,7 @@ vi.mock('@usebruno/requests', () => ({
       this.methods.set('/test', definition);
       this.methods.set('/sibling', definition);
       this.methods.set('/cached', definition);
+
       return [...this.methods.values()];
     }
     async loadMethodsFromProtoFile(filePath: string, includeDirs: string[]) {
@@ -39,6 +41,7 @@ vi.mock('@usebruno/requests', () => ({
       this.methods.set('/test', definition);
       this.methods.set('/sibling', definition);
       this.methods.set('/cached', definition);
+
       return [...this.methods.values()];
     }
   }
@@ -214,7 +217,9 @@ it.each(['reflection', 'proto'])('generates samples from the current %s source, 
   });
   read.mockResolvedValue({ httpsAgentRequestFields: {} });
   discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
-  if (mode === 'proto') discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  if (mode === 'proto') {
+    discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  }
   await expect(start([params('first', '/test')])).resolves.toEqual({ success: true });
   await expect(start([params('second', '/test')])).resolves.toEqual({ success: true });
   const generate = (source: string, method: string) => sample([{
@@ -279,17 +284,27 @@ it.skipIf(process.platform === 'win32')('reloads the selected proto when a symli
   const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-target-'));
   try {
     const selectedPath = path.join(pathname, 'selected.proto');
-    await writeFile(path.join(pathname, 'first.proto'), 'syntax = "proto3";');
-    await writeFile(path.join(pathname, 'second.proto'), 'syntax = "proto3";');
+    const schema = (field: string) => 'syntax = "proto3"; package fixture; message Payload { string ' + field + ' = 1; } service Echo { rpc Call (Payload) returns (Payload); }';
+    await writeFile(path.join(pathname, 'first.proto'), schema('first'));
+    await writeFile(path.join(pathname, 'second.proto'), schema('second'));
     await symlink('first.proto', selectedPath);
+    const actual = await vi.importActual<{ GrpcClient: new (emit: () => void) => {
+      loadMethodsFromProtoFile: (file: string, dirs: string[]) => Promise<unknown>;
+      methods: Map<string, { requestType: { type: { field: Array<{ name: string }> } } }>;
+    } }>('@usebruno/requests');
+    discover.mockImplementation(async (_mode, file, dirs) => {
+      const client = new actual.GrpcClient(() => {});
+      await client.loadMethodsFromProtoFile(file, dirs);
+
+      return { fields: client.methods.get('/fixture.Echo/Call')!.requestType.type.field.map((field) => field.name) };
+    });
     const sample = handlers.get('grpc:generate-sample-message')!;
     const params = { request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: 'selected.proto' } },
       collection: { uid: 'collection', pathname }, methodPath: '/test' };
-    discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
-    await expect(sample([params])).resolves.toEqual({ success: true, message: JSON.stringify({ version: 'first' }, null, 2) });
+    await expect(sample([params])).resolves.toEqual({ success: true, message: JSON.stringify({ fields: ['first'] }, null, 2) });
     await rm(selectedPath);
     await symlink('second.proto', selectedPath);
-    await expect(sample([params])).resolves.toEqual({ success: true, message: JSON.stringify({ version: 'second' }, null, 2) });
+    await expect(sample([params])).resolves.toEqual({ success: true, message: JSON.stringify({ fields: ['second'] }, null, 2) });
     expect(discover).toHaveBeenCalledTimes(2);
   } finally {
     await rm(pathname, { recursive: true, force: true });
@@ -299,7 +314,7 @@ it.skipIf(process.platform === 'win32')('reloads the selected proto when a symli
 it('reloads local picker methods even without an explicit refresh and after a failed load', async () => {
   const picker = handlers.get('grpc:load-methods-proto')!;
   const basePath = path.resolve('collection');
-  const params = { filePath: 'service.proto', basePath, includeDirs: ['one', 'two'], refresh: false };
+  const params = { filePath: 'service.proto', basePath, includeDirs: ['one', 'two'] };
   discover.mockResolvedValueOnce({ version: 'first' }).mockRejectedValueOnce(new Error('unreadable proto'))
     .mockResolvedValueOnce({ version: 'second' });
   await expect(picker([params])).resolves.toMatchObject({ success: true, methods: Array.from({ length: 3 }, () => ({ version: 'first' })) });
@@ -310,7 +325,7 @@ it('reloads local picker methods even without an explicit refresh and after a fa
 
 it('does not reuse a completed local load after overlapping refreshes settle', async () => {
   const picker = handlers.get('grpc:load-methods-proto')!;
-  const params = { filePath: path.resolve('service.proto'), refresh: false };
+  const params = { filePath: path.resolve('service.proto') };
   let finish!: () => void;
   discover.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ version: 'old' }); }))
     .mockResolvedValueOnce({ version: 'new' }).mockResolvedValueOnce({ version: 'next' });
@@ -355,11 +370,12 @@ const checkTransitiveProtoReload = async (change: 'edit' | 'retarget') => {
     discover.mockImplementation(async (_mode, file, dirs) => {
       const client = new actual.GrpcClient(() => {});
       await client.loadMethodsFromProtoFile(file, dirs);
+
       return { fields: client.methods.get('/fixture.Echo/Call')!.requestType.type.field.map(field => field.name) };
     });
     const picker = handlers.get('grpc:load-methods-proto')!;
     const sample = handlers.get('grpc:generate-sample-message')!;
-    const params = { filePath: root, includeDirs: [pathname], refresh: false };
+    const params = { filePath: root, includeDirs: [pathname] };
     const sampleParams = { request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: root } },
       collection: { uid: 'collection', pathname, brunoConfig: { protobuf: { importPaths: [{ path: pathname, enabled: true }] } } },
       methodPath: '/test' };

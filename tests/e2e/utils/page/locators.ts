@@ -218,6 +218,7 @@ const buildLocators = (frame: FrameLike) => ({
   },
   grpc: {
     queryUrlContainer: () => frame.getByTestId('grpc-query-url-container'),
+    queryUrlEditor: () => frame.getByTestId('grpc-query-url-container').locator('.CodeMirror'),
     protoDropdownIcon: () => frame.getByTestId('grpc-proto-file-dropdown-icon'),
     browseButton: () => frame.locator('.browse-button').filter({ hasText: 'Browse' }),
     modeToggleLabel: () => frame.getByTestId('grpc-mode-toggle').locator('label[for="toggle-switch"]'),

@@ -148,3 +148,56 @@ test.each(['local', 'reflection'])('guards delayed %s samples by source inputs',
     }
   }
 });
+
+test('passes selected and cleared proto paths through Send and Generate Sample', async () => {
+  const { default: reducer, updateRequestProtoPath } = await import('./index');
+  const { sendRequest, generateGrpcSampleForRequest } = await import('./actions');
+  const item = { uid: 'grpc', type: 'grpc-request', request: { url: 'grpc://test', method: '/test',
+    protoPath: 'old.proto', body: { mode: 'grpc', grpc: [{ name: 'message', content: '{}' }] } } };
+  let state = makeState([]);
+  state.collections.collections[0].items = [item];
+  state.globalEnvironments = { globalEnvironments: [], activeGlobalEnvironmentUid: null };
+  state.tabs = { activeTabUid: item.uid };
+  for (const protoPath of ['selected.proto', '']) {
+    state = { ...state, collections: reducer(state.collections, updateRequestProtoPath({
+      collectionUid: COLLECTION_UID, itemUid: item.uid, protoPath
+    })) };
+    const selected = state.collections.collections[0].items[0];
+    expect(selected.draft.request.protoPath).toBe(protoPath);
+    invoke.mockResolvedValueOnce({ success: true });
+    await sendRequest(selected, COLLECTION_UID)(vi.fn(), () => state);
+    expect(invoke).toHaveBeenCalledWith('grpc:start-connection', expect.objectContaining({
+      request: expect.objectContaining({ request: expect.objectContaining({ protoPath }) })
+    }));
+    invoke.mockResolvedValueOnce({ success: true, message: '{}' });
+    await generateGrpcSampleForRequest(selected, COLLECTION_UID, '/test', '{}', 0)(vi.fn(), () => state);
+    expect(invoke).toHaveBeenCalledWith('grpc:generate-sample-message', expect.objectContaining({
+      request: expect.objectContaining({ request: expect.objectContaining({ protoPath }) })
+    }));
+    invoke.mockClear();
+  }
+});
+
+test('does not invoke sample discovery with inputs changed while prompting', async () => {
+  const { generateGrpcSampleForRequest } = await import('./actions');
+  const item = { uid: 'grpc', type: 'grpc-request', request: {
+    url: 'grpc://{{?endpoint}}', method: '/test', body: { mode: 'grpc', grpc: [{ content: '{}' }] }
+  } };
+  let state = makeState([envVar('host', 'original')]);
+  state.collections.collections[0].items = [item];
+  state.globalEnvironments = { globalEnvironments: [], activeGlobalEnvironmentUid: null };
+  let finish!: (value: Record<string, string>) => void;
+  const prompt = vi.fn(() => new Promise<Record<string, string>>((resolve) => { finish = resolve; }));
+  (globalThis as any).window.promptForVariables = prompt;
+  const dispatch = vi.fn();
+  const pending = generateGrpcSampleForRequest(item as any, COLLECTION_UID, '/test', '{}', 0)(dispatch, () => state);
+  await vi.waitFor(() => expect(prompt).toHaveBeenCalledOnce());
+  const previous = state.collections.collections[0];
+  state = { ...state, collections: { collections: [{ ...previous, environments: [{
+    ...previous.environments[0], variables: [envVar('host', 'changed')]
+  }] }] } };
+  finish({ endpoint: 'localhost:1' });
+  await expect(pending).resolves.toMatchObject({ success: false, error: expect.stringContaining('changed') });
+  expect(invoke).not.toHaveBeenCalled();
+  expect(dispatch).not.toHaveBeenCalled();
+});

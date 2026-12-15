@@ -1800,7 +1800,9 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
     }
 
     const currentItem = findItemInCollection(collection, item.uid);
-    if (!currentItem) return reject(new Error('Request not found'));
+    if (!currentItem) {
+      return reject(new Error('Request not found'));
+    }
     const itemCopy = safeCloneItem(currentItem);
     const requestItem = itemCopy.draft ? itemCopy.draft : itemCopy;
     requestItem.request.url = url;
@@ -1891,6 +1893,15 @@ export const generateGrpcSampleForRequest = (
   }
   const local = Boolean(get(initialRequest, 'protoPath'));
   const sourceInputs = grpcSampleSourceInputs(collection, currentItem!, state, local);
+  const sourceIsCurrent = () => {
+    const latestState = getState();
+    const latest = findCollectionByUid(latestState.collections.collections, collectionUid);
+    const latestItem = latest && findItemInCollection(latest, item.uid);
+    const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
+
+    return Boolean(latest && latestItem && latestRequest === initialRequest &&
+      isEqual(sourceInputs, grpcSampleSourceInputs(latest, latestItem, latestState, local)));
+  };
   const itemCopy = safeCloneItem(currentItem);
   const collectionCopy = safeCloneCollection(collection);
   collectionCopy.globalEnvironmentVariables = getGlobalEnvironmentVariables({
@@ -1900,9 +1911,15 @@ export const generateGrpcSampleForRequest = (
     try {
       collectionCopy.promptVariables = await extractPromptVariablesForRequest(itemCopy, collectionCopy) ?? {};
     } catch (error) {
-      if (error === 'cancelled') return { success: false, cancelled: true };
+      if (error === 'cancelled') {
+        return { success: false, cancelled: true };
+      }
       throw error;
     }
+  }
+  // A prompt may outlive an edit. Do not contact a stale source.
+  if (!sourceIsCurrent()) {
+    return { success: false, error: 'Request changed during sample generation; retry' };
   }
   const environment = findEnvironmentInCollection(collectionCopy, collectionCopy.activeEnvironmentUid);
   const result = await window.ipcRenderer.invoke('grpc:generate-sample-message', {
@@ -1910,19 +1927,17 @@ export const generateGrpcSampleForRequest = (
     request: itemCopy.draft ? itemCopy.draft : itemCopy,
     collection: collectionCopy, environment
   }) as { success: boolean; message?: string; error?: string };
-  if (!result.success) return result;
-  const latestState = getState();
-  const latest = findCollectionByUid(latestState.collections.collections, collectionUid);
-  const latestItem = latest && findItemInCollection(latest, item.uid);
-  const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
+  if (!result.success) {
+    return result;
+  }
   // Discard delayed results rather than overwriting edits or a changed schema.
-  if (!latest || !latestItem || latestRequest !== initialRequest ||
-    !isEqual(sourceInputs, grpcSampleSourceInputs(latest, latestItem, latestState, local))) {
+  if (!sourceIsCurrent()) {
     return { success: false, error: 'Request changed during sample generation; retry' };
   }
   const updated = [...messages];
   updated[messageIndex] = { ...updated[messageIndex], content: result.message ?? '' };
   dispatch(updateRequestBody({ collectionUid, itemUid: item.uid, content: updated }));
+
   return result;
 };
 

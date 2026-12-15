@@ -64,7 +64,7 @@ interface UseProtoFileManagementReturn {
   protoFiles: ProtoFileWithExistence[];
   importPaths: ImportPathWithExistence[];
   isLoadingMethods: boolean;
-  loadMethodsFromProtoFile: (filePath: string, isManualRefresh?: boolean) => Promise<LoadMethodsResult>;
+  loadMethodsFromProtoFile: (filePath: string) => Promise<LoadMethodsResult>;
   addProtoFileToCollection: (filePath: string) => Promise<OperationResult>;
   addImportPathToCollection: (directoryPath: string) => Promise<OperationResult>;
   addImportPathFromRequest: (directoryPath: string) => Promise<OperationResult>;
@@ -108,7 +108,7 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
       enabled: importPath.enabled || false
     })), [collectionImportPaths]);
 
-  const loadMethodsFromProtoFile = async (filePath: string, isManualRefresh = false): Promise<LoadMethodsResult> => {
+  const loadMethodsFromProtoFile = async (filePath: string): Promise<LoadMethodsResult> => {
     if (!filePath) {
       return { methods: [], error: new Error('No proto file selected') };
     }
@@ -117,7 +117,7 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
 
     setIsLoadingMethods(true);
     try {
-      const result = await loadGrpcMethodsFromProtoFile(absolutePath, collection, isManualRefresh) as { methods?: GrpcMethod[]; error?: Error | null };
+      const result = await loadGrpcMethodsFromProtoFile(absolutePath, collection) as { methods?: GrpcMethod[]; error?: Error | null };
       const methods = result.methods || [];
       const error = result.error;
 
