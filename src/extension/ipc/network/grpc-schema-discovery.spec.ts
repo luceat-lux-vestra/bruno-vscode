@@ -31,7 +31,7 @@ vi.mock('@usebruno/requests', () => ({
     async loadMethodsFromReflection() {
       const definition = await discover('reflection');
       this.methods.set('/test', definition);
-      this.methods.set('/sibling', definition);
+      this.methods.set('/sibling', { ...definition, sibling: true });
       this.methods.set('/cached', definition);
 
       return [...this.methods.values()];
@@ -39,7 +39,7 @@ vi.mock('@usebruno/requests', () => ({
     async loadMethodsFromProtoFile(filePath: string, includeDirs: string[]) {
       const definition = await discover('proto', filePath, includeDirs);
       this.methods.set('/test', definition);
-      this.methods.set('/sibling', definition);
+      this.methods.set('/sibling', { ...definition, sibling: true });
       this.methods.set('/cached', definition);
 
       return [...this.methods.values()];
@@ -115,6 +115,8 @@ it.each(['reflection', 'proto'])('resolves siblings only from the same %s source
   expect(discover).toHaveBeenCalledTimes(mode === 'proto' ? 5 : 2);
   expect(selected.mock.calls.map(([definition]) => definition.version))
     .toEqual(['first', 'first', 'second', 'second', 'first']);
+  expect(selected.mock.calls.map(([definition]) => definition.sibling ?? false))
+    .toEqual([false, true, true, false, false]);
 });
 
 it.each(['reflection', 'proto'])('preserves newer explicit %s refresh while startup discovery is pending', async (mode) => {
@@ -207,6 +209,21 @@ it('returns cached methods on failed reflection refresh only for the exact resol
   await expect(refresh([params('grpc://test', 'first')])).resolves.toEqual({ success: false, error: 'offline' });
 });
 
+it('preserves the order of case-insensitive reflection header collisions', async () => {
+  const refresh = handlers.get('grpc:load-methods-reflection')!;
+  const headers = [{ name: 'User-Agent', value: 'first', enabled: true },
+    { name: 'user-agent', value: 'second', enabled: true }];
+  const params = (entries: typeof headers) => ({
+    request: { uid: 'tab', request: { url: 'grpc://test', headers: entries } },
+    collection: { uid: 'collection' }, refresh: false
+  });
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  await expect(refresh([params(headers)])).resolves.toMatchObject({ success: true });
+  await expect(refresh([params([...headers].reverse())])).resolves.toMatchObject({ success: true });
+  await expect(refresh([params(headers)])).resolves.toMatchObject({ success: true });
+  expect(discover).toHaveBeenCalledTimes(2);
+});
+
 it('rejects an older discovery even after the newer cache entry is evicted', async () => {
   const refresh = handlers.get('grpc:load-methods-reflection')!;
   const params = (host: string) => ({ request: { uid: 'tab', request: { url: 'grpc://' + host } }, collection: { uid: 'collection' } });
@@ -249,7 +266,7 @@ it.each(['reflection', 'proto'])('generates samples from the current %s source, 
     ...params(source, method), methodPath: method, options: { methodMetadata: { version: 'wrong' } }
   }]);
   await expect(generate('first', '/sibling')).resolves.toEqual({
-    success: true, message: JSON.stringify({ version: 'first' }, null, 2)
+    success: true, message: JSON.stringify({ version: 'first', sibling: true }, null, 2)
   });
   await expect(generate('second', '/test')).resolves.toEqual({
     success: true, message: JSON.stringify({ version: 'second' }, null, 2)

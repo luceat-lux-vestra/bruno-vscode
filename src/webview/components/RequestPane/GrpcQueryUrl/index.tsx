@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { requestUrlChanged, updateRequestMethod, updateRequestProtoPath } from 'providers/ReduxStore/slices/collections';
 import { saveRequest, generateGrpcurlCommand } from 'providers/ReduxStore/slices/collections/actions';
@@ -21,7 +21,6 @@ import {
 } from 'utils/network/index';
 import GrpcurlModal from './GrpcurlModal';
 import { debounce } from 'lodash';
-import { getPropertyFromDraftOrRequest } from 'utils/collections';
 import useReflectionManagement from 'hooks/useReflectionManagement/index';
 import useProtoFileManagement from 'hooks/useProtoFileManagement/index';
 import MethodDropdown from './MethodDropdown';
@@ -46,9 +45,10 @@ const GrpcQueryUrl = ({
 }: any) => {
   const { theme, storedTheme } = useTheme();
   const dispatch = useDispatch();
-  const method = getPropertyFromDraftOrRequest(item, 'request.method');
-  const type = getPropertyFromDraftOrRequest(item, 'request.type');
-  const url = getPropertyFromDraftOrRequest(item, 'request.url', '');
+  const effectiveRequest = item.draft?.request ?? item.request;
+  const method = effectiveRequest?.method;
+  const type = effectiveRequest?.methodType;
+  const url = effectiveRequest?.url ?? '';
   const isMac = isMacOS();
   const saveShortcut = isMac ? 'Cmd + S' : 'Ctrl + S';
   const editorRef = useRef(null);
@@ -71,6 +71,7 @@ const GrpcQueryUrl = ({
   const selectedProtoPathRef = useRef(protoFilePath);
   const explicitProtoModeRef = useRef(Boolean(protoFilePath));
   const methodLoadGeneration = useRef(0);
+  const reflectionUrlRef = useRef(url.trim());
   // Match the persisted import configuration used by the host and network loader.
   const protoImportContext = JSON.stringify([collection.pathname,
     ...(collection.brunoConfig?.protobuf?.importPaths ?? [])
@@ -120,6 +121,7 @@ const GrpcQueryUrl = ({
     const cursor = editor.getCursor();
 
     const finalUrl = value.trim();
+    reflectionUrlRef.current = finalUrl;
 
     dispatch(
       requestUrlChanged({
@@ -153,6 +155,7 @@ const GrpcQueryUrl = ({
     const generation = ++methodLoadGeneration.current;
     setGrpcMethods([]);
     const endpoint = url?.trim();
+    reflectionUrlRef.current = endpoint ?? '';
     if (!endpoint) {
       return;
     }
@@ -189,6 +192,9 @@ const GrpcQueryUrl = ({
             path: selectedGrpcMethod.path,
             type: currentMethod.type
           });
+          if (currentMethod.type !== selectedGrpcMethod.type) {
+            onMethodSelect({ path: selectedGrpcMethod.path, type: currentMethod.type });
+          }
         }
       }
     }
@@ -231,6 +237,9 @@ const GrpcQueryUrl = ({
             path: selectedGrpcMethod.path,
             type: currentMethod.type
           });
+          if (currentMethod.type !== selectedGrpcMethod.type) {
+            onMethodSelect({ path: selectedGrpcMethod.path, type: currentMethod.type });
+          }
         }
       }
     }
@@ -322,7 +331,7 @@ const GrpcQueryUrl = ({
   };
 
   const handleReflectionRef = useRef(handleReflection);
-  useEffect(() => { handleReflectionRef.current = handleReflection; });
+  useLayoutEffect(() => { handleReflectionRef.current = handleReflection; });
   const debouncedReflection = useMemo(
     () => debounce((endpoint: string, generation: number) => {
       if (generation === methodLoadGeneration.current && !selectedProtoPathRef.current && !explicitProtoModeRef.current) {
@@ -349,7 +358,8 @@ const GrpcQueryUrl = ({
 
   // Watcher and import configuration updates can replace the effective source.
   // Local selections update the refs first, avoiding a duplicate load.
-  useEffect(() => {
+  // Invalidate synchronously at commit before an older IPC result can apply.
+  useLayoutEffect(() => {
     if (storedProtoPath === selectedProtoPathRef.current &&
       (!storedProtoPath || protoImportContext === loadedProtoImportContext.current)) {
       return;
@@ -366,6 +376,22 @@ const GrpcQueryUrl = ({
       void handleReflection(url);
     }
   }, [storedProtoPath, protoImportContext]);
+
+  useLayoutEffect(() => {
+    const endpoint = url.trim();
+    if (endpoint === reflectionUrlRef.current) {
+      return;
+    }
+    reflectionUrlRef.current = endpoint;
+    if (selectedProtoPathRef.current || explicitProtoModeRef.current) {
+      return;
+    }
+    ++methodLoadGeneration.current;
+    debouncedReflection.cancel();
+    setGrpcMethods([]);
+    setIsReflectionMode(true);
+    void handleReflection(endpoint);
+  }, [url, debouncedReflection]);
 
   return (
     <StyledWrapper className="flex items-center relative" data-testid="grpc-query-url-container">
