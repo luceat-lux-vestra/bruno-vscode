@@ -4,7 +4,6 @@ import { updateCollectionProtobuf } from 'providers/ReduxStore/slices/collection
 import { getRelativePath, getAbsoluteFilePath } from 'utils/common/path';
 import { browseDirectory } from 'utils/filesystem';
 import { loadGrpcMethodsFromProtoFile } from 'utils/network/index';
-import useLocalStorage from 'hooks/useLocalStorage/index';
 import { useAppDispatch } from 'providers/ReduxStore/hooks';
 import { cloneDeep } from 'lodash';
 import get from 'lodash/get';
@@ -86,7 +85,6 @@ interface UseProtoFileManagementReturn {
 export default function useProtoFileManagement(collection: AppCollection): UseProtoFileManagementReturn {
   const dispatch = useAppDispatch();
 
-  const [protofileCache, setProtofileCache] = useLocalStorage<ProtofileCache>('bruno.grpc.protofileCache', {});
   const [isLoadingMethods, setIsLoadingMethods] = useState(false);
 
   // Get protobuf config from draft if exists, otherwise from brunoConfig
@@ -117,14 +115,9 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
 
     const absolutePath = getAbsoluteFilePath(collection.pathname, filePath);
 
-    const cachedMethods = protofileCache[absolutePath];
-    if (cachedMethods && !isLoadingMethods && !isManualRefresh) {
-      return { methods: cachedMethods, error: null as Error | null };
-    }
-
     setIsLoadingMethods(true);
     try {
-      const result = await loadGrpcMethodsFromProtoFile(absolutePath, collection) as { methods?: GrpcMethod[]; error?: Error | null };
+      const result = await loadGrpcMethodsFromProtoFile(absolutePath, collection, isManualRefresh) as { methods?: GrpcMethod[]; error?: Error | null };
       const methods = result.methods || [];
       const error = result.error;
 
@@ -132,11 +125,6 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
         console.error('Error loading gRPC methods:', error);
         return { methods: [] as GrpcMethod[], error };
       }
-
-      setProtofileCache((prevCache) => ({
-        ...prevCache,
-        [absolutePath]: methods
-      }));
 
       return { methods, error: null };
     } catch (err) {

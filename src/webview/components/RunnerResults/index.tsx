@@ -11,6 +11,7 @@ import StyledWrapper from './StyledWrapper';
 import RunnerTags from './RunnerTags/index';
 import RunConfigurationPanel from './RunConfigurationPanel';
 import Button from 'ui/Button/index';
+import { anyTestFailed } from './result-status';
 
 interface getDisplayNameProps {
   label?: React.ReactNode;
@@ -38,14 +39,6 @@ const allTestsPassed = (item: any) => {
     && item.assertionStatus === 'pass'
     && item.preRequestTestStatus === 'pass'
     && item.postResponseTestStatus === 'pass';
-};
-
-const anyTestFailed = (item: any) => {
-  return item.status === 'error'
-    || item.testStatus === 'fail'
-    || item.assertionStatus === 'fail'
-    || item.preRequestTestStatus === 'fail'
-    || item.postResponseTestStatus === 'fail';
 };
 
 type FilterConfig = {
@@ -152,7 +145,7 @@ export default function RunnerResults({
         displayName: getDisplayName(collection.pathname, info.pathname, info.name),
         tags: [...(Array.isArray((info as any)?.tags) ? (info as any).tags : [])].sort()
       };
-      if (newItem.status !== 'error' && newItem.status !== 'skipped' && newItem.status !== 'running') {
+      if (newItem.status === 'completed' || newItem.status === 'pass' || newItem.status === 'fail') {
         newItem.testStatus = getTestStatus(newItem.testResults);
         newItem.assertionStatus = getTestStatus(newItem.assertionResults);
         newItem.preRequestTestStatus = getTestStatus(newItem.preRequestTestResults);
@@ -453,7 +446,7 @@ export default function RunnerResults({
                         {allTestsPassed(item)
                           ? <IconCircleCheck className="test-success" size={20} strokeWidth={1.5} />
                           : null}
-                        {item.status === 'skipped'
+                        {item.status === 'skipped' || item.status === 'cancelled'
                           ? <IconCircleOff className="skipped-request" size={20} strokeWidth={1.5} />
                           : null}
                         {anyTestFailed(item)
@@ -465,7 +458,11 @@ export default function RunnerResults({
                       >
                         {item.displayName}
                       </span>
-                      {item.status !== 'error' && item.status !== 'skipped' && item.status !== 'completed' ? (
+                      {item.status === 'cancelled' ? (
+                        item.responseReceived ? (
+                          <button className="text-xs link" onClick={() => setSelectedItem(item)}>Cancelled</button>
+                        ) : <span className="text-xs text-muted">Cancelled</span>
+                      ) : item.status === 'running' || item.status === 'queued' ? (
                         <IconRefresh className="animate-spin ml-1" size={18} strokeWidth={1.5} />
                       ) : item.responseReceived?.status ? (
                         <span className="text-xs link cursor-pointer" onClick={() => setSelectedItem(item)}>

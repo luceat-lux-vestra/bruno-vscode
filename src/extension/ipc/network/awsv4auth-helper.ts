@@ -1,6 +1,6 @@
 import type { AxiosInstance } from 'axios';
-import { fromIni } from '@aws-sdk/credential-providers';
 import { aws4Interceptor } from 'aws4-axios';
+import { fromIni } from '@aws-sdk/credential-providers';
 
 export interface AwsV4Config {
   profileName?: string;
@@ -20,18 +20,16 @@ function isStrPresent(str: string | undefined | null): boolean {
 }
 
 async function resolveAwsV4Credentials(request: RequestWithAwsConfig): Promise<AwsV4Config> {
-  const awsv4 = request.awsv4config;
+  const awsv4 = request.awsv4config ? { ...request.awsv4config } : undefined;
   if (!awsv4) {
     return {};
   }
 
   if (isStrPresent(awsv4.profileName)) {
     try {
-      const credentialsProvider = fromIni({
-        profile: awsv4.profileName,
-        ignoreCache: true
-      });
-      const credentials = await credentialsProvider();
+      // Preserve upstream's fresh SDK lookup on every request. The caller's
+      // deadline does not cancel the underlying credential_process command.
+      const credentials = await fromIni({ profile: awsv4.profileName, ignoreCache: true })();
       awsv4.accessKeyId = credentials.accessKeyId;
       awsv4.secretAccessKey = credentials.secretAccessKey;
       awsv4.sessionToken = credentials.sessionToken;

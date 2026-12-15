@@ -3,6 +3,7 @@
  */
 import type { UID, KeyValue, AuthMode, BrunoVariableDataType, ScriptErrorContext } from '@bruno-types';
 import type { AppCollection, AppItem, DotEnvVariable, RequestSent, SecurityConfig } from '@bruno-types';
+import type { OAuth2CredentialsUpdate } from '@bruno-types/common/auth';
 
 export interface CollectionUidPayload {
   collectionUid: UID;
@@ -95,6 +96,7 @@ export interface CloneItemPayload extends CollectionUidPayload {
 
 // Script/Environment update events
 export interface ScriptEnvironmentUpdateEventPayload extends CollectionUidPayload {
+  environmentUid?: string | null;
   envVariables: Record<string, unknown>;
   runtimeVariables: Record<string, unknown>;
   persistentEnvVariables?: Record<string, unknown>;
@@ -111,9 +113,12 @@ export interface SetDotEnvVariablesPayload extends CollectionUidPayload {
   exists: boolean;
 }
 
-export interface RequestCancelledPayload extends ItemUidPayload { }
+export interface RequestCancelledPayload extends ItemUidPayload {
+  cancelTokenUid?: UID;
+}
 
 export interface ResponseReceivedPayload extends ItemUidPayload {
+  requestUid?: UID;
   response: Record<string, unknown> | null;
   requestSent?: RequestSent;
 }
@@ -569,6 +574,7 @@ export interface RunFolderEventPayload extends CollectionUidPayload {
   errorMessage?: string | null;
   errorContext?: ScriptErrorContext | null;
   runCompletionTime?: number;
+  cancelled?: boolean;
   statusText?: string;
   [key: string]: unknown;
 }
@@ -582,14 +588,7 @@ export interface StreamDataReceivedPayload extends ItemUidPayload {
   [key: string]: unknown;
 }
 
-export interface CollectionAddOauth2CredentialsByUrlPayload extends CollectionUidPayload {
-  itemUid?: UID | null;
-  folderUid?: UID | null;
-  url: string;
-  credentialsId: string;
-  credentials: Record<string, unknown>;
-  debugInfo?: { data: unknown[] };
-}
+export type CollectionAddOauth2CredentialsByUrlPayload = OAuth2CredentialsUpdate;
 
 /** Without a url, clears every entry for the credentialsId (bru.resetOauth2Credential). */
 export interface CollectionClearOauth2CredentialsPayload extends CollectionUidPayload {

@@ -1,6 +1,4 @@
 import React from 'react';
-import cloneDeep from 'lodash/cloneDeep';
-import { resolvePath } from 'utils/filesystem';
 import type { RequestSent, ResponseTimeline } from '@bruno-types';
 
 interface HttpResponse {
@@ -178,25 +176,11 @@ export const endGrpcStream = async (requestId: any) => {
   });
 };
 
-export const loadGrpcMethodsFromProtoFile = async (filePath: any, collection: any = null) => {
-  return new Promise(async (resolve, reject) => {
-    const { ipcRenderer } = window;
-
-    let importPaths = [];
-
-    if (collection) {
-      const config = cloneDeep(collection.brunoConfig);
-
-      if (config.protobuf && config.protobuf.importPaths) {
-        // Use Promise.all to wait for all resolvePath calls to complete
-        const enabledImportPaths = config.protobuf.importPaths.filter((importPath: any) => importPath.enabled);
-        importPaths = await Promise.all(enabledImportPaths.map((importPath: any) => {
-          return resolvePath(importPath.path, collection.pathname);
-        }));
-      }
-    }
-
-    ipcRenderer.invoke('grpc:load-methods-proto', { filePath, includeDirs: importPaths }).then(resolve).catch(reject);
+export const loadGrpcMethodsFromProtoFile = async (filePath: any, collection: any = null, refresh = true) => {
+  const includeDirs = (collection?.brunoConfig?.protobuf?.importPaths ?? [])
+    .filter((entry: any) => entry.enabled).map((entry: any) => entry.path);
+  return window.ipcRenderer.invoke('grpc:load-methods-proto', {
+    filePath, includeDirs, basePath: collection?.pathname, refresh
   });
 };
 
@@ -276,23 +260,30 @@ export const connectWS = async (item: any, collection: any, environment: any, ru
 };
 
 export const sendWsRequest = async (item: any, collection: any, environment: any, runtimeVariables: any) => {
-  const ensureConnection = async () => {
-    const connectionStatus = await isWsConnectionActive(item.uid) as WsConnectionResult;
-    if (!connectionStatus.isActive) {
-      await connectWS(item, collection, environment, runtimeVariables, { connectOnly: true });
-    }
-  };
+  const connectionStatus = await isWsConnectionActive(item.uid) as WsConnectionResult;
+  if (!connectionStatus.isActive) {
+    const start = await connectWS(item, collection, environment, runtimeVariables, { connectOnly: true }) as WsConnectionResult;
+    if (start.success === false) {
+      if (start.error) {
+        throw new Error(start.error);
+      }
 
-  await ensureConnection();
+      // Closing the tab during preparation is a normal cancellation. Preserve
+      // the result without queuing messages for a later session.
+      return start;
+    }
+  }
 
   // Use queueWsMessage helper to queue all messages with proper variable interpolation
   const result = await queueWsMessage(item, collection, environment, runtimeVariables, null) as IpcOperationResult;
 
   if (result.success) {
     return {};
-  } else {
-    throw new Error((result.error as string) || 'Failed to queue messages');
   }
+  if (result.success === false && !result.error) {
+    return result;
+  }
+  throw new Error(result.error || 'Failed to queue messages');
 };
 
 /**

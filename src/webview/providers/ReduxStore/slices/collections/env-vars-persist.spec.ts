@@ -80,3 +80,94 @@ describe('script-written env vars are persisted without the __name__ metadata ke
     expect(saved.find((v) => v.name === '__name__')).toBeUndefined();
   });
 });
+
+test.each([ENVIRONMENT_UID, null, 'removed'])('keeps script updates tied to the original environment (%s)', async (environmentUid) => {
+  const { default: reducer, scriptEnvironmentUpdateEvent } = await import('./index');
+  const state = makeState([]);
+  const collection = state.collections.collections[0];
+  collection.activeEnvironmentUid = uuid();
+  collection.environments.push({ uid: collection.activeEnvironmentUid, name: 'Other', variables: [envVar('token', 'unchanged')] });
+  const identity = { collectionUid: COLLECTION_UID, environmentUid };
+  const envVariables = { token: 'updated' };
+  const next = reducer(state.collections, scriptEnvironmentUpdateEvent({ ...identity, envVariables, runtimeVariables: {} }));
+  const [original, other] = next.collections[0].environments;
+  expect(other.variables[0].value).toBe('unchanged');
+  await mergeAndPersistEnvironment({ ...identity, persistentEnvVariables: envVariables })(vi.fn(), () => ({ collections: next }));
+  if (environmentUid === ENVIRONMENT_UID) {
+    expect(original.variables[0].value).toBe('updated');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('renderer:save-environment', collection.pathname, expect.objectContaining({
+      uid: ENVIRONMENT_UID, variables: [expect.objectContaining({ value: 'updated' })]
+    }));
+  } else {
+    expect(original.variables).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+  }
+});
+
+const sampleChanges = [
+  'unchanged', 'message-edit', 'environment', 'imports', 'global-environment',
+  'sibling-response', 'inactive-global-edit', 'active-global-edit', 'runtime', 'folder-auth', 'move',
+  'disabled-import', 'pathname', 'timeline', 'removed'
+] as const;
+
+test.each(['local', 'reflection'])('guards delayed %s samples by source inputs', async (mode) => {
+  const { generateGrpcSampleForRequest } = await import('./actions');
+  for (const change of sampleChanges) {
+    invoke.mockClear();
+    const item = { uid: 'grpc', type: 'grpc-request', request: { url: 'grpc://test', method: '/test',
+      ...(mode === 'local' ? { protoPath: 'service.proto' } : {}),
+      body: { mode: 'grpc', grpc: [{ name: 'first', content: '{}' }, { name: 'second', content: '{"a":1}' }] } } };
+    const folder = { uid: 'folder', type: 'folder', root: { request: { auth: { mode: 'none' } } }, items: [item] };
+    const sibling = { uid: 'sibling', type: 'grpc-request', response: null };
+    const originalCollection = { uid: COLLECTION_UID, pathname: '/collection', items: [folder, sibling],
+      environments: [{ uid: ENVIRONMENT_UID, variables: [envVar('url', 'original')] }],
+      brunoConfig: { protobuf: { importPaths: [] } }, activeEnvironmentUid: ENVIRONMENT_UID, runtimeVariables: {} };
+    const activeGlobal = { uid: 'active', variables: [envVar('global', 'original')] };
+    const inactiveGlobal = { uid: 'inactive', variables: [envVar('unused', 'original')] };
+    let state: any = { collections: { collections: [originalCollection] }, globalEnvironments: {
+      globalEnvironments: [activeGlobal, inactiveGlobal], activeGlobalEnvironmentUid: 'active'
+    } };
+    let finish!: (value: unknown) => void;
+    invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const dispatch = vi.fn();
+    const pending = generateGrpcSampleForRequest(item as any, COLLECTION_UID, '/test', '{}', 0)(dispatch, () => state);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('grpc:generate-sample-message', expect.anything()));
+    const next: any = { ...originalCollection };
+    const globalState = state.globalEnvironments;
+    switch (change) {
+      case 'message-edit':
+        next.items = [{ ...folder, items: [{ ...item, request: { ...item.request, body: { mode: 'grpc', grpc: [item.request.body.grpc[0], { name: 'second', content: 'new edit' }] } } }] }, sibling];
+        break;
+      case 'environment': next.activeEnvironmentUid = 'other'; break;
+      case 'imports': next.brunoConfig = { protobuf: { importPaths: [{ path: 'other', enabled: true }] } }; break;
+      case 'disabled-import': next.brunoConfig = { protobuf: { importPaths: [{ path: 'other', enabled: false }] } }; break;
+      case 'global-environment':
+        state = { ...state, globalEnvironments: { ...globalState, activeGlobalEnvironmentUid: 'inactive' } }; break;
+      case 'active-global-edit':
+        state = { ...state, globalEnvironments: { ...globalState, globalEnvironments: [{ ...activeGlobal, variables: [envVar('global', 'edited')] }, inactiveGlobal] } }; break;
+      case 'inactive-global-edit':
+        state = { ...state, globalEnvironments: { ...globalState, globalEnvironments: [activeGlobal, { ...inactiveGlobal, variables: [envVar('unused', 'edited')] }] } }; break;
+      case 'sibling-response': next.items = [folder, { ...sibling, response: { status: 0 } }]; break;
+      case 'runtime': next.runtimeVariables = { token: 'changed' }; break;
+      case 'folder-auth': next.items = [{ ...folder, root: { request: { auth: { mode: 'bearer', bearer: { token: 'new' } } } } }, sibling]; break;
+      case 'move': next.items = [item, { ...folder, items: [] }, sibling]; break;
+      case 'pathname': next.pathname = '/moved'; break;
+      case 'timeline': next.timeline = [{ type: 'response' }]; break;
+      case 'removed': next.items = [sibling]; break;
+    }
+    state = { ...state, collections: { collections: [next] } };
+    finish({ success: true, message: '{"generated":true}' });
+    const accepted = ['unchanged', 'sibling-response', 'inactive-global-edit', 'timeline'].includes(change) ||
+      (mode === 'local' && ['environment', 'global-environment', 'active-global-edit', 'runtime', 'folder-auth', 'move', 'disabled-import'].includes(change));
+    if (accepted) {
+      await expect(pending, change).resolves.toMatchObject({ success: true });
+      expect(dispatch, change).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ payload: {
+        collectionUid: COLLECTION_UID, itemUid: 'grpc',
+        content: [{ name: 'first', content: '{"generated":true}' }, { name: 'second', content: '{"a":1}' }]
+      } }));
+    } else {
+      await expect(pending, change).resolves.toMatchObject({ success: false, error: expect.stringContaining('changed') });
+      expect(dispatch, change).not.toHaveBeenCalled();
+    }
+  }
+});
