@@ -622,6 +622,14 @@ it.each([false, true])('propagates a nested reset failure after HTTP success (fo
   for (const [, , context] of post.mock.calls) {
     expect(context.environmentUid).toBe('origin');
     expect(Boolean(context.standalone)).toBe(!folderRun);
+    if (!folderRun) {
+      expect(context.nestedExecution).toEqual({
+        parentItemUid: outer.uid, parentRequestUid: outer.uid, pathname: 'inner.bru'
+      });
+      expect(context.requestUid).not.toBe(outer.uid);
+    } else {
+      expect(context.nestedExecution).toBeUndefined();
+    }
   }
 });
 

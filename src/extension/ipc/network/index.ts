@@ -1137,6 +1137,7 @@ const registerNetworkIpc = (): void => {
           environmentUid,
           sendEvent: sendRequestEvent,
           standalone: true,
+          nestedExecution: { parentItemUid: itemUid, parentRequestUid: requestUid, pathname: relativeItemPathname },
           runRequestByItemPathname // Allow nested runRequest calls
         };
 

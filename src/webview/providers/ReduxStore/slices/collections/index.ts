@@ -294,6 +294,33 @@ const resolveAuthForMode = (savedAuth: Auth | null | undefined, mode: AuthMode):
   return { mode };
 };
 
+type ScriptPhaseResultsPayload = {
+  collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean;
+  nestedExecution?: { parentItemUid: string; parentRequestUid: string; pathname: string };
+};
+
+type NestedScriptPhase = 'preRequest' | 'postResponse';
+type NestedScriptResults = {
+  requestUid: string; pathname: string; preRequest?: unknown[]; postResponse?: unknown[];
+};
+
+// A nested execution belongs to its initiating request, not the child tab's
+// independent execution. Keep each invocation separate from direct test results.
+const recordNestedScriptResults = (collection: AppCollection, payload: ScriptPhaseResultsPayload, phase: NestedScriptPhase) => {
+  const nested = payload.nestedExecution;
+  if (!nested || !payload.standalone || !payload.requestUid) return;
+  const parent = findItemInCollection(collection, nested.parentItemUid);
+  if (!parent || parent.requestUid !== nested.parentRequestUid || parent.requestState === 'cancelled') return;
+  const groups: NestedScriptResults[] = (parent as any).nestedScriptTestResults ?? [];
+  const existing = groups.find((group) => group.requestUid === payload.requestUid);
+  if (existing) {
+    existing[phase] = payload.results;
+  } else {
+    groups.push({ requestUid: payload.requestUid, pathname: nested.pathname, [phase]: payload.results });
+  }
+  (parent as any).nestedScriptTestResults = groups;
+};
+
 export const collectionsSlice = createSlice({
   name: 'collections',
   initialState,
@@ -2402,10 +2429,14 @@ export const collectionsSlice = createSlice({
       }
     },
 
-    preRequestTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
-      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
+    preRequestTestResultsReceived: (state, action: PayloadAction<ScriptPhaseResultsPayload>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone, nestedExecution } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
+        if (nestedExecution) {
+          recordNestedScriptResults(collection, action.payload, 'preRequest');
+          return;
+        }
         const item = findItemInCollection(collection, itemUid);
         if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).preRequestTestResults = results;
@@ -2413,10 +2444,14 @@ export const collectionsSlice = createSlice({
       }
     },
 
-    postResponseTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
-      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
+    postResponseTestResultsReceived: (state, action: PayloadAction<ScriptPhaseResultsPayload>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone, nestedExecution } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
+        if (nestedExecution) {
+          recordNestedScriptResults(collection, action.payload, 'postResponse');
+          return;
+        }
         const item = findItemInCollection(collection, itemUid);
         if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).postResponseTestResults = results;
@@ -2810,6 +2845,7 @@ export const collectionsSlice = createSlice({
           (item as any).assertionResults = [];
           (item as any).preRequestTestResults = [];
           (item as any).postResponseTestResults = [];
+          (item as any).nestedScriptTestResults = [];
 
           // WS/gRPC use their own event-driven reducers for state management
           // They should never show the loading overlay

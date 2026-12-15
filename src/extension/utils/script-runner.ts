@@ -18,6 +18,7 @@ interface ScriptContext {
   signal?: AbortSignal;
   sendEvent?: typeof sendToWebview;
   standalone?: boolean;
+  nestedExecution?: { parentItemUid: string; parentRequestUid: string; pathname: string };
   environmentUid?: string | null;
   collectionUid: string;
   collectionPath: string;
@@ -101,7 +102,8 @@ const emitScriptTestResults = (
     requestUid: context.requestUid,
     collectionUid: context.collectionUid,
     itemUid: context.itemUid,
-    ...(context.standalone && { standalone: true })
+    ...(context.standalone && { standalone: true }),
+    ...(context.nestedExecution && { nestedExecution: context.nestedExecution })
   });
 };
 
