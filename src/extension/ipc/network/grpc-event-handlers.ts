@@ -462,6 +462,13 @@ const registerGrpcEventHandlers = (): void => {
       // Discover in isolation so a late refresh cannot replace a live call or its codec.
       const definition = await resolveMethod(preparedRequest, collection, tls, method, start.signal);
       start.signal.throwIfAborted();
+      // Dispatch uses the codec's streaming flags, which may differ from a stale picker.
+      const codec = definition as { requestStream?: boolean; responseStream?: boolean };
+      const methodType = codec.requestStream
+        ? (codec.responseStream ? 'bidi-streaming' : 'client-streaming')
+        : (codec.responseStream ? 'server-streaming' : 'unary');
+      preparedRequest.methodType = methodType;
+      requestSent.methodType = methodType;
       client.methods.set(method, definition);
 
       await client.startConnection({

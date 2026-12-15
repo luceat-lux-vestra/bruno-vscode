@@ -1919,7 +1919,10 @@ export const generateGrpcSampleForRequest = (
     const latestItem = latest && findItemInCollection(latest, item.uid);
     const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
 
-    return Boolean(latest && latestItem && latestRequest === initialRequest &&
+    const unchangedSave = Boolean(currentItem?.draft?.request && !latestItem?.draft &&
+      isEqual(latestRequest, initialRequest));
+
+    return Boolean(latest && latestItem && (latestRequest === initialRequest || unchangedSave) &&
       isEqual(sourceInputs, grpcSampleSourceInputs(latest, latestItem, latestState, local)));
   };
   const { itemCopy, collectionCopy } = grpcDiscoveryContext(collection, currentItem!);

@@ -221,7 +221,9 @@ const GrpcBody = ({
   const dispatch = useDispatch();
   const messagesContainerRef = useRef(null);
   const body = item.draft ? get(item, 'draft.request.body') : get(item, 'request.body');
-  const methodType = item.draft ? get(item, 'draft.request.methodType') : get(item, 'request.methodType');
+  const isConnectionActive = useSelector((state: any) => state.collections.activeConnections.includes(item.uid));
+  const configuredMethodType = item.draft ? get(item, 'draft.request.methodType') : get(item, 'request.methodType');
+  const methodType = isConnectionActive ? item.requestSent?.methodType ?? configuredMethodType : configuredMethodType;
   const canClientSendMultipleMessages = methodType === 'client-streaming' || methodType === 'bidi-streaming';
 
   useEffect(() => {
