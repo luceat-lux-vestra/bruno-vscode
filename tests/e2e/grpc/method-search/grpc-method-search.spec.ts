@@ -119,4 +119,22 @@ test.describe('gRPC method search', () => {
     await grpc.methodDropdownTrigger().click();
     await expect(grpc.methodItems()).toHaveCount(4);
   });
+  test('clearing an endpoint preserves Proto File mode before choosing a file', async ({ page, tmpDir }) => {
+    const collectionName = 'gRPC Empty Proto Mode';
+    const sidebar = await openBrunoSidebar(page);
+    await createCollection(sidebar, collectionName, tmpDir);
+    await createRequestByType(sidebar, collectionName, {
+      name: 'EmptyProtoMode', type: 'gRPC', url: 'grpc://localhost:1'
+    });
+    const editor = await openGrpcRequest(page, sidebar, collectionName, 'EmptyProtoMode');
+    const grpc = buildCommonLocators(editor).grpc;
+    await expect(grpc.protoDropdownIcon()).toContainText('Using Reflection');
+    await grpc.protoDropdownIcon().click();
+    await grpc.modeToggleLabel().click();
+    await expect(grpc.browseButton()).toBeVisible();
+    await grpc.queryUrlContainer().locator('.CodeMirror').click();
+    await page.keyboard.press(`${process.platform === 'darwin' ? 'Meta' : 'Control'}+a`);
+    await page.keyboard.press('Backspace');
+    await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
+  });
 });

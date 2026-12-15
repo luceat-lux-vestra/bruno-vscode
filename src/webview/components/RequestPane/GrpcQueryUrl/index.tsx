@@ -132,9 +132,9 @@ const GrpcQueryUrl = ({
       // Invalidate the old endpoint immediately, not after the debounce.
       const generation = ++methodLoadGeneration.current;
       setGrpcMethods([]);
-      setIsReflectionMode(true);
       debouncedReflection.cancel();
       if (finalUrl) {
+        setIsReflectionMode(true);
         debouncedReflection(finalUrl, generation);
       }
     }
