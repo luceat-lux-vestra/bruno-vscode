@@ -263,10 +263,25 @@ const registerGrpcEventHandlers = (): void => {
       return [pathname, null];
     }
   };
+  // The lexical scope groups all target identities for the same ordered inputs.
+  const protoScope = (filePath: string, includeDirs: string[]) =>
+    'proto:' + JSON.stringify([filePath, ...includeDirs]) + ':';
   const protoSource = async (filePath: string, includeDirs: string[]) => {
     const identities = await Promise.all([filePath, ...includeDirs].map(pathIdentity));
     return identities.some((identity) => identity === undefined)
-      ? undefined : 'proto:' + JSON.stringify(identities);
+      ? undefined : protoScope(filePath, includeDirs) + JSON.stringify(identities);
+  };
+  const invalidateProtoScope = (scope: string) => {
+    // A successful uncached load cannot prove which prior target identity
+    // it refreshed. Invalidate only this lexical scope and fence work
+    // already in flight, including discoveries whose cache entry was evicted.
+    const fence = ++discoveryGeneration;
+    for (const key of sourceMethods.keys()) {
+      if (key.startsWith(scope)) sourceMethods.delete(key);
+    }
+    for (const [key, pending] of pendingDiscoveries) {
+      if (key.startsWith(scope)) pending.published = Math.max(pending.published, fence);
+    }
   };
   const reflectionSource = (request: Pick<PreparedGrpcRequest, 'url' | 'headers'>, collectionUid: string, tls: Record<string, unknown>) =>
     'reflection:' + createHash('sha256').update(JSON.stringify([
@@ -283,12 +298,14 @@ const registerGrpcEventHandlers = (): void => {
     return entry;
   };
   const discoverSource = async (
-    source: string | undefined, discovery: GrpcClient, load: () => Promise<unknown>, signal?: AbortSignal
+    source: string | undefined, discovery: GrpcClient, load: () => Promise<unknown>, signal?: AbortSignal,
+    uncertainProtoScope?: string
   ): Promise<SourceEntry> => {
     const generation = ++discoveryGeneration;
     if (source === undefined) {
       const descriptors = await load();
       signal?.throwIfAborted();
+      if (uncertainProtoScope !== undefined) invalidateProtoScope(uncertainProtoScope);
       return { generation, methods: new Map<string, unknown>(discovery.methods), descriptors };
     }
     const pending = pendingDiscoveries.get(source) ?? { count: 0, published: 0 };
@@ -337,7 +354,7 @@ const registerGrpcEventHandlers = (): void => {
           collectionUid: collection.uid,
           ...tls,
           sendEvent: () => {}
-        }), signal);
+        }), signal, protoPath ? protoScope(protoPath, includeDirs) : undefined);
       signal?.throwIfAborted();
       methods = entry.methods;
     }
@@ -609,7 +626,10 @@ const registerGrpcEventHandlers = (): void => {
       const imports = (includeDirs ?? []).map((directory) => resolveProtoPath(directory, basePath));
       const source = await protoSource(absolutePath, imports);
       const discovery = new GrpcClient(() => {});
-      const entry = (!refresh && cachedMethods(source)) || await discoverSource(source, discovery, () => discovery.loadMethodsFromProtoFile(absolutePath, imports));
+      const entry = (!refresh && cachedMethods(source)) || await discoverSource(
+        source, discovery, () => discovery.loadMethodsFromProtoFile(absolutePath, imports),
+        undefined, protoScope(absolutePath, imports)
+      );
       return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
     } catch (error) {
       console.error('Error loading gRPC methods from proto file:', error);

@@ -406,3 +406,65 @@ it('bypasses proto discovery cache when an unused include path identity is inacc
     await rm(pathname, { recursive: true, force: true });
   }
 });
+
+it('invalidates the prior proto codec after an uncertain refresh without evicting unrelated sources', async () => {
+  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-refresh-identity-'));
+  try {
+    const proto = path.join(pathname, 'service.proto');
+    const other = path.join(pathname, 'other.proto');
+    const include = path.join(pathname, 'include');
+    await writeFile(proto, 'syntax = "proto3";');
+    await writeFile(other, 'syntax = "proto3";');
+    const picker = handlers.get('grpc:load-methods-proto')!;
+    const params = { filePath: proto, includeDirs: [include], refresh: false };
+    const otherParams = { ...params, filePath: other };
+    discover.mockResolvedValueOnce({ version: 'old' }).mockResolvedValueOnce({ version: 'unrelated' })
+      .mockResolvedValueOnce({ version: 'new' }).mockResolvedValueOnce({ version: 'new' });
+    const old = await picker([params]);
+    const unrelated = await picker([otherParams]);
+    vi.mocked(realpath).mockResolvedValueOnce(await realpath(proto)).mockRejectedValueOnce(
+      Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+    );
+    const refreshed = await picker([{ ...params, refresh: true }]);
+    expect(refreshed).not.toEqual(old);
+    const sample = handlers.get('grpc:generate-sample-message')!;
+    await expect(sample([{
+      request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: proto } },
+      collection: { uid: 'collection', pathname, brunoConfig: { protobuf: { importPaths: [{ path: include, enabled: true }] } } },
+      methodPath: '/test'
+    }])).resolves.toEqual({ success: true, message: JSON.stringify({ version: 'new' }, null, 2) });
+    await expect(picker([otherParams])).resolves.toEqual(unrelated);
+    await expect(picker([params])).resolves.toEqual(refreshed);
+    expect(discover).toHaveBeenCalledTimes(4);
+  } finally {
+    await rm(pathname, { recursive: true, force: true });
+  }
+});
+
+it('fences a pending identified proto discovery after an uncertain refresh', async () => {
+  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-fence-identity-'));
+  let finish: (() => void) | undefined;
+  try {
+    const proto = path.join(pathname, 'service.proto');
+    const include = path.join(pathname, 'include');
+    await writeFile(proto, 'syntax = "proto3";');
+    const picker = handlers.get('grpc:load-methods-proto')!;
+    const params = { filePath: proto, includeDirs: [include], refresh: true };
+    discover.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ version: 'old' });
+    })).mockResolvedValueOnce({ version: 'new' }).mockResolvedValueOnce({ version: 'new' });
+    const pending = picker([params]);
+    await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(1));
+    vi.mocked(realpath).mockResolvedValueOnce(await realpath(proto)).mockRejectedValueOnce(
+      Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+    );
+    const refreshed = await picker([params]);
+    finish!();
+    await expect(pending).resolves.toMatchObject({ success: false, error: expect.stringContaining('superseded') });
+    await expect(picker([{ ...params, refresh: false }])).resolves.toEqual(refreshed);
+    expect(discover).toHaveBeenCalledTimes(3);
+  } finally {
+    finish?.();
+    await rm(pathname, { recursive: true, force: true });
+  }
+});
