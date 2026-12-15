@@ -71,6 +71,13 @@ const GrpcQueryUrl = ({
   const selectedProtoPathRef = useRef(protoFilePath);
   const explicitProtoModeRef = useRef(Boolean(protoFilePath));
   const methodLoadGeneration = useRef(0);
+  // Match the persisted import configuration used by the host and network loader.
+  const protoImportContext = JSON.stringify([collection.pathname,
+    ...(collection.brunoConfig?.protobuf?.importPaths ?? [])
+      .filter((entry: { enabled?: boolean; path: string }) => entry.enabled && entry.path.trim())
+      .map((entry: { path: string }) => entry.path)
+  ]);
+  const loadedProtoImportContext = useRef(protoImportContext);
 
   const protoFileManagement = useProtoFileManagement(collection);
   const reflectionManagement = useReflectionManagement(item, collection.uid);
@@ -188,6 +195,7 @@ const GrpcQueryUrl = ({
     const generation = ++methodLoadGeneration.current;
     // Selection is authoritative immediately, even while discovery is pending.
     selectedProtoPathRef.current = filePath;
+    loadedProtoImportContext.current = protoImportContext;
     explicitProtoModeRef.current = true;
     setProtoFilePath(filePath);
     setIsReflectionMode(false);
@@ -336,10 +344,11 @@ const GrpcQueryUrl = ({
     };
   }, [debouncedReflection]);
 
-  // A watcher update (or discarding a draft) can replace the stored source
-  // without going through the picker. Local selections update the ref first.
+  // Watcher and import configuration updates can replace the effective source.
+  // Local selections update the refs first, avoiding a duplicate load.
   useEffect(() => {
-    if (storedProtoPath === selectedProtoPathRef.current) {
+    if (storedProtoPath === selectedProtoPathRef.current &&
+      (!storedProtoPath || protoImportContext === loadedProtoImportContext.current)) {
       return;
     }
     ++methodLoadGeneration.current;
@@ -353,7 +362,7 @@ const GrpcQueryUrl = ({
       setIsReflectionMode(true);
       void handleReflection(url);
     }
-  }, [storedProtoPath]);
+  }, [storedProtoPath, protoImportContext]);
 
   return (
     <StyledWrapper className="flex items-center relative" data-testid="grpc-query-url-container">
