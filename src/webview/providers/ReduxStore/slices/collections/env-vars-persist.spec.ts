@@ -80,3 +80,26 @@ describe('script-written env vars are persisted without the __name__ metadata ke
     expect(saved.find((v) => v.name === '__name__')).toBeUndefined();
   });
 });
+
+test.each([ENVIRONMENT_UID, null, 'removed'])('keeps script updates tied to the original environment (%s)', async (environmentUid) => {
+  const { default: reducer, scriptEnvironmentUpdateEvent } = await import('./index');
+  const state = makeState([]);
+  const collection = state.collections.collections[0];
+  collection.activeEnvironmentUid = uuid();
+  collection.environments.push({ uid: collection.activeEnvironmentUid, name: 'Other', variables: [envVar('token', 'unchanged')] });
+  const identity = { collectionUid: COLLECTION_UID, environmentUid };
+  const envVariables = { token: 'updated' };
+  const next = reducer(state.collections, scriptEnvironmentUpdateEvent({ ...identity, envVariables, runtimeVariables: {} }));
+  const [original, other] = next.collections[0].environments;
+  expect(other.variables[0].value).toBe('unchanged');
+  await mergeAndPersistEnvironment({ ...identity, persistentEnvVariables: envVariables })(vi.fn(), () => ({ collections: next }));
+  if (environmentUid === ENVIRONMENT_UID) {
+    expect(original.variables[0].value).toBe('updated');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('renderer:save-environment', collection.pathname, expect.objectContaining({
+      uid: ENVIRONMENT_UID, variables: [expect.objectContaining({ value: 'updated' })]
+    }));
+  } else {
+    expect(original.variables).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+  }
+});

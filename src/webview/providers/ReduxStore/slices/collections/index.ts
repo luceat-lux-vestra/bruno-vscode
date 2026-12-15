@@ -294,6 +294,33 @@ const resolveAuthForMode = (savedAuth: Auth | null | undefined, mode: AuthMode):
   return { mode };
 };
 
+type ScriptPhaseResultsPayload = {
+  collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean;
+  nestedExecution?: { parentItemUid: string; parentRequestUid: string; pathname: string };
+};
+
+type NestedScriptPhase = 'preRequest' | 'postResponse';
+type NestedScriptResults = {
+  requestUid: string; pathname: string; preRequest?: unknown[]; postResponse?: unknown[];
+};
+
+// A nested execution belongs to its initiating request, not the child tab's
+// independent execution. Keep each invocation separate from direct test results.
+const recordNestedScriptResults = (collection: AppCollection, payload: ScriptPhaseResultsPayload, phase: NestedScriptPhase) => {
+  const nested = payload.nestedExecution;
+  if (!nested || !payload.standalone || !payload.requestUid) return;
+  const parent = findItemInCollection(collection, nested.parentItemUid);
+  if (!parent || parent.requestUid !== nested.parentRequestUid || parent.requestState === 'cancelled') return;
+  const groups: NestedScriptResults[] = (parent as any).nestedScriptTestResults ?? [];
+  const existing = groups.find((group) => group.requestUid === payload.requestUid);
+  if (existing) {
+    existing[phase] = payload.results;
+  } else {
+    groups.push({ requestUid: payload.requestUid, pathname: nested.pathname, [phase]: payload.results });
+  }
+  (parent as any).nestedScriptTestResults = groups;
+};
+
 export const collectionsSlice = createSlice({
   name: 'collections',
   initialState,
@@ -680,7 +707,7 @@ export const collectionsSlice = createSlice({
         if (item) {
           const draft = ensureDraft(item);
           if (draft.request) {
-            set(draft.request, 'grpc.protoPath', protoPath);
+            (draft.request as { protoPath?: string }).protoPath = protoPath;
           }
         }
       }
@@ -2005,12 +2032,15 @@ export const collectionsSlice = createSlice({
       }
     },
 
-    requestCancelled: (state, action: PayloadAction<ItemUidPayload>) => {
-      const { collectionUid, itemUid } = action.payload;
+    requestCancelled: (state, action: PayloadAction<RequestCancelledPayload>) => {
+      const { collectionUid, itemUid, cancelTokenUid } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!cancelTokenUid || item.cancelTokenUid === cancelTokenUid)) {
+          if (cancelTokenUid) {
+            item.cancelTokenUid = null;
+          }
           item.requestState = 'cancelled';
           item.loading = false;
         }
@@ -2018,7 +2048,7 @@ export const collectionsSlice = createSlice({
     },
 
     responseReceived: (state, action: PayloadAction<ResponseReceivedPayload>) => {
-      const { collectionUid, itemUid, response, requestSent } = action.payload;
+      const { collectionUid, itemUid, response, requestSent, requestUid } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (!collection) {
         return;
@@ -2029,6 +2059,12 @@ export const collectionsSlice = createSlice({
         return;
       }
 
+      if (requestUid && item.requestUid !== requestUid) {
+        return;
+      }
+      if (requestUid) {
+        item.cancelTokenUid = null;
+      }
       item.response = response;
       item.errorSource = (response as { errorSource?: string } | null)?.errorSource || null;
       item.requestState = 'received';
@@ -2072,7 +2108,7 @@ export const collectionsSlice = createSlice({
     },
 
     scriptEnvironmentUpdateEvent: (state, action: PayloadAction<ScriptEnvironmentUpdateEventPayload>) => {
-      const { collectionUid, envVariables, runtimeVariables } = action.payload;
+      const { collectionUid, envVariables, runtimeVariables, environmentUid } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (!collection) {
         return;
@@ -2082,13 +2118,15 @@ export const collectionsSlice = createSlice({
         collection.runtimeVariables = runtimeVariables;
       }
 
-      /** Apply script-set env vars to the active environment for in-session use (visible in the UI,
+      /** Apply script-set env vars to the originating environment for in-session use (visible in the UI,
        *  readable via getEnvVar); mergeAndPersistEnvironment writes the same result to disk.
        *  `envVariables` is the full enabled set after the script ran, so a var absent from it was
        *  deleted (bru.deleteEnvVar) and is dropped; disabled vars are preserved. Non-string values
        *  carry a dataType so the on-disk `@number`/`@boolean`/`@object` annotation round-trips. */
-      if (envVariables && collection.activeEnvironmentUid) {
-        const environment = findEnvironmentInCollection(collection, collection.activeEnvironmentUid);
+      // Older senders omit the UID. Explicit null means the script ran without an environment.
+      const targetUid = environmentUid === undefined ? collection.activeEnvironmentUid : environmentUid;
+      if (envVariables && targetUid) {
+        const environment = findEnvironmentInCollection(collection, targetUid);
         if (environment && Array.isArray(environment.variables)) {
           Object.entries(envVariables).forEach(([name, value]) => {
             if (name === '__name__') {
@@ -2204,6 +2242,11 @@ export const collectionsSlice = createSlice({
       if (collection) {
         const request = itemUid ? findItemInCollection(collection, itemUid) : null;
 
+        // A late event from a stopped run must not end a retry or recreate reset results.
+        if (type !== 'testrun-started' && cancelTokenUid &&
+            (collection.runnerResult?.info as { cancelTokenUid?: string } | undefined)?.cancelTokenUid !== cancelTokenUid) {
+          return;
+        }
         if (!collection.runnerResult) {
           collection.runnerResult = { info: {}, items: [] } as any;
         }
@@ -2220,6 +2263,13 @@ export const collectionsSlice = createSlice({
 
         if (type === 'testrun-ended') {
           runnerResult.info.status = 'ended';
+          if (action.payload.cancelled) {
+            for (const item of runnerResult.items) {
+              if (item.status === 'queued' || item.status === 'running') {
+                item.status = 'cancelled';
+              }
+            }
+          }
           if (action.payload.runCompletionTime) {
             runnerResult.info.runCompletionTime = action.payload.runCompletionTime;
           }
@@ -2246,7 +2296,8 @@ export const collectionsSlice = createSlice({
         if (type === 'response-received' && request) {
           const item = runnerResult.items.findLast((i: any) => i.uid === request.uid);
           if (item) {
-            item.status = 'completed';
+            // Tokenized runs still have post-response scripts and tests to finish.
+            item.status = cancelTokenUid ? 'running' : 'completed';
             item.responseReceived = action.payload.responseReceived;
             // The request-sent event fires before interpolation; this one carries what was actually sent.
             if (action.payload.requestSent) {
@@ -2259,6 +2310,9 @@ export const collectionsSlice = createSlice({
           const item = runnerResult.items.findLast((i: any) => i.uid === request.uid);
           if (item) {
             item.testResults = action.payload.testResults;
+            if (cancelTokenUid && item.status === 'running') {
+              item.status = 'completed';
+            }
           }
         }
 
@@ -2318,7 +2372,12 @@ export const collectionsSlice = createSlice({
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
         if (item) {
-          const { type, requestSent } = action.payload as { type?: string; requestSent?: Record<string, unknown> };
+          const { type, requestSent, requestUid, cancelTokenUid } = action.payload as {
+            type?: string; requestSent?: Record<string, unknown>; requestUid?: UID; cancelTokenUid?: UID
+          };
+          if (requestUid && item.requestUid && item.requestUid !== requestUid) {
+            return;
+          }
 
           // Script phases report after the request finished, so resetting the state here would
           // restart the loading overlay.
@@ -2336,6 +2395,9 @@ export const collectionsSlice = createSlice({
             // They should never show the loading overlay (requestState = 'sending')
             const isStreamingRequest = item.type === 'ws-request' || item.type === 'grpc-request';
             item.requestState = isStreamingRequest ? null : 'sending';
+            if (!isStreamingRequest && cancelTokenUid) {
+              item.cancelTokenUid = cancelTokenUid;
+            }
           }
 
           if (type === 'request-sent' && requestSent) {
@@ -2345,45 +2407,53 @@ export const collectionsSlice = createSlice({
       }
     },
 
-    testResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    testResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).testResults = results;
         }
       }
     },
 
-    assertionResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    assertionResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[]; requestUid?: string; standalone?: boolean }>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).assertionResults = results;
         }
       }
     },
 
-    preRequestTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    preRequestTestResultsReceived: (state, action: PayloadAction<ScriptPhaseResultsPayload>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone, nestedExecution } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
+        if (nestedExecution) {
+          recordNestedScriptResults(collection, action.payload, 'preRequest');
+          return;
+        }
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).preRequestTestResults = results;
         }
       }
     },
 
-    postResponseTestResultsReceived: (state, action: PayloadAction<{ collectionUid: string; itemUid: string; results: unknown[] }>) => {
-      const { collectionUid, itemUid, results } = action.payload;
+    postResponseTestResultsReceived: (state, action: PayloadAction<ScriptPhaseResultsPayload>) => {
+      const { collectionUid, itemUid, results, requestUid, standalone, nestedExecution } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (collection) {
+        if (nestedExecution) {
+          recordNestedScriptResults(collection, action.payload, 'postResponse');
+          return;
+        }
         const item = findItemInCollection(collection, itemUid);
-        if (item) {
+        if (item && (!standalone || (requestUid && item.requestUid === requestUid))) {
           (item as any).postResponseTestResults = results;
         }
       }
@@ -2638,7 +2708,7 @@ export const collectionsSlice = createSlice({
     },
 
     collectionAddOauth2CredentialsByUrl: (state, action: PayloadAction<CollectionAddOauth2CredentialsByUrlPayload>) => {
-      const { collectionUid, folderUid, itemUid, url, credentials, credentialsId, debugInfo } = action.payload;
+      const { collectionUid, folderUid, itemUid, url, credentials, credentialsId, debugInfo, credentialsRetained, error, runnerExecutionId } = action.payload;
       const collection = findCollectionByUid(state.collections, collectionUid);
       if (!collection) return;
 
@@ -2646,27 +2716,39 @@ export const collectionsSlice = createSlice({
         collection.oauth2Credentials = [];
       }
 
-      // Remove existing credentials for the same combination
-      const filtered = collection.oauth2Credentials.filter(
-        (creds: OAuth2CredentialEntry) => !(creds.url === url && creds.collectionUid === collectionUid && creds.credentialsId === credentialsId)
-      );
+      // A failed refresh can retain the host's credentials. Keep the UI
+      // entry in that case, but still record the failed exchange below.
+      if (!credentialsRetained && !(error && !credentials && credentialsRetained !== false)) {
+        const filtered = collection.oauth2Credentials.filter(
+          (creds: OAuth2CredentialEntry) => !(creds.url === url && creds.collectionUid === collectionUid && creds.credentialsId === credentialsId)
+        );
+        filtered.push({ collectionUid, folderUid: folderUid || null, itemUid: itemUid || null, url, credentials: credentials ?? null, credentialsId, debugInfo });
+        collection.oauth2Credentials = filtered;
+      }
 
-      // Add the new credential
-      filtered.push({ collectionUid, folderUid: folderUid || null, itemUid: itemUid || null, url, credentials, credentialsId, debugInfo });
-      collection.oauth2Credentials = filtered;
-
-      if (!debugInfo?.data?.length) {
+      if (!debugInfo?.data?.length && !error) {
         return;
       }
 
+      const data = {
+        debugInfo: debugInfo?.data || [],
+        ...(error && { error, url })
+      };
+      // Keep the historical collection timeline, but snapshot diagnostics on
+      // the exact runner result. A retry must not inherit old or manual errors.
+      if (runnerExecutionId && (collection.runnerResult?.info as { cancelTokenUid?: string } | undefined)?.cancelTokenUid === runnerExecutionId) {
+        const runnerItem = collection.runnerResult.items?.findLast((entry: any) => entry.uid === itemUid) as
+          { oauth2Diagnostics?: typeof data[] } | undefined;
+        if (runnerItem) {
+          runnerItem.oauth2Diagnostics = [...(runnerItem.oauth2Diagnostics ?? []), data];
+        }
+      }
       pushTimelineEntry(collection, {
         type: 'oauth2',
         folderUid: folderUid || null,
         itemUid: itemUid || '',
         timestamp: Date.now(),
-        data: {
-          debugInfo: debugInfo.data
-        }
+        data
       });
     },
 
@@ -2763,11 +2845,14 @@ export const collectionsSlice = createSlice({
           (item as any).assertionResults = [];
           (item as any).preRequestTestResults = [];
           (item as any).postResponseTestResults = [];
+          (item as any).nestedScriptTestResults = [];
 
           // WS/gRPC use their own event-driven reducers for state management
           // They should never show the loading overlay
           const isStreamingRequest = item.type === 'ws-request' || item.type === 'grpc-request';
           if (!isStreamingRequest) {
+            item.requestUid = typeof action.payload.requestUid === 'string' ? action.payload.requestUid : null;
+            item.cancelTokenUid = null;
             item.requestState = 'queued';
           }
         }

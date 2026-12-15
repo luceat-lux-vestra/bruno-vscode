@@ -2,7 +2,8 @@ import { describe, test, expect, vi } from 'vitest';
 
 vi.mock('vscode', () => ({}));
 
-const { default: collectionsReducer, runRequestEvent, initRunRequestEvent, runFolderEvent } = await import('./index');
+const { default: collectionsReducer, runRequestEvent, initRunRequestEvent, runFolderEvent, requestCancelled, responseReceived,
+  testResultsReceived, assertionResultsReceived, preRequestTestResultsReceived, postResponseTestResultsReceived, updateRequestProtoPath } = await import('./index');
 
 const ERROR_CONTEXT = {
   errorType: 'Error',
@@ -27,6 +28,31 @@ const makeState = (item: any = { uid: 'req-1', name: 'Ping', type: 'http-request
 });
 
 const itemOf = (state: any) => state.collections[0].items[0];
+
+test('accepts an identified HTTP response only for the initialized execution', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  const response = { status: 200 };
+  const uninitialized = makeState();
+  expect(collectionsReducer(uninitialized, responseReceived({ ...key, requestUid: 'old', response }))).toBe(uninitialized);
+  const initialized = collectionsReducer(uninitialized, initRunRequestEvent({ ...key, requestUid: 'current' }));
+  expect(collectionsReducer(initialized, responseReceived({ ...key, requestUid: 'old', response }))).toBe(initialized);
+  const done = collectionsReducer(initialized, responseReceived({ ...key, requestUid: 'current', response }));
+  expect(itemOf(done)).toMatchObject({ response, requestState: 'received', loading: false });
+});
+
+test('stores the queued cancellation token and ignores completion from a superseded request', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  let state = collectionsReducer(makeState(), initRunRequestEvent({ ...key, requestUid: 'first' }));
+  state = collectionsReducer(state, runRequestEvent({ ...key, requestUid: 'first', type: 'request-queued', cancelTokenUid: 'token-first' }));
+  expect(itemOf(state)).toMatchObject({ requestState: 'sending', cancelTokenUid: 'token-first' });
+  state = collectionsReducer(state, initRunRequestEvent({ ...key, requestUid: 'second' }));
+  state = collectionsReducer(state, runRequestEvent({ ...key, requestUid: 'second', type: 'request-queued', cancelTokenUid: 'token-second' }));
+  expect(collectionsReducer(state, runRequestEvent({ ...key, requestUid: 'first', type: 'request-sent', cancelTokenUid: 'token-first' }))).toBe(state);
+  expect(collectionsReducer(state, requestCancelled({ ...key, cancelTokenUid: 'token-first' }))).toBe(state);
+  expect(collectionsReducer(state, responseReceived({ ...key, requestUid: 'first', response: null }))).toBe(state);
+  const done = collectionsReducer(state, requestCancelled({ ...key, cancelTokenUid: 'token-second' }));
+  expect(itemOf(done)).toMatchObject({ requestState: 'cancelled', cancelTokenUid: null });
+});
 
 describe('script execution events record the failing phase', () => {
   test.each([
@@ -175,4 +201,107 @@ describe('script execution events record the failing phase', () => {
     expect(item.errorSource).toBe('script');
     expect(item.status).toBe('error');
   });
+});
+
+describe('runner cancellation', () => {
+  test.each(['queued', 'running'])('finishes a %s item without changing earlier results', (status) => {
+    const state = makeState();
+    const previous = ['completed', 'error', 'skipped'].map((status) => ({ uid: 'req-1', status }));
+    state.collections[0].runnerResult = {
+      info: { cancelTokenUid: 'run' }, items: [...previous, { uid: 'req-1', status }]
+    };
+    const result = collectionsReducer(state, runFolderEvent({
+      collectionUid: 'col-1', type: 'testrun-ended', cancelTokenUid: 'run', cancelled: true
+    }));
+    expect(result.collections[0].runnerResult.items).toEqual([...previous, { uid: 'req-1', status: 'cancelled' }]);
+  });
+
+  test('ignores stale cancellation and progress events after a retry', () => {
+    const state = makeState();
+    state.collections[0].runnerResult = {
+      info: { cancelTokenUid: 'retry', status: 'started' }, items: [{ uid: 'req-1', status: 'queued' }]
+    };
+    for (const type of ['request-sent', 'testrun-ended'] as const) {
+      expect(collectionsReducer(state, runFolderEvent({
+        collectionUid: 'col-1', itemUid: 'req-1', type, cancelTokenUid: 'old', cancelled: true
+      }))).toBe(state);
+    }
+  });
+});
+
+test.each([true, false])('a received response stays available when the test phase ends (cancelled=%s)', (cancelled) => {
+  const base = { collectionUid: 'col-1', itemUid: 'req-1', cancelTokenUid: 'run' };
+  let state = makeState();
+  for (const type of ['testrun-started', 'request-queued', 'request-sent', 'response-received'] as const) {
+    state = collectionsReducer(state, runFolderEvent({ ...base, type, responseReceived: { status: 200 } }));
+  }
+  expect(state.collections[0].runnerResult.items[0].status).toBe('running');
+  if (!cancelled) {
+    state = collectionsReducer(state, runFolderEvent({ ...base, type: 'test-results', testResults: [] }));
+  }
+  state = collectionsReducer(state, runFolderEvent({ ...base, type: 'testrun-ended', cancelled }));
+  expect(state.collections[0].runnerResult.items[0]).toMatchObject({
+    status: cancelled ? 'cancelled' : 'completed', responseReceived: { status: 200 }
+  });
+});
+
+
+describe('request-specific script result identity', () => {
+  test.each([
+    [testResultsReceived, 'testResults'],
+    [assertionResultsReceived, 'assertionResults'],
+    [preRequestTestResultsReceived, 'preRequestTestResults'],
+    [postResponseTestResultsReceived, 'postResponseTestResults']
+  ] as const)('%s ignores stale standalone results and preserves runner results', (receive, field) => {
+    const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+    let state = collectionsReducer(makeState(), initRunRequestEvent({ ...key, requestUid: 'first' }));
+    state = collectionsReducer(state, initRunRequestEvent({ ...key, requestUid: 'second' }));
+    const current = [{ uid: 'current' }];
+    state = collectionsReducer(state, receive({ ...key, requestUid: 'second', standalone: true, results: current }));
+    expect(itemOf(state)[field]).toEqual(current);
+    expect(collectionsReducer(state, receive({ ...key, requestUid: 'first', standalone: true, results: [{ uid: 'old' }] }))).toBe(state);
+    const runner = [{ uid: 'runner' }];
+    state = collectionsReducer(state, receive({ ...key, requestUid: 'runner-id', results: runner }));
+    expect(itemOf(state)[field]).toEqual(runner);
+  });
+});
+
+test('nested phase results belong to the current parent run and preserve independent child results', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  const original = makeState();
+  original.collections[0].items.push({
+    uid: 'child', name: 'Child', type: 'http-request', request: { url: '' },
+    requestUid: 'child-run', preRequestTestResults: [{ uid: 'child-own' }]
+  });
+  let state = collectionsReducer(original, initRunRequestEvent({ ...key, requestUid: 'parent-run' }));
+  const nested = (requestUid: string, results: unknown[]) => ({
+    collectionUid: 'col-1', itemUid: 'child', requestUid, standalone: true, results,
+    nestedExecution: { parentItemUid: 'req-1', parentRequestUid: 'parent-run', pathname: 'Child.bru' }
+  });
+  state = collectionsReducer(state, preRequestTestResultsReceived(nested('nested-1', [{ uid: 'failed', status: 'fail' }])));
+  state = collectionsReducer(state, postResponseTestResultsReceived(nested('nested-1', [{ uid: 'passed', status: 'pass' }])));
+  state = collectionsReducer(state, preRequestTestResultsReceived(nested('nested-2', [{ uid: 'second', status: 'pass' }])));
+  state = collectionsReducer(state, preRequestTestResultsReceived({
+    ...key, requestUid: 'parent-run', standalone: true, results: [{ uid: 'parent-own' }]
+  }));
+  expect(itemOf(state).preRequestTestResults).toEqual([{ uid: 'parent-own' }]);
+  expect(itemOf(state).nestedScriptTestResults).toEqual([
+    { requestUid: 'nested-1', pathname: 'Child.bru', preRequest: [{ uid: 'failed', status: 'fail' }], postResponse: [{ uid: 'passed', status: 'pass' }] },
+    { requestUid: 'nested-2', pathname: 'Child.bru', preRequest: [{ uid: 'second', status: 'pass' }] }
+  ]);
+  expect(state.collections[0].items[1]).toMatchObject({ requestUid: 'child-run', preRequestTestResults: [{ uid: 'child-own' }] });
+  const cancelled = collectionsReducer(state, requestCancelled(key));
+  expect(collectionsReducer(cancelled, postResponseTestResultsReceived(nested('nested-2', [{ uid: 'late' }])))).toBe(cancelled);
+  const retry = collectionsReducer(state, initRunRequestEvent({ ...key, requestUid: 'retry' }));
+  expect(itemOf(retry).nestedScriptTestResults).toEqual([]);
+  expect(collectionsReducer(retry, preRequestTestResultsReceived(nested('nested-1', [{ uid: 'late' }])))).toBe(retry);
+});
+
+test('stores and clears the canonical proto selection', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  const state = makeState({ uid: 'req-1', type: 'grpc-request', request: { url: 'grpc://test', protoPath: 'old.proto', body: { mode: 'grpc', grpc: [] } } });
+  const selected = collectionsReducer(state, updateRequestProtoPath({ ...key, protoPath: 'new.proto' }));
+  expect(itemOf(selected).draft.request.protoPath).toBe('new.proto');
+  expect(itemOf(selected).draft.request.grpc).toBeUndefined();
+  expect(itemOf(collectionsReducer(selected, updateRequestProtoPath({ ...key, protoPath: '' }))).draft.request.protoPath).toBe('');
 });
