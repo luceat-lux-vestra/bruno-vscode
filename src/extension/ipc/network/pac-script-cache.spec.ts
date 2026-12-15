@@ -247,6 +247,44 @@ describe('PAC download cache', () => {
     }
   }, 10000);
 
+  it('rejects an HTTPS-to-HTTP PAC redirect before contacting the insecure endpoint', async () => {
+    const script = 'function FindProxyForURL() { return "DIRECT"; }';
+    const insecureRequest = vi.fn();
+    const plain = http.createServer((_req, res) => {
+      insecureRequest();
+      res.end(script);
+    });
+    const secure = https.createServer(proxyTestTls, (req, res) => {
+      if (req.url === '/safe.pac') {
+        res.end(script);
+        return;
+      }
+      const location = req.url === '/same-origin.pac'
+        ? '/safe.pac'
+        : 'http://127.0.0.1:' + (plain.address() as AddressInfo).port + '/proxy.pac';
+      res.writeHead(302, { Location: location });
+      res.end();
+    });
+    try {
+      plain.listen(0, '127.0.0.1');
+      await once(plain, 'listening');
+      secure.listen(0, '127.0.0.1');
+      await once(secure, 'listening');
+      const source = 'https://127.0.0.1:' + (secure.address() as AddressInfo).port;
+      const trust = { ca: proxyTestTls.cert };
+      await expect(getPacScript(source + '/downgrade.pac', trust))
+        .rejects.toMatchObject({ code: 'ERR_PAC_INSECURE_REDIRECT' });
+      expect(insecureRequest).not.toHaveBeenCalled();
+      expect(await getPacScript(source + '/same-origin.pac', trust)).toBe(script);
+      expect(insecureRequest).not.toHaveBeenCalled();
+    } finally {
+      plain.closeAllConnections();
+      secure.closeAllConnections();
+      await Promise.all([plain, secure].filter((server) => server.listening).map((server) =>
+        new Promise<void>((resolve) => server.close(() => resolve()))));
+    }
+  }, 10000);
+
   it('bounds redirect hops and rejects missing or unsupported redirect targets', async () => {
     const get = vi.spyOn(axios, 'get').mockImplementation(async () => ({ status: 302, headers: { location: '/next.pac' }, data: Readable.from([]) }));
     try {

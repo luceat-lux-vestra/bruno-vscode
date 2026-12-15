@@ -307,6 +307,9 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
               return undefined;
             }
             const next = new URL(location, url);
+            if (url.protocol === 'https:' && next.protocol === 'http:') {
+              throw Object.assign(new Error('PAC HTTPS redirect to HTTP is not permitted'), { code: 'ERR_PAC_INSECURE_REDIRECT' });
+            }
             // Absolute same-origin redirects do not inherit URL userinfo.
             // Never carry credentials to a different origin.
             if (next.origin === url.origin && !next.username && !next.password) {
@@ -328,6 +331,9 @@ export const getPacScript = (source: string, tlsOptions: https.AgentOptions): Pr
         }
       }
     } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ERR_PAC_INSECURE_REDIRECT') {
+        throw error;
+      }
       if (error instanceof PacLoaderBusyError) {
         throw error;
       }

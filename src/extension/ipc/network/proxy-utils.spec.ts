@@ -1143,6 +1143,24 @@ describe('proxy routing using the shared requests package', () => {
     }
   });
 
+  it('excludes destination userinfo from PAC evaluation without mutating the destination', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-userinfo-'));
+    try {
+      const pacPath = join(directory, 'proxy.pac');
+      const sanitized = 'http://destination.test/path?query=1';
+      await writeFile(pacPath, 'function FindProxyForURL(url) { return url === ' +
+        JSON.stringify(sanitized) + ' ? "PROXY proxy.example.com:8080" : "DIRECT"; }');
+      const target = new URL('http://test-user:test-password@destination.test/path?query=1');
+      const original = target.href;
+      const route = await resolveProxyRoute(target, 'system', undefined, { pac_url: pathToFileURL(pacPath).href });
+      expect(route).toEqual({ kind: 'proxy', url: new URL('http://proxy.example.com:8080/') });
+      expect(workers.at(-1)?.url).toBe(sanitized);
+      expect(target.href).toBe(original);
+    } finally {
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
   it('reloads a repaired PAC after initialization failure but caches successful DIRECT', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bruno-pac-repair-'));
     try {

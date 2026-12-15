@@ -335,8 +335,11 @@ const resolvePacProxy = async (
       // Startup errors and early exits use the same fallback as evaluation errors.
       // Cancellation and deadline errors remain outside this fallback.
       try {
+        const pacTarget = new URL(target.href);
+        pacTarget.username = '';
+        pacTarget.password = '';
         worker = new Worker(join(__dirname, 'pac-worker.js'), {
-          workerData: { script, requestUrl: target.href }
+          workerData: { script, requestUrl: pacTarget.href }
         });
       } catch (error) {
         if (isPacResourceError(error)) {
