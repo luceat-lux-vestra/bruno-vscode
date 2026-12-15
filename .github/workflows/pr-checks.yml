@@ -35,8 +35,8 @@ jobs:
       - name: Build extension and webview
         run: npm run build
 
-      - name: Run mounted gRPC picker tests
-        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" npm run test:e2e -- tests/e2e/grpc/method-search/grpc-method-search.spec.ts --retries=0
+      - name: Run mounted gRPC picker, method type and unary invocation tests
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" npm run test:e2e -- tests/e2e/grpc/method-search/grpc-method-search.spec.ts tests/e2e/grpc/method-type/grpc-method-type.spec.ts tests/e2e/variables/prompt-variable/prompt-variables-grpc.spec.ts --retries=0
 
       - name: Upload Playwright evidence
         if: always()
