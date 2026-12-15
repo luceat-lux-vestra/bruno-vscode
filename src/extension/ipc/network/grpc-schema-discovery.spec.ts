@@ -4,12 +4,12 @@ import { mkdtemp, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
 
-const { handlers, read, connect, discover, selected } = vi.hoisted(() => ({
+const { handlers, read, connect, discover, selected, sendEvent } = vi.hoisted(() => ({
   handlers: new Map<string, (args: unknown[]) => Promise<unknown>>(),
-  discover: vi.fn(), read: vi.fn(), connect: vi.fn(), selected: vi.fn()
+  discover: vi.fn(), read: vi.fn(), connect: vi.fn(), selected: vi.fn(), sendEvent: vi.fn()
 }));
 
-vi.mock('../handlers', () => ({ registerHandler: handlers.set.bind(handlers), sendToWebview: vi.fn() }));
+vi.mock('../handlers', () => ({ registerHandler: handlers.set.bind(handlers), sendToWebview: sendEvent }));
 vi.mock('../../store/runtime-variables', () => ({ getRuntimeVariables: () => ({}) }));
 vi.mock('../../store/preferences', () => ({ getPreferences: () => ({}) }));
 vi.mock('../../utils/collection', () => ({ getEnvVars: () => ({}), getTreePathFromCollectionToItem: () => [] }));
@@ -469,3 +469,22 @@ const checkTransitiveProtoReload = async (change: 'edit' | 'retarget') => {
 
 it('reloads transitive proto imports after a content edit', () => checkTransitiveProtoReload('edit'));
 it.skipIf(process.platform === 'win32')('reloads transitive proto imports after a symlink retarget', () => checkTransitiveProtoReload('retarget'));
+
+it.each([
+  [false, false, 'unary'],
+  [true, false, 'client-streaming'],
+  [false, true, 'server-streaming'],
+  [true, true, 'bidi-streaming']
+])('uses the resolved codec flags for invocation and request event (%s, %s)', async (requestStream, responseStream, methodType) => {
+  const start = handlers.get('grpc:start-connection')!;
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
+  discover.mockResolvedValueOnce({ requestStream, responseStream });
+  await expect(start([{
+    request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', methodType: 'stale', protoPath: 'test.proto' } },
+    collection: { uid: 'collection', pathname: '/collection' }
+  }])).resolves.toEqual({ success: true });
+  expect(connect).toHaveBeenCalledWith(expect.objectContaining({
+    request: expect.objectContaining({ methodType })
+  }));
+  expect(sendEvent).toHaveBeenCalledWith('grpc:request', 'tab', 'collection', expect.objectContaining({ methodType }));
+});

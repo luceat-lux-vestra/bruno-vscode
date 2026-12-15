@@ -2401,7 +2401,7 @@ export const collectionsSlice = createSlice({
         (item as any).requestSent = eventData;
         (item as any).requestSent.timestamp = Date.now();
         const request = (item as any).draft ? (item as any).draft.request : (item as any).request;
-        const isUnary = request?.methodType === 'unary';
+        const isUnary = ((eventData as any)?.methodType ?? request?.methodType) === 'unary';
         item.response = {
           statusCode: null,
           statusText: isUnary ? 'PENDING' : 'STREAMING',

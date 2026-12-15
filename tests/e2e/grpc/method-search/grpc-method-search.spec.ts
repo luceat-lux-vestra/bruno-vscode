@@ -28,7 +28,8 @@ test.describe('gRPC method search', () => {
       await deleteRequest(sidebar, collectionName, name);
     };
 
-    await test.step('filter methods and preserve local proto when the URL is cleared', async () => {
+    await test.step("Verify filter methods and preserve local proto when the URL is cleared", async () => {
+      // Verify filter methods and preserve local proto when the URL is cleared.
       const editor = await createGrpcRequestWithProto(page, sidebar, collectionName, {
         name: 'MethodSearch',
         protoFixture: 'streaming.proto',
@@ -38,14 +39,16 @@ test.describe('gRPC method search', () => {
 
       const searchInput = grpc.methodsSearchInput();
 
-      await test.step('opening the dropdown lists every method and focuses search', async () => {
+      await test.step("Verify opening the dropdown lists every method and focuses search", async () => {
+        // Verify opening the dropdown lists every method and focuses search.
         await grpc.methodDropdownTrigger().click();
         await expect(grpc.methodsList()).toBeVisible();
         await expect(grpc.methodItems()).toHaveCount(4);
         await expect(searchInput).toBeFocused();
       });
 
-      await test.step('typing filters the list without closing the dropdown', async () => {
+      await test.step("Verify typing filters the list without closing the dropdown", async () => {
+        // Verify typing filters the list without closing the dropdown.
         await searchInput.pressSequentially('Sub', { delay: 50 });
         await expect(grpc.methodsList()).toBeVisible();
         await expect(searchInput).toHaveValue('Sub');
@@ -53,20 +56,23 @@ test.describe('gRPC method search', () => {
         await expect(grpc.methodItem('Subscribe')).toBeVisible();
       });
 
-      await test.step('clearing the search restores every method', async () => {
+      await test.step("Verify clearing the search restores every method", async () => {
+        // Verify clearing the search restores every method.
         await searchInput.fill('');
         await expect(grpc.methodsList()).toBeVisible();
         await expect(grpc.methodItems()).toHaveCount(4);
       });
 
-      await test.step('a search with no matches shows the empty state', async () => {
+      await test.step("Verify a search with no matches shows the empty state", async () => {
+        // Verify a search with no matches shows the empty state.
         await searchInput.pressSequentially('zzz', { delay: 50 });
         await expect(grpc.methodsList()).toBeVisible();
         await expect(grpc.methodItems()).toHaveCount(0);
         await expect(grpc.methodsEmptyState()).toBeVisible();
       });
 
-      await test.step('selecting a filtered method sets it on the request', async () => {
+      await test.step("Verify selecting a filtered method sets it on the request", async () => {
+        // Verify selecting a filtered method sets it on the request.
         await searchInput.fill('');
         await searchInput.pressSequentially('Chat', { delay: 50 });
         await grpc.methodItem('Chat').click();
@@ -77,7 +83,8 @@ test.describe('gRPC method search', () => {
       await expect(grpc.methodDropdownTrigger()).toBeVisible();
       await grpc.methodDropdownTrigger().click();
       await expect(grpc.methodItems()).toHaveCount(4);
-      await test.step('adding an enabled import path reloads the mounted proto picker', async () => {
+      await test.step("Verify adding an enabled import path reloads the mounted proto picker", async () => {
+        // Verify adding an enabled import path reloads the mounted proto picker.
         const importDir = path.join(tmpDir, 'picker-imports');
         await mkdir(importDir, { recursive: true });
         await editor.evaluate((directory) => {
@@ -117,7 +124,8 @@ test.describe('gRPC method search', () => {
 
     collectionName = 'gRPC Reflection Method Search';
     await createCollection(sidebar, collectionName, tmpDir);
-    await test.step('clearing a reflection URL rejects delayed discovery', async () => {
+    await test.step("Verify clearing a reflection URL rejects delayed discovery", async () => {
+      // Verify clearing a reflection URL rejects delayed discovery.
       await createRequestByType(sidebar, collectionName, {
         name: 'ReflectionUrl', type: 'gRPC', url: ''
       });
@@ -135,7 +143,11 @@ test.describe('gRPC method search', () => {
           const result = { methods: [{ path: '/review.Echo/Run', type: 'unary' }], sourceId: 'source-two', error: null };
           if (endpoint === 'grpc://127.0.0.1:2') {
             if (w.__failedRefreshSource) {
-              return Promise.resolve({ success: false, methods: [], sourceId: w.__failedRefreshSource, error: 'offline' });
+              const sourceId = w.__failedRefreshSource;
+
+              return new Promise(resolve => {
+                w.__releaseFailedRefresh = () => resolve({ success: false, methods: [], sourceId, error: 'offline' });
+              });
             }
 
             return Promise.resolve(result);
@@ -179,12 +191,21 @@ test.describe('gRPC method search', () => {
       await replaceUrl('grpc://127.0.0.1:2');
       await expect(grpc.methodDropdownTrigger()).toBeVisible();
       const refresh = grpc.refreshMethodsIcon();
-      await editor.evaluate(() => { (window as any).__failedRefreshSource = 'source-two'; });
-      await refresh.click();
-      await expect(refresh).not.toContainClass('animate-spin');
+      const failRefresh = async (sourceId: string) => {
+        await editor.evaluate((id) => {
+          const w = window as any;
+          w.__failedRefreshSource = id;
+          w.__releaseFailedRefresh = undefined;
+        }, sourceId);
+        await refresh.click();
+        await expect(refresh).toContainClass('animate-spin');
+        await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseFailedRefresh)).toBe('function');
+        await editor.evaluate(() => (window as any).__releaseFailedRefresh());
+        await expect(refresh).not.toContainClass('animate-spin');
+      };
+      await failRefresh('source-two');
       await expect(grpc.methodDropdownTrigger()).toBeVisible();
-      await editor.evaluate(() => { (window as any).__failedRefreshSource = 'different-source'; });
-      await refresh.click();
+      await failRefresh('different-source');
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
       await clearUrl();
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
@@ -213,7 +234,8 @@ test.describe('gRPC method search', () => {
       await closeAndDelete('ReflectionUrl');
     });
 
-    await test.step('replacement endpoint preserves explicit empty proto mode', async () => {
+    await test.step("Verify replacement endpoint preserves explicit empty proto mode", async () => {
+      // Verify replacement endpoint preserves explicit empty proto mode.
       await createRequestByType(sidebar, collectionName, {
         name: 'EmptyProtoMode', type: 'gRPC', url: ''
       });
@@ -252,5 +274,7 @@ test.describe('gRPC method search', () => {
       await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
       await closeAndDelete('EmptyProtoMode');
     });
+    // Cleanup: the reflection collection is no longer needed.
+    await removeCollection(sidebar, collectionName);
   });
 });

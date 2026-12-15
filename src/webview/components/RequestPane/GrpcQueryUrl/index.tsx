@@ -79,6 +79,7 @@ const GrpcQueryUrl = ({
   const selectedProtoPathRef = useRef(protoFilePath);
   const explicitProtoModeRef = useRef(Boolean(protoFilePath));
   const methodLoadGeneration = useRef(0);
+  const loadedMethodGeneration = useRef(-1);
   const reflectionUrlRef = useRef(url.trim());
   // Match the persisted import configuration used by the host and network loader.
   const importPaths = collection.brunoConfig?.protobuf?.importPaths;
@@ -119,8 +120,9 @@ const GrpcQueryUrl = ({
   const onMethodDropdownCreate = (ref: any) => methodDropdownRef.current = ref;
   const onProtoDropdownCreate = (ref: any) => protoDropdownRef.current = ref;
 
-  const isStreamingMethod = selectedGrpcMethod && selectedGrpcMethod.type && STREAMING_METHOD_TYPES.includes(selectedGrpcMethod.type);
-  const isClientStreamingMethod = selectedGrpcMethod && selectedGrpcMethod.type && CLIENT_STREAMING_METHOD_TYPES.includes(selectedGrpcMethod.type);
+  const runningMethodType = isConnectionActive ? item.requestSent?.methodType ?? type : type;
+  const isStreamingMethod = STREAMING_METHOD_TYPES.includes(runningMethodType);
+  const isClientStreamingMethod = CLIENT_STREAMING_METHOD_TYPES.includes(runningMethodType);
 
   const onSave = () => {
     dispatch(saveRequest(item.uid, collection.uid));
@@ -179,7 +181,7 @@ const GrpcQueryUrl = ({
   };
 
   useEffect(() => {
-    if (!isConnectionActive) {
+    if (!isConnectionActive && loadedMethodGeneration.current === methodLoadGeneration.current) {
       reconcileSelection(grpcMethods);
     }
   }, [isConnectionActive]);
@@ -209,6 +211,7 @@ const GrpcQueryUrl = ({
       // After eviction, retain the previous list only if the host confirms its resolved identity.
       const fallback = methods.length ? methods : sourceId && previous?.sourceId === sourceId ? previous.methods : [];
       reflectionSnapshot.current = sourceId && fallback.length ? { sourceId, methods: fallback } : null;
+      loadedMethodGeneration.current = generation;
       setGrpcMethods(fallback);
       reconcileSelection(fallback);
 
@@ -216,6 +219,7 @@ const GrpcQueryUrl = ({
     }
 
     reflectionSnapshot.current = sourceId ? { sourceId, methods } : null;
+    loadedMethodGeneration.current = generation;
     setGrpcMethods(methods);
     setProtoFilePath('');
     setIsReflectionMode(true);
@@ -251,6 +255,7 @@ const GrpcQueryUrl = ({
       return;
     }
 
+    loadedMethodGeneration.current = generation;
     setGrpcMethods(methods);
 
     toast.success(`Loaded ${methods.length} gRPC methods from proto file`);
