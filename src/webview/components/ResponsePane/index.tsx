@@ -116,6 +116,20 @@ const ResponsePane = ({
   const showScriptError = hasScriptError(item);
 
   const timelineCount = useTimelineEntries(collection, item).length;
+  const phaseResults = useMemo(() => {
+    const nested = item.nestedScriptTestResults ?? [];
+    const collect = (phase: 'preRequest' | 'postResponse') => nested.flatMap((group: any) =>
+      (group[phase] ?? []).map((result: any, index: number) => ({
+        ...result,
+        uid: group.requestUid + ':' + phase + ':' + index,
+        description: group.pathname + ': ' + (result.description ?? '')
+      }))
+    );
+    return {
+      preRequest: [...(item.preRequestTestResults ?? []), ...collect('preRequest')],
+      postResponse: [...(item.postResponseTestResults ?? []), ...collect('postResponse')]
+    };
+  }, [item.nestedScriptTestResults, item.preRequestTestResults, item.postResponseTestResults]);
 
   const allTabs = useMemo((): Array<{ key: string; label: React.ReactNode; indicator: React.ReactNode }> => {
     return [
@@ -140,14 +154,14 @@ const ResponsePane = ({
           <TestResultsLabel
             results={item.testResults}
             assertionResults={item.assertionResults}
-            preRequestTestResults={item.preRequestTestResults}
-            postResponseTestResults={item.postResponseTestResults}
+            preRequestTestResults={phaseResults.preRequest}
+            postResponseTestResults={phaseResults.postResponse}
           />
         ),
         indicator: null
       }
     ];
-  }, [responseHeadersCount, timelineCount, item.testResults, item.assertionResults, item.preRequestTestResults, item.postResponseTestResults]);
+  }, [responseHeadersCount, timelineCount, item.testResults, item.assertionResults, phaseResults]);
 
   const getTabPanel = (tab: any) => {
     switch (tab) {
@@ -181,8 +195,8 @@ const ResponsePane = ({
           <TestResults
             results={item.testResults}
             assertionResults={item.assertionResults}
-            preRequestTestResults={item.preRequestTestResults}
-            postResponseTestResults={item.postResponseTestResults}
+            preRequestTestResults={phaseResults.preRequest}
+            postResponseTestResults={phaseResults.postResponse}
           />
         );
       }

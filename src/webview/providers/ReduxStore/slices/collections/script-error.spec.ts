@@ -265,3 +265,34 @@ describe('request-specific script result identity', () => {
     expect(itemOf(state)[field]).toEqual(runner);
   });
 });
+
+test('nested phase results belong to the current parent run and preserve independent child results', () => {
+  const key = { collectionUid: 'col-1', itemUid: 'req-1' };
+  const original = makeState();
+  original.collections[0].items.push({
+    uid: 'child', name: 'Child', type: 'http-request', request: { url: '' },
+    requestUid: 'child-run', preRequestTestResults: [{ uid: 'child-own' }]
+  });
+  let state = collectionsReducer(original, initRunRequestEvent({ ...key, requestUid: 'parent-run' }));
+  const nested = (requestUid: string, results: unknown[]) => ({
+    collectionUid: 'col-1', itemUid: 'child', requestUid, standalone: true, results,
+    nestedExecution: { parentItemUid: 'req-1', parentRequestUid: 'parent-run', pathname: 'Child.bru' }
+  });
+  state = collectionsReducer(state, preRequestTestResultsReceived(nested('nested-1', [{ uid: 'failed', status: 'fail' }])));
+  state = collectionsReducer(state, postResponseTestResultsReceived(nested('nested-1', [{ uid: 'passed', status: 'pass' }])));
+  state = collectionsReducer(state, preRequestTestResultsReceived(nested('nested-2', [{ uid: 'second', status: 'pass' }])));
+  state = collectionsReducer(state, preRequestTestResultsReceived({
+    ...key, requestUid: 'parent-run', standalone: true, results: [{ uid: 'parent-own' }]
+  }));
+  expect(itemOf(state).preRequestTestResults).toEqual([{ uid: 'parent-own' }]);
+  expect(itemOf(state).nestedScriptTestResults).toEqual([
+    { requestUid: 'nested-1', pathname: 'Child.bru', preRequest: [{ uid: 'failed', status: 'fail' }], postResponse: [{ uid: 'passed', status: 'pass' }] },
+    { requestUid: 'nested-2', pathname: 'Child.bru', preRequest: [{ uid: 'second', status: 'pass' }] }
+  ]);
+  expect(state.collections[0].items[1]).toMatchObject({ requestUid: 'child-run', preRequestTestResults: [{ uid: 'child-own' }] });
+  const cancelled = collectionsReducer(state, requestCancelled(key));
+  expect(collectionsReducer(cancelled, postResponseTestResultsReceived(nested('nested-2', [{ uid: 'late' }])))).toBe(cancelled);
+  const retry = collectionsReducer(state, initRunRequestEvent({ ...key, requestUid: 'retry' }));
+  expect(itemOf(retry).nestedScriptTestResults).toEqual([]);
+  expect(collectionsReducer(retry, preRequestTestResultsReceived(nested('nested-1', [{ uid: 'late' }])))).toBe(retry);
+});
