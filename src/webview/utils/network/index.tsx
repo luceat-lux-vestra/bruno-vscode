@@ -176,11 +176,11 @@ export const endGrpcStream = async (requestId: any) => {
   });
 };
 
-export const loadGrpcMethodsFromProtoFile = async (filePath: any, collection: any = null, refresh = true) => {
+export const loadGrpcMethodsFromProtoFile = async (filePath: any, collection: any = null) => {
   const includeDirs = (collection?.brunoConfig?.protobuf?.importPaths ?? [])
     .filter((entry: any) => entry.enabled).map((entry: any) => entry.path);
   return window.ipcRenderer.invoke('grpc:load-methods-proto', {
-    filePath, includeDirs, basePath: collection?.pathname, refresh
+    filePath, includeDirs, basePath: collection?.pathname
   });
 };
 

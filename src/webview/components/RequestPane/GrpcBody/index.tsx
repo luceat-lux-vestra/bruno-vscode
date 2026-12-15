@@ -138,7 +138,9 @@ const SingleGrpcMessage = ({
       const result = await dispatch(generateGrpcSampleForRequest(item, collection.uid, methodPath, content, index)) as unknown as {
         success: boolean; message?: string; error?: string; cancelled?: boolean
       };
-      if (result.cancelled) return;
+      if (result.cancelled) {
+        return;
+      }
 
       if (result.success) {
         toast.success('Sample message generated');

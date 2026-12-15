@@ -957,6 +957,24 @@ export async function saveRequest(page: Page, editor: FrameLocator = activeEdito
 /**
  * Replace the request URL in a request panel.
  */
+export async function setGrpcRequestUrl(page: Page, editor: Frame, url: string): Promise<void> {
+  const cm = buildCommonLocators(editor).grpc.queryUrlEditor();
+  await cm.waitFor({ state: 'visible' });
+  // Focus the editor without transient notifications intercepting a pointer click.
+  await cm.evaluate((node) => (node as any).CodeMirror.focus());
+  const modifier = process.platform === 'darwin' ? 'Meta' : 'Control';
+  await page.keyboard.press(`${modifier}+a`);
+  await page.keyboard.press('Backspace');
+  if (url) {
+    await page.keyboard.insertText(url);
+    await page.keyboard.press('Tab');
+  }
+}
+
+export async function readGrpcRequestUrl(editor: Frame): Promise<string> {
+  return buildCommonLocators(editor).grpc.queryUrlEditor().evaluate((node) => (node as any).CodeMirror.getValue());
+}
+
 export async function setRequestUrl(page: Page, frame: Frame, url: string): Promise<void> {
   await setCodeMirrorValue(page, buildCommonLocators(frame).requestUrl.editor().locator('.CodeMirror'), url);
 }

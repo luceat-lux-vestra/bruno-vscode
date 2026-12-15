@@ -60,7 +60,8 @@ const GrpcQueryUrl = ({
     type: type
   });
   const [isReflectionMode, setIsReflectionMode] = useState(false);
-  const [protoFilePath, setProtoFilePath] = useState(item?.draft?.request?.protoPath ?? item?.request?.protoPath ?? '');
+  const storedProtoPath = (item.draft?.request ?? item.request)?.protoPath ?? '';
+  const [protoFilePath, setProtoFilePath] = useState(storedProtoPath);
   const [showGrpcurlModal, setShowGrpcurlModal] = useState(false);
   const [grpcurlCommand, setGrpcurlCommand] = useState('');
   const [showProtoDropdown, setShowProtoDropdown] = useState(false);
@@ -145,9 +146,13 @@ const GrpcQueryUrl = ({
     const generation = ++methodLoadGeneration.current;
     setGrpcMethods([]);
     const endpoint = url?.trim();
-    if (!endpoint) return;
+    if (!endpoint) {
+      return;
+    }
     const { methods, error } = await reflectionManagement.loadMethodsFromReflection(endpoint, isManualRefresh);
-    if (generation !== methodLoadGeneration.current) return;
+    if (generation !== methodLoadGeneration.current) {
+      return;
+    }
 
     if (error) {
       toast.error(`Failed to load gRPC methods: ${(error as Error).message || 'Unknown error'}`);
@@ -179,7 +184,7 @@ const GrpcQueryUrl = ({
     }
   };
 
-  const handleProtoFileLoad = async (filePath: any, isManualRefresh = false) => {
+  const handleProtoFileLoad = async (filePath: string) => {
     const generation = ++methodLoadGeneration.current;
     // Selection is authoritative immediately, even while discovery is pending.
     selectedProtoPathRef.current = filePath;
@@ -187,8 +192,10 @@ const GrpcQueryUrl = ({
     setProtoFilePath(filePath);
     setIsReflectionMode(false);
     setGrpcMethods([]);
-    const { methods, error } = await protoFileManagement.loadMethodsFromProtoFile(filePath, isManualRefresh);
-    if (generation !== methodLoadGeneration.current) return;
+    const { methods, error } = await protoFileManagement.loadMethodsFromProtoFile(filePath);
+    if (generation !== methodLoadGeneration.current) {
+      return;
+    }
 
     if (error) {
       console.error('Failed to load gRPC methods:', error);
@@ -329,6 +336,25 @@ const GrpcQueryUrl = ({
     };
   }, [debouncedReflection]);
 
+  // A watcher update (or discarding a draft) can replace the stored source
+  // without going through the picker. Local selections update the ref first.
+  useEffect(() => {
+    if (storedProtoPath === selectedProtoPathRef.current) {
+      return;
+    }
+    ++methodLoadGeneration.current;
+    debouncedReflection.cancel();
+    if (storedProtoPath) {
+      void handleProtoFileLoad(storedProtoPath);
+    } else {
+      selectedProtoPathRef.current = '';
+      explicitProtoModeRef.current = false;
+      setProtoFilePath('');
+      setIsReflectionMode(true);
+      void handleReflection(url);
+    }
+  }, [storedProtoPath]);
+
   return (
     <StyledWrapper className="flex items-center relative" data-testid="grpc-query-url-container">
       <div className="flex items-center h-full method-selector-container">
@@ -375,7 +401,7 @@ const GrpcQueryUrl = ({
               if (isReflectionMode) {
                 handleReflection(url, true);
               } else if (protoFilePath) {
-                handleProtoFileLoad(protoFilePath, true);
+                handleProtoFileLoad(protoFilePath);
               } else {
                 toast.error('No proto file selected');
               }
