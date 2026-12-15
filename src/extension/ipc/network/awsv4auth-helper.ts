@@ -19,27 +19,6 @@ function isStrPresent(str: string | undefined | null): boolean {
   return Boolean(str && str !== '' && str !== 'undefined');
 }
 
-// Preserve upstream's extension-host SDK transport. The SDK does not expose
-// credential_process cancellation through fromIni. A caller can stop waiting,
-// but share its pending profile lookup until actual settlement. Do not impose
-// a cross-profile worker quota or cache resolved credentials.
-type ProfileCredentials = Awaited<ReturnType<ReturnType<typeof fromIni>>>;
-const pendingProfiles = new Map<string, Promise<ProfileCredentials>>();
-
-const lookupProfile = (profile: string): Promise<ProfileCredentials> => {
-  const pending = pendingProfiles.get(profile);
-  if (pending) {
-    return pending;
-  }
-
-  const operation = Promise.resolve().then(() => fromIni({ profile, ignoreCache: true })());
-  pendingProfiles.set(profile, operation);
-  const release = () => pendingProfiles.delete(profile);
-  void operation.then(release, release);
-
-  return operation;
-};
-
 async function resolveAwsV4Credentials(request: RequestWithAwsConfig): Promise<AwsV4Config> {
   const awsv4 = request.awsv4config ? { ...request.awsv4config } : undefined;
   if (!awsv4) {
@@ -48,7 +27,9 @@ async function resolveAwsV4Credentials(request: RequestWithAwsConfig): Promise<A
 
   if (isStrPresent(awsv4.profileName)) {
     try {
-      const credentials = await lookupProfile(awsv4.profileName);
+      // Preserve upstream's fresh SDK lookup on every request. The caller's
+      // deadline does not cancel the underlying credential_process command.
+      const credentials = await fromIni({ profile: awsv4.profileName, ignoreCache: true })();
       awsv4.accessKeyId = credentials.accessKeyId;
       awsv4.secretAccessKey = credentials.secretAccessKey;
       awsv4.sessionToken = credentials.sessionToken;

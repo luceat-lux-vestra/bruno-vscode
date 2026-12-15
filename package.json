@@ -874,7 +874,6 @@
     "@rsbuild/plugin-react": "^1.0.7",
     "@rsbuild/plugin-sass": "^1.1.0",
     "@rsbuild/plugin-styled-components": "^1.6.0",
-    "@smithy/node-http-handler": "4.5.3",
     "@types/cors": "^2.8.19",
     "@types/decomment": "^0.9.5",
     "@types/express": "^5.0.6",

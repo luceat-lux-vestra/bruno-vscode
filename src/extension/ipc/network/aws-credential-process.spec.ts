@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { resolveAwsV4Credentials } from './awsv4auth-helper';
-
-const transientCodes = ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN'] as const;
 
 // credential_process is executed by the platform shell, not spawn(argv).
 const fixtureCommand = (helper: string): string => {
@@ -67,35 +67,52 @@ describe('AWS SDK profile resolution in the host', () => {
 });
 
 it.each([
-  [false, undefined] as const, [true, undefined] as const,
-  ...transientCodes.map((code, index) => [index % 2 === 1, code] as const)
-])('uses the extension host for a profile STS request (web identity=%s, transient error=%s)', async (webIdentity, transientError) => {
-  const { NodeHttpHandler } = await import('@smithy/node-http-handler');
-  const { Readable } = await import('node:stream');
+  [false, false], [true, false], [false, true], [true, true]
+])('resolves a profile through real local STS HTTP (web identity=%s, retry=%s)', async (webIdentity, retry) => {
   const directory = await mkdtemp(join(tmpdir(), 'bruno-aws-sts-'));
   const config = join(directory, 'config');
   const token = join(directory, 'token');
   const operation = webIdentity ? 'AssumeRoleWithWebIdentity' : 'AssumeRole';
-  const handle = vi.spyOn(NodeHttpHandler.prototype, 'handle').mockImplementation(async () => ({
-    response: {
-      statusCode: 200, headers: { 'content-type': 'text/xml' },
-      body: Readable.from([Buffer.from([
-        '<' + operation + 'Response><' + operation + 'Result><Credentials>',
-        '<AccessKeyId>resolved</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>',
-        '<SessionToken>token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>',
-        '</Credentials></' + operation + 'Result></' + operation + 'Response>'
-      ].join(''))])
-    }
-  }));
+  const calls: { body: string; authorization?: string }[] = [];
+  const xml = [
+    '<' + operation + 'Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">',
+    '<' + operation + 'Result><Credentials>',
+    '<AccessKeyId>resolved</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>',
+    '<SessionToken>token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>',
+    '</Credentials></' + operation + 'Result>',
+    '<ResponseMetadata><RequestId>fixture</RequestId></ResponseMetadata>',
+    '</' + operation + 'Response>'
+  ].join('');
+  // Exercise the actual SDK transport regardless of nested Smithy versions.
+  // The only endpoint is a loopback fixture, never an AWS service.
+  const server = createServer((request, response) => {
+    let body = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('error', () => { response.destroy(); });
+    request.on('end', () => {
+      calls.push({ body, authorization: request.headers.authorization });
+      if (retry && calls.length === 1) {
+        // Drop the first connection to exercise the SDK's network retry.
+        response.destroy();
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/xml' });
+      response.end(xml);
+    });
+  });
   try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const port = (server.address() as AddressInfo).port;
     vi.stubEnv('AWS_CONFIG_FILE', config);
     vi.stubEnv('AWS_SHARED_CREDENTIALS_FILE', join(directory, 'credentials'));
-    vi.stubEnv('AWS_ENDPOINT_URL_STS', 'http://127.0.0.1:1');
-    vi.stubEnv('AWS_MAX_ATTEMPTS', transientError ? '2' : '1');
+    vi.stubEnv('AWS_ENDPOINT_URL_STS', 'http://127.0.0.1:' + port);
+    vi.stubEnv('AWS_IGNORE_CONFIGURED_ENDPOINT_URLS', 'false');
+    vi.stubEnv('AWS_MAX_ATTEMPTS', retry ? '2' : '1');
     vi.stubEnv('AWS_RETRY_MODE', 'standard');
-    if (transientError) {
-      handle.mockRejectedValueOnce(Object.assign(new Error('private request details'), { code: transientError }));
-    }
     await writeFile(token, 'test-token');
     await writeFile(config, [
       '[profile target]', 'role_arn = arn:aws:iam::123456789012:role/test', 'region = us-east-1',
@@ -103,16 +120,19 @@ it.each([
       '[profile source]', 'aws_access_key_id = source', 'aws_secret_access_key = test'
     ].join('\n'));
     const result = await resolveAwsV4Credentials({ awsv4config: { profileName: 'target' } });
-    expect(handle).toHaveBeenCalledTimes(transientError ? 2 : 1);
-    const [request] = handle.mock.calls[0];
-    expect(request.body).toContain('Action=' + operation);
-    if (!webIdentity) {
-      expect(request.headers.authorization).toContain('AWS4-HMAC-SHA256');
+    expect(calls).toHaveLength(retry ? 2 : 1);
+    for (const call of calls) {
+      expect(new URLSearchParams(call.body).get('Action')).toBe(operation);
+      if (!webIdentity) {
+        expect(call.authorization).toContain('AWS4-HMAC-SHA256');
+      }
     }
     expect(result).toMatchObject({ accessKeyId: 'resolved', secretAccessKey: 'secret', sessionToken: 'token' });
   } finally {
-    handle.mockRestore();
     vi.unstubAllEnvs();
+    const closed = new Promise<void>((resolve) => { server.close(() => resolve()); });
+    server.closeAllConnections();
+    await closed;
     await rm(directory, { recursive: true, force: true, maxRetries: 5 });
   }
-});
+}, 15000);

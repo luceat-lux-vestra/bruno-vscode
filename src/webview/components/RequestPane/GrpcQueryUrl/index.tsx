@@ -68,6 +68,7 @@ const GrpcQueryUrl = ({
   const methodDropdownRef = useRef(null);
   const protoDropdownRef = useRef(null);
   const selectedProtoPathRef = useRef(protoFilePath);
+  const explicitProtoModeRef = useRef(Boolean(protoFilePath));
   const methodLoadGeneration = useRef(0);
 
   const protoFileManagement = useProtoFileManagement(collection);
@@ -128,7 +129,7 @@ const GrpcQueryUrl = ({
       }, 0);
     }
 
-    if (!selectedProtoPathRef.current) {
+    if (!selectedProtoPathRef.current && !explicitProtoModeRef.current) {
       // Invalidate the old endpoint immediately, not after the debounce.
       const generation = ++methodLoadGeneration.current;
       setGrpcMethods([]);
@@ -182,6 +183,7 @@ const GrpcQueryUrl = ({
     const generation = ++methodLoadGeneration.current;
     // Selection is authoritative immediately, even while discovery is pending.
     selectedProtoPathRef.current = filePath;
+    explicitProtoModeRef.current = true;
     setProtoFilePath(filePath);
     setIsReflectionMode(false);
     setGrpcMethods([]);
@@ -282,6 +284,8 @@ const GrpcQueryUrl = ({
     e.stopPropagation();
     e.preventDefault();
     ++methodLoadGeneration.current;
+    debouncedReflection.cancel();
+    explicitProtoModeRef.current = isReflectionMode;
     setIsReflectionMode(!isReflectionMode);
     if (!isReflectionMode) {
       selectedProtoPathRef.current = '';
@@ -303,7 +307,7 @@ const GrpcQueryUrl = ({
   useEffect(() => { handleReflectionRef.current = handleReflection; });
   const debouncedReflection = useMemo(
     () => debounce((endpoint: string, generation: number) => {
-      if (generation === methodLoadGeneration.current && !selectedProtoPathRef.current) {
+      if (generation === methodLoadGeneration.current && !selectedProtoPathRef.current && !explicitProtoModeRef.current) {
         void handleReflectionRef.current(endpoint);
       }
     }, 1000),
@@ -313,7 +317,7 @@ const GrpcQueryUrl = ({
   useEffect(() => {
     if (selectedProtoPathRef.current) {
       handleProtoFileLoad(selectedProtoPathRef.current);
-    } else if (url) {
+    } else if (url && !explicitProtoModeRef.current) {
       setIsReflectionMode(true);
       handleReflection(url);
     }
