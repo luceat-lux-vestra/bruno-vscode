@@ -6,6 +6,7 @@ import cloneDeep from 'lodash/cloneDeep';
 import filter from 'lodash/filter';
 import find from 'lodash/find';
 import get from 'lodash/get';
+import isEqual from 'lodash/isEqual';
 import set from 'lodash/set';
 import trim from 'lodash/trim';
 import type { RootState, AppDispatch } from 'providers/ReduxStore/index';
@@ -179,7 +180,8 @@ import {
   addCollectionVar,
   updateCollectionVar,
   updatePathParam,
-  scriptUpdateCollectionVars
+  scriptUpdateCollectionVars,
+  updateRequestBody
 } from './index';
 
 import { each, omit } from 'lodash';
@@ -668,62 +670,56 @@ export const wsConnectOnly = (item: AppItem, collectionUid: string): ThunkAction
  * @returns {Promise<Object>} A promise that resolves with the prompt variables or null if no prompt variables are found
  */
 const extractPromptVariablesForRequest = async (item: AppItem, collection: AppCollection): Promise<Record<string, string> | null> => {
-  return new Promise(async (resolve, reject) => {
-    if (typeof window === 'undefined' || typeof window.promptForVariables !== 'function') {
-      console.error('Failed to initialize prompt variables: window.promptForVariables is not available. '
-        + 'This may indicate an initialization issue with the app environment.');
-      return resolve(null);
-    }
+  if (typeof window === 'undefined' || typeof window.promptForVariables !== 'function') {
+    console.error('Failed to initialize prompt variables: window.promptForVariables is not available. '
+      + 'This may indicate an initialization issue with the app environment.');
+    return null;
+  }
 
-    const prompts = [];
-    const request = item.draft?.request ?? item.request ?? {};
-    const allVariables = getAllVariables(collection, item);
-    const clientCertConfig = get(collection, 'brunoConfig.clientCertificates.certs', []);
-    const requestTreePath = getTreePathFromCollectionToItem(collection, item);
-    const headers = mergeHeaders(collection, request, requestTreePath);
-    const resolvedAuthRequest = resolveInheritedAuth(item, collection);
+  const prompts = [];
+  const request = item.draft?.request ?? item.request ?? {};
+  const allVariables = getAllVariables(collection, item);
+  const clientCertConfig = get(collection, 'brunoConfig.clientCertificates.certs', []);
+  const requestTreePath = getTreePathFromCollectionToItem(collection, item);
+  const headers = mergeHeaders(collection, request, requestTreePath);
+  const resolvedAuthRequest = resolveInheritedAuth(item, collection);
 
-    for (let clientCert of clientCertConfig) {
-      const domain = interpolateUrl({ url: clientCert?.domain, variables: allVariables });
+  for (let clientCert of clientCertConfig) {
+    const domain = interpolateUrl({ url: clientCert?.domain, variables: allVariables });
 
-      if (domain) {
-        const hostRegex = '^(https:\\/\\/|grpc:\\/\\/|grpcs:\\/\\/)?' + domain.replaceAll('.', '\\.').replaceAll('*', '.*');
-        const requestUrl = interpolateUrl({ url: request.url, variables: allVariables });
-        if (requestUrl.match(hostRegex)) {
-          prompts.push(...extractPromptVariables(clientCert));
-        }
+    if (domain) {
+      const hostRegex = '^(https:\\/\\/|grpc:\\/\\/|grpcs:\\/\\/)?' + domain.replaceAll('.', '\\.').replaceAll('*', '.*');
+      const requestUrl = interpolateUrl({ url: request.url, variables: allVariables });
+      if (requestUrl?.match(hostRegex)) {
+        prompts.push(...extractPromptVariables(clientCert));
       }
     }
+  }
 
-    // Attempt to extract unique prompt variables from anywhere in the request and environment variables.
-    prompts.push(...extractPromptVariables(allVariables));
-    prompts.push(...extractPromptVariables(getPromptScannableBody(request.body)));
-    prompts.push(...extractPromptVariables(headers as any));
-    prompts.push(...extractPromptVariables(getPromptScannableParams((request as any).params)));
-    prompts.push(...extractPromptVariables(resolvedAuthRequest.auth));
-    prompts.push(...extractPromptVariables(request.url));
+  // Attempt to extract unique prompt variables from anywhere in the request and environment variables.
+  prompts.push(...extractPromptVariables(allVariables));
+  prompts.push(...extractPromptVariables(getPromptScannableBody(request.body)));
+  prompts.push(...extractPromptVariables(headers as any));
+  prompts.push(...extractPromptVariables(getPromptScannableParams((request as any).params)));
+  prompts.push(...extractPromptVariables(resolvedAuthRequest.auth));
+  prompts.push(...extractPromptVariables(request.url));
 
-    const uniquePrompts = Array.from(new Set(prompts));
+  const uniquePrompts = Array.from(new Set(prompts));
 
-    // If no prompt variables are found, return null
-    if (!uniquePrompts?.length) {
-      return resolve(null);
-    }
+  // If no prompt variables are found, return null
+  if (!uniquePrompts?.length) {
+    return null;
+  }
 
-    try {
-      // Prompt user for values if any prompt variables are found
-      const userValues = await window.promptForVariables(uniquePrompts);
-      const promptVariables: Record<string, string> = {};
-      // Populate runtimeVariables with user input for prompt variables
-      for (const prompt of uniquePrompts) {
-        promptVariables[`?${prompt}`] = (userValues as Record<string, string>)[prompt] ?? '';
-      }
+  // Prompt user for values if any prompt variables are found
+  const userValues = await window.promptForVariables(uniquePrompts);
+  const promptVariables: Record<string, string> = {};
+  // Populate runtimeVariables with user input for prompt variables
+  for (const prompt of uniquePrompts) {
+    promptVariables[`?${prompt}`] = (userValues as Record<string, string>)[prompt] ?? '';
+  }
 
-      return resolve(promptVariables);
-    } catch (error) {
-      return reject(error);
-    }
-  });
+  return promptVariables;
 };
 
 export const sendRequest = (item: AppItem, collectionUid: string): ThunkAction<Promise<void>> => (dispatch, getState) => {
@@ -1787,7 +1783,28 @@ export const newWsRequest = (params: NewWsRequestParams): ThunkAction<Promise<vo
   });
 };
 
-export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: string, url: string): ThunkAction<Promise<void>> => async (dispatch, getState) => {
+// Redux data is immutable. Only the request URL and collection-level prompt/global
+// variables are edited here; IPC serializes the projected request ancestry.
+// Do not copy sibling responses, timelines or unrelated request trees.
+const grpcDiscoveryContext = (collection: AppCollection, item: AppItem, url?: string) => {
+  const itemCopy = {
+    uid: item.uid, type: item.type, pathname: item.pathname,
+    request: item.draft ? item.request : { ...item.request, ...(url === undefined ? {} : { url }) },
+    draft: item.draft ? { ...item.draft, request: { ...item.draft.request, ...(url === undefined ? {} : { url }) } } : undefined
+  } as AppItem;
+  const ancestors = getTreePathFromCollectionToItem(collection, item)
+    .filter((ancestor: AppItem) => ancestor.type === 'folder');
+  const items = ancestors.reduceRight((children: AppItem[], ancestor: AppItem) => [{
+    uid: ancestor.uid, type: ancestor.type, pathname: ancestor.pathname,
+    root: ancestor.root, draft: ancestor.draft, items: children
+  } as AppItem], [itemCopy]);
+  const { timeline, ...metadata } = collection;
+  const collectionCopy: AppCollection = { ...metadata, items };
+
+  return { itemCopy, collectionCopy };
+};
+
+export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: string, url: string, refresh = true): ThunkAction<Promise<void>> => async (dispatch, getState) => {
   const state = getState();
   const collection = findCollectionByUid(state.collections.collections, collectionUid);
   const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
@@ -1797,10 +1814,12 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
       return reject(new Error('Collection not found'));
     }
 
-    const itemCopy = safeCloneItem(item);
-    const requestItem = itemCopy.draft ? itemCopy.draft : itemCopy;
-    requestItem.request.url = url;
-    const collectionCopy = safeCloneCollection(collection);
+    const currentItem = findItemInCollection(collection, item.uid);
+    if (!currentItem) {
+      return reject(new Error('Request not found'));
+    }
+    const { itemCopy, collectionCopy } = grpcDiscoveryContext(collection, currentItem, url);
+    const requestItem = { uid: itemCopy.uid, request: itemCopy.draft?.request ?? itemCopy.request };
     const globalEnvironmentVariables = getGlobalEnvironmentVariables({
       globalEnvironments,
       activeGlobalEnvironmentUid
@@ -1827,11 +1846,121 @@ export const loadGrpcMethodsFromReflection = (item: AppItem, collectionUid: stri
         request: requestItem,
         collection: collectionCopy,
         environment,
-        runtimeVariables
+        runtimeVariables,
+        refresh
       })
       .then(resolve)
       .catch(reject);
   });
+};
+
+// Match the inputs used by the host's local-schema and reflection paths.
+// Do not compare the whole collection: sibling response/timeline changes
+// do not change the schema, and local proto generation does not use TLS or
+// environment variables.
+const grpcSampleSourceInputs = (collection: AppCollection, item: AppItem, state: RootState, local: boolean) => {
+  if (local) {
+    const imports = get(collection, 'brunoConfig.protobuf.importPaths', []) as Array<{ path: string; enabled?: boolean }>;
+
+    return {
+      pathname: collection.pathname,
+      imports: (Array.isArray(imports) ? imports : [])
+        .filter(entry => entry?.enabled && typeof entry.path === 'string' && entry.path.trim())
+        .map(entry => entry.path)
+    };
+  }
+  const globalState = state.globalEnvironments;
+
+  return {
+    pathname: collection.pathname,
+    root: get(collection, 'draft.root') ?? collection.root,
+    // Host preparation merges the ancestor folders' headers, auth and vars.
+    // Include identities as well so moving the request invalidates its inputs.
+    ancestors: getTreePathFromCollectionToItem(collection, item)
+      .filter((ancestor: AppItem) => ancestor.type === 'folder')
+      .map((ancestor: AppItem) => [ancestor.uid, get(ancestor, 'draft.root') ?? get(ancestor, 'root')]),
+    brunoConfig: collection.brunoConfig,
+    draftConfig: get(collection, 'draft.brunoConfig'),
+    activeEnvironmentUid: collection.activeEnvironmentUid,
+    environment: findEnvironmentInCollection(collection, collection.activeEnvironmentUid),
+    activeGlobalEnvironmentUid: globalState.activeGlobalEnvironmentUid,
+    globalVariables: getGlobalEnvironmentVariables(globalState),
+    runtimeVariables: get(collection, 'runtimeVariables'),
+    oauth2Credentials: get(collection, 'oauth2Credentials'),
+    processEnvVariables: get(collection, 'processEnvVariables'),
+    promptVariables: get(collection, 'promptVariables'),
+    globalEnvSecrets: get(collection, 'globalEnvSecrets')
+  };
+};
+
+export const generateGrpcSampleForRequest = (
+  item: AppItem, collectionUid: string, methodPath: string, existingMessage: string, messageIndex: number
+): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {
+  const state = getState();
+  const collection = findCollectionByUid(state.collections.collections, collectionUid);
+  if (!collection) {
+    throw new Error('Collection not found');
+  }
+  const { globalEnvironments, activeGlobalEnvironmentUid } = state.globalEnvironments;
+  const currentItem = findItemInCollection(collection, item.uid);
+  const initialRequest = currentItem?.draft?.request ?? currentItem?.request;
+  const messages = get(initialRequest, 'body.grpc') as Array<{ name?: string; content?: string }> | undefined;
+  if (!initialRequest || !messages?.[messageIndex] || messages[messageIndex].content !== existingMessage) {
+    return { success: false, cancelled: true };
+  }
+  const local = Boolean(get(initialRequest, 'protoPath'));
+  if (!local && !initialRequest.url?.trim()) {
+    return { success: false, error: 'A reflection URL is required' };
+  }
+  const sourceInputs = grpcSampleSourceInputs(collection, currentItem!, state, local);
+  const sourceIsCurrent = () => {
+    const latestState = getState();
+    const latest = findCollectionByUid(latestState.collections.collections, collectionUid);
+    const latestItem = latest && findItemInCollection(latest, item.uid);
+    const latestRequest = latestItem?.draft?.request ?? latestItem?.request;
+
+    const unchangedSave = Boolean(currentItem?.draft?.request && !latestItem?.draft &&
+      isEqual(latestRequest, initialRequest));
+
+    return Boolean(latest && latestItem && (latestRequest === initialRequest || unchangedSave) &&
+      isEqual(sourceInputs, grpcSampleSourceInputs(latest, latestItem, latestState, local)));
+  };
+  const { itemCopy, collectionCopy } = grpcDiscoveryContext(collection, currentItem!);
+  collectionCopy.globalEnvironmentVariables = getGlobalEnvironmentVariables({
+    globalEnvironments, activeGlobalEnvironmentUid
+  });
+  if (!local) {
+    try {
+      collectionCopy.promptVariables = await extractPromptVariablesForRequest(itemCopy, collectionCopy) ?? {};
+    } catch (error) {
+      if (error === 'cancelled') {
+        return { success: false, cancelled: true };
+      }
+      throw error;
+    }
+  }
+  // A prompt may outlive an edit. Do not contact a stale source.
+  if (!sourceIsCurrent()) {
+    return { success: false, error: 'Request changed during sample generation; retry' };
+  }
+  const environment = findEnvironmentInCollection(collectionCopy, collectionCopy.activeEnvironmentUid);
+  const result = await window.ipcRenderer.invoke('grpc:generate-sample-message', {
+    methodPath, existingMessage, options: { arraySize: 2 },
+    request: { uid: itemCopy.uid, request: itemCopy.draft?.request ?? itemCopy.request },
+    collection: collectionCopy, environment
+  }) as { success: boolean; message?: string; error?: string };
+  if (!result.success) {
+    return result;
+  }
+  // Discard delayed results rather than overwriting edits or a changed schema.
+  if (!sourceIsCurrent()) {
+    return { success: false, error: 'Request changed during sample generation; retry' };
+  }
+  const updated = [...messages];
+  updated[messageIndex] = { ...updated[messageIndex], content: result.message ?? '' };
+  dispatch(updateRequestBody({ collectionUid, itemUid: item.uid, content: updated }));
+
+  return result;
 };
 
 export const generateGrpcurlCommand = (item: AppItem, collectionUid: string): ThunkAction<Promise<unknown>> => async (dispatch, getState) => {

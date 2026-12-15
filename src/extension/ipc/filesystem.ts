@@ -46,16 +46,6 @@ const registerFilesystemIpc = (): void => {
     }
   });
 
-  registerHandler('renderer:resolve-path', async (args) => {
-    const [relativePath, basePath] = args as [string, string];
-    try {
-      const resolvedPath = path.resolve(basePath, relativePath);
-      return normalizeAndResolvePath(resolvedPath);
-    } catch (error) {
-      return relativePath;
-    }
-  });
-
   registerHandler('renderer:is-directory', async (args) => {
     const [pathname] = args as [string];
     return isDirectory(pathname);

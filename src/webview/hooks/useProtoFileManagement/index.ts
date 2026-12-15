@@ -1,10 +1,9 @@
-import { useState, useMemo } from 'react';
+import { useMemo } from 'react';
 import { browseFiles, updateBrunoConfig } from 'providers/ReduxStore/slices/collections/actions';
 import { updateCollectionProtobuf } from 'providers/ReduxStore/slices/collections';
 import { getRelativePath, getAbsoluteFilePath } from 'utils/common/path';
 import { browseDirectory } from 'utils/filesystem';
 import { loadGrpcMethodsFromProtoFile } from 'utils/network/index';
-import useLocalStorage from 'hooks/useLocalStorage/index';
 import { useAppDispatch } from 'providers/ReduxStore/hooks';
 import { cloneDeep } from 'lodash';
 import get from 'lodash/get';
@@ -42,10 +41,6 @@ interface GrpcMethod {
   [key: string]: unknown;
 }
 
-interface ProtofileCache {
-  [path: string]: GrpcMethod[];
-}
-
 interface OperationResult {
   success: boolean;
   error?: Error | unknown;
@@ -64,8 +59,7 @@ interface LoadMethodsResult {
 interface UseProtoFileManagementReturn {
   protoFiles: ProtoFileWithExistence[];
   importPaths: ImportPathWithExistence[];
-  isLoadingMethods: boolean;
-  loadMethodsFromProtoFile: (filePath: string, isManualRefresh?: boolean) => Promise<LoadMethodsResult>;
+  loadMethodsFromProtoFile: (filePath: string) => Promise<LoadMethodsResult>;
   addProtoFileToCollection: (filePath: string) => Promise<OperationResult>;
   addImportPathToCollection: (directoryPath: string) => Promise<OperationResult>;
   addImportPathFromRequest: (directoryPath: string) => Promise<OperationResult>;
@@ -85,9 +79,6 @@ interface UseProtoFileManagementReturn {
  */
 export default function useProtoFileManagement(collection: AppCollection): UseProtoFileManagementReturn {
   const dispatch = useAppDispatch();
-
-  const [protofileCache, setProtofileCache] = useLocalStorage<ProtofileCache>('bruno.grpc.protofileCache', {});
-  const [isLoadingMethods, setIsLoadingMethods] = useState(false);
 
   // Get protobuf config from draft if exists, otherwise from brunoConfig
   const protobufConfig: ProtobufConfig = collection?.draft?.brunoConfig
@@ -110,19 +101,13 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
       enabled: importPath.enabled || false
     })), [collectionImportPaths]);
 
-  const loadMethodsFromProtoFile = async (filePath: string, isManualRefresh = false): Promise<LoadMethodsResult> => {
+  const loadMethodsFromProtoFile = async (filePath: string): Promise<LoadMethodsResult> => {
     if (!filePath) {
       return { methods: [], error: new Error('No proto file selected') };
     }
 
     const absolutePath = getAbsoluteFilePath(collection.pathname, filePath);
 
-    const cachedMethods = protofileCache[absolutePath];
-    if (cachedMethods && !isLoadingMethods && !isManualRefresh) {
-      return { methods: cachedMethods, error: null as Error | null };
-    }
-
-    setIsLoadingMethods(true);
     try {
       const result = await loadGrpcMethodsFromProtoFile(absolutePath, collection) as { methods?: GrpcMethod[]; error?: Error | null };
       const methods = result.methods || [];
@@ -133,17 +118,10 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
         return { methods: [] as GrpcMethod[], error };
       }
 
-      setProtofileCache((prevCache) => ({
-        ...prevCache,
-        [absolutePath]: methods
-      }));
-
       return { methods, error: null };
     } catch (err) {
       console.error('Error loading gRPC methods:', err);
       return { methods: [], error: err };
-    } finally {
-      setIsLoadingMethods(false);
     }
   };
 
@@ -465,7 +443,6 @@ export default function useProtoFileManagement(collection: AppCollection): UsePr
   return {
     protoFiles: protoFilesWithExistence,
     importPaths: importPathsWithExistence,
-    isLoadingMethods,
     loadMethodsFromProtoFile,
     addProtoFileToCollection,
     addImportPathToCollection,

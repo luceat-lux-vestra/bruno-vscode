@@ -152,7 +152,8 @@ export interface AppCollection extends Omit<Collection, 'items'> {
   runnerTagsEnabled?: boolean;
   oauth2Credentials?: OAuth2CredentialEntry[];
   runnerConfig?: Record<string, unknown>;
-  globalEnvironmentVariables?: Record<string, string>;
+  // Environment variables may contain typed JSON values, not only strings.
+  globalEnvironmentVariables?: Record<string, unknown>;
   promptVariables?: Record<string, string> | null;
 }
 

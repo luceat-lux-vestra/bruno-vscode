@@ -13,16 +13,6 @@ export const existsSync = async (filePath: any) => {
   return await window.ipcRenderer.invoke('renderer:exists-sync', filePath);
 };
 
-/**
- * Resolve a relative path against a base path
- * @param {string} relativePath - The relative path to resolve
- * @param {string} basePath - The base path to resolve against
- * @returns {Promise<string>} - The resolved absolute path
- */
-export const resolvePath = async (relativePath: any, basePath: any) => {
-  return await window.ipcRenderer.invoke('renderer:resolve-path', relativePath, basePath);
-};
-
 export const browseDirectory = async (pathname: any) => {
   return await window.ipcRenderer.invoke('renderer:browse-directory', pathname);
 };
