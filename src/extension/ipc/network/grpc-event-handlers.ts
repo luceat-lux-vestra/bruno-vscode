@@ -255,10 +255,15 @@ const registerGrpcEventHandlers = (): void => {
   // Empty import entries are not directories. Keep the selected proto path
   // strict, but ignore blank imports consistently for discovery and invocation.
   const resolveImportDirs = (directories: string[], basePath: string) =>
-    directories.filter((directory) => directory.trim()).map((directory) => resolveProtoPath(directory, basePath));
-  const protoImportDirs = (collection: Collection) =>
-    resolveImportDirs((collection.brunoConfig?.protobuf?.importPaths ?? [])
-      .filter((entry) => entry.enabled).map((entry) => entry.path), collection.pathname);
+    (Array.isArray(directories) ? directories : [])
+      .filter((directory) => typeof directory === 'string' && directory.trim())
+      .map((directory) => resolveProtoPath(directory, basePath));
+  const protoImportDirs = (collection: Collection) => {
+    const entries = collection.brunoConfig?.protobuf?.importPaths;
+
+    return resolveImportDirs((Array.isArray(entries) ? entries : [])
+      .filter((entry) => entry?.enabled).map((entry) => entry.path), collection.pathname);
+  };
   // This key orders overlapping loads only; it is never a filesystem identity.
   const protoSource = (filePath: string, includeDirs: string[]) =>
     'proto:' + JSON.stringify([filePath, ...includeDirs]);

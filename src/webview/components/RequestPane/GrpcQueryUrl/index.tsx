@@ -55,10 +55,12 @@ const GrpcQueryUrl = ({
   const isConnectionActive = useSelector((state: any) => state.collections.activeConnections.includes(item.uid));
 
   const [grpcMethods, setGrpcMethods] = useState([]);
-  const [selectedGrpcMethod, setSelectedGrpcMethod] = useState({
-    path: method,
-    type: type
-  });
+  const selectedGrpcMethod = method ? { path: method, type } : null;
+  // Read the latest committed request rather than a discovery's captured selection.
+  const selectedMethodRef = useRef(selectedGrpcMethod);
+  useLayoutEffect(() => {
+    selectedMethodRef.current = selectedGrpcMethod;
+  }, [method, type]);
   const [isReflectionMode, setIsReflectionMode] = useState(false);
   const storedProtoPath = (item.draft?.request ?? item.request)?.protoPath ?? '';
   const [protoFilePath, setProtoFilePath] = useState(storedProtoPath);
@@ -73,9 +75,10 @@ const GrpcQueryUrl = ({
   const methodLoadGeneration = useRef(0);
   const reflectionUrlRef = useRef(url.trim());
   // Match the persisted import configuration used by the host and network loader.
+  const importPaths = collection.brunoConfig?.protobuf?.importPaths;
   const protoImportContext = JSON.stringify([collection.pathname,
-    ...(collection.brunoConfig?.protobuf?.importPaths ?? [])
-      .filter((entry: { enabled?: boolean; path: string }) => entry.enabled && entry.path.trim())
+    ...(Array.isArray(importPaths) ? importPaths : [])
+      .filter((entry: any) => entry?.enabled && typeof entry.path === 'string' && entry.path.trim())
       .map((entry: { path: string }) => entry.path)
   ]);
   const loadedProtoImportContext = useRef(protoImportContext);
@@ -97,6 +100,7 @@ const GrpcQueryUrl = ({
         });
     }
 
+    selectedMethodRef.current = path ? { path, type } : null;
     dispatch(updateRequestMethod({
       method: path,
       methodType: type,
@@ -151,6 +155,19 @@ const GrpcQueryUrl = ({
     }
   };
 
+  const reconcileSelection = (methods: Array<{ path?: unknown; type?: unknown }>) => {
+    const selected = selectedMethodRef.current;
+    if (!selected || !methods.length) {
+      return;
+    }
+    const current = methods.find((descriptor) => descriptor.path === selected.path);
+    if (!current) {
+      onMethodSelect({ path: '', type: '' });
+    } else if (current.type !== selected.type) {
+      onMethodSelect({ path: selected.path, type: current.type });
+    }
+  };
+
   const handleReflection = async (url: any, isManualRefresh = false) => {
     const generation = ++methodLoadGeneration.current;
     setGrpcMethods([]);
@@ -168,6 +185,7 @@ const GrpcQueryUrl = ({
       toast.error(`Failed to load gRPC methods: ${(error as Error).message || 'Unknown error'}`);
       // The host returns fallback methods only for the matching resolved source.
       setGrpcMethods(methods);
+      reconcileSelection(methods);
 
       return;
     }
@@ -180,24 +198,7 @@ const GrpcQueryUrl = ({
       toast.success(`Loaded ${methods.length} gRPC methods from reflection`);
     }
 
-    if (methods && methods.length > 0) {
-      const haveSelectedMethod = selectedGrpcMethod && methods.some((method: any) => method.path === selectedGrpcMethod.path);
-      if (!haveSelectedMethod) {
-        setSelectedGrpcMethod(null);
-        onMethodSelect({ path: '', type: '' });
-      } else if (selectedGrpcMethod) {
-        const currentMethod = methods.find((method: any) => method.path === selectedGrpcMethod.path);
-        if (currentMethod) {
-          setSelectedGrpcMethod({
-            path: selectedGrpcMethod.path,
-            type: currentMethod.type
-          });
-          if (currentMethod.type !== selectedGrpcMethod.type) {
-            onMethodSelect({ path: selectedGrpcMethod.path, type: currentMethod.type });
-          }
-        }
-      }
-    }
+    reconcileSelection(methods);
   };
 
   const handleProtoFileLoad = async (filePath: string) => {
@@ -225,24 +226,7 @@ const GrpcQueryUrl = ({
 
     toast.success(`Loaded ${methods.length} gRPC methods from proto file`);
 
-    if (methods && methods.length > 0) {
-      const haveSelectedMethod = selectedGrpcMethod && methods.some((method: any) => method.path === selectedGrpcMethod.path);
-      if (!haveSelectedMethod) {
-        setSelectedGrpcMethod(null);
-        onMethodSelect({ path: '', type: '' });
-      } else if (selectedGrpcMethod) {
-        const currentMethod = methods.find((method: any) => method.path === selectedGrpcMethod.path);
-        if (currentMethod) {
-          setSelectedGrpcMethod({
-            path: selectedGrpcMethod.path,
-            type: currentMethod.type
-          });
-          if (currentMethod.type !== selectedGrpcMethod.type) {
-            onMethodSelect({ path: selectedGrpcMethod.path, type: currentMethod.type });
-          }
-        }
-      }
-    }
+    reconcileSelection(methods);
   };
 
   const handleGrpcurl = async (url: any) => {
@@ -273,10 +257,6 @@ const GrpcQueryUrl = ({
 
   const handleGrpcMethodSelect = (method: any) => {
     const methodType = method.type;
-    setSelectedGrpcMethod({
-      path: method.path,
-      type: methodType
-    });
     onMethodSelect({ path: method.path, type: methodType });
     methodDropdownRef.current?.hide();
   };
@@ -325,7 +305,6 @@ const GrpcQueryUrl = ({
       handleReflection(url);
     } else {
       setGrpcMethods([]);
-      setSelectedGrpcMethod(null);
       onMethodSelect({ path: '', type: '' });
     }
   };

@@ -1,9 +1,10 @@
 import { test, expect } from '../../utils/fixtures';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import {
   openBrunoSidebar,
   createCollection,
+  removeCollection,
   createGrpcRequestWithProto,
   createRequestByType,
   openGrpcRequest,
@@ -16,7 +17,7 @@ import { buildCommonLocators } from '../../utils/page/locators';
 
 test.describe('gRPC method search', () => {
   test('gRPC method picker filters, preserves explicit source and rejects stale discovery', async ({ page, tmpDir }) => {
-    const collectionName = 'gRPC Method Search';
+    let collectionName = 'gRPC Proto Method Search';
     const sidebar = await openBrunoSidebar(page);
     await createCollection(sidebar, collectionName, tmpDir);
     const closeAndDelete = async (name: string) => {
@@ -96,9 +97,9 @@ test.describe('gRPC method search', () => {
         }, importDir);
         await grpc.methodDropdownTrigger().click();
         await grpc.protoDropdownIcon().click();
-        const importsTab = editor.getByRole('button', { name: /Import Paths/ });
+        const importsTab = grpc.importPathsTab();
         await importsTab.click();
-        await editor.getByRole('button', { name: 'Browse for Import Path' }).click();
+        await grpc.browseImportPathButton().click();
         await expect(importsTab).toContainText('1');
         if (await importsTab.isVisible()) {
           await grpc.protoDropdownIcon().click();
@@ -108,9 +109,14 @@ test.describe('gRPC method search', () => {
         await expect(grpc.methodItem('Reloaded')).toBeVisible();
         await expect(grpc.methodItems()).toHaveCount(1);
       });
+      // Cleanup: this collection is disposable because the import test persists config.
       await closeAndDelete('MethodSearch');
+      await removeCollection(sidebar, collectionName);
+      await rm(path.join(tmpDir, 'picker-imports'), { recursive: true, force: true });
     });
 
+    collectionName = 'gRPC Reflection Method Search';
+    await createCollection(sidebar, collectionName, tmpDir);
     await test.step('clearing a reflection URL rejects delayed discovery', async () => {
       await createRequestByType(sidebar, collectionName, {
         name: 'ReflectionUrl', type: 'gRPC', url: 'grpc://localhost:1'
@@ -154,7 +160,7 @@ test.describe('gRPC method search', () => {
       await replaceUrl('grpc://localhost:3');
       await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseReflection)).toBe('function');
       await clearUrl();
-      const refresh = editor.getByTestId('refresh-methods-icon');
+      const refresh = grpc.refreshMethodsIcon();
       await expect(refresh).toContainClass('animate-spin');
       await editor.evaluate(() => (window as any).__releaseReflection());
       // Observe discovery's loading state rather than a fixed number of frames.

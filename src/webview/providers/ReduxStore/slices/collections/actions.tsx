@@ -1864,7 +1864,9 @@ const grpcSampleSourceInputs = (collection: AppCollection, item: AppItem, state:
 
     return {
       pathname: collection.pathname,
-      imports: imports.filter(entry => entry.enabled && entry.path.trim()).map(entry => entry.path)
+      imports: (Array.isArray(imports) ? imports : [])
+        .filter(entry => entry?.enabled && typeof entry.path === 'string' && entry.path.trim())
+        .map(entry => entry.path)
     };
   }
   const globalState = state.globalEnvironments;
