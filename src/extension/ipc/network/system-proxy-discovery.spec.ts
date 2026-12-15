@@ -252,7 +252,7 @@ describe('Windows bypass provenance', () => {
         http_proxy: 'http://plain:8080', https_proxy: 'http://secure:8443',
         pac_url: 'http://pac.test/script', pacProvider: 'wininet', windowsBypass: undefined
       });
-      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(2);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -353,6 +353,29 @@ describe('confirmed PAC removal', () => {
         vi.unstubAllEnvs();
       }
     });
+
+  it.each(['unchanged', 'changed', 'removed'])('rechecks explicit WinINet PAC before publishing (%s)', async (mode) => {
+    const initial = header + '    AutoConfigURL    REG_SZ    https://old.test/proxy.pac';
+    let reads = 0;
+    const read = async (command: string) => {
+      if (command !== 'reg') {
+        throw new Error('Unexpected fallback');
+      }
+      if (++reads === 1 || mode === 'unchanged') {
+        return initial;
+      }
+
+      return mode === 'removed' ? header : header + '    AutoConfigURL    REG_SZ    https://new.test/proxy.pac';
+    };
+    const result = await discoverWindowsProxy(read);
+    if (mode === 'unchanged') {
+      expect(result).toMatchObject({ pac_url: 'https://old.test/proxy.pac', pacProvider: 'wininet' });
+    } else {
+      expect(result).toMatchObject({ discoveryError: true, winInetVerified: false });
+      expect(result.pac_url).toBeUndefined();
+    }
+    expect(reads).toBe(2);
+  });
 
   it('rejects a manual WinINet candidate when PAC is restored during final verification', async () => {
     let reads = 0;
@@ -467,9 +490,49 @@ describe('confirmed PAC removal', () => {
     });
     const discover = vi.fn();
     await expect(confirmSystemProxyReplacement('linux', candidate, discover, read)).resolves.toEqual({
-      http_proxy: 'http://gnome.test:3128', https_proxy: null, no_proxy: 'printer,test', source: 'linux-system'
+      http_proxy: 'http://gnome.test:3128', https_proxy: 'http://gnome.test:3128', no_proxy: 'printer,test', source: 'linux-system'
     });
     expect(discover).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['', '', 'socks.test', 'socks5h://socks.test:1080', 'socks5h://socks.test:1080'],
+    ['http.test', '', 'socks.test', 'http://http.test:3128', 'http://http.test:3128'],
+    ['', 'secure.test', 'socks.test', 'socks5h://socks.test:1080', 'http://secure.test:3128'],
+    ['http.test', 'secure.test', 'socks.test', 'http://http.test:3128', 'http://secure.test:3128']
+  ])('preserves GNOME proxy precedence (%s, %s, %s)', async (http, https, socks, expectedHttp, expectedHttps) => {
+    const hosts: Record<string, string> = { http, https, socks };
+    const read = async (_command: string, args: string[]) => {
+      if (args[2] === 'mode') {
+        return "'manual'";
+      }
+      if (args[2] === 'ignore-hosts') {
+        return "@as []";
+      }
+      const scheme = args[1].split('.').at(-1)!;
+
+      return args[2] === 'port' ? (scheme === 'socks' ? '1080' : '3128') : "'" + hosts[scheme] + "'";
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, vi.fn(), read))
+      .resolves.toMatchObject({ http_proxy: expectedHttp, https_proxy: expectedHttps, source: 'linux-system' });
+  });
+
+  it('rejects a GNOME SOCKS endpoint that changes during confirmation', async () => {
+    let reads = 0;
+    const read = async (_command: string, args: string[]) => {
+      if (args[2] === 'mode') {
+        return "'manual'";
+      }
+      if (args[2] === 'ignore-hosts') {
+        return "@as []";
+      }
+      if (args[2] === 'port') {
+        return '1080';
+      }
+
+      return args[1].endsWith('.socks') ? (++reads === 1 ? "'old.test'" : "'new.test'") : "''";
+    };
+    await expect(confirmSystemProxyReplacement('linux', candidate, vi.fn(), read)).resolves.toBeNull();
   });
 
   it.each(['::1', '[::1]'])('confirms the complete GNOME endpoint and brackets %s once', async (host) => {

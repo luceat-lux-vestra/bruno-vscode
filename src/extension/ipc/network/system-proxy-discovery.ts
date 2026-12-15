@@ -256,7 +256,7 @@ export const discoverWindowsProxy = async (read: ReadSetting = readWindowsProxyS
       ...(pac && { pac_url: pac }) };
   }
   const { provider, config, winHttpFailed, environmentFailed } = await readWindowsProxySnapshot(read, validRegistry ? registry : undefined);
-  if (validRegistry && (provider !== 'wininet' || !config?.pac_url)) {
+  if (validRegistry) {
     // A direct WinHTTP result must still hold after reading the lower
     // priority environment keys. Never cache a mixed snapshot as direct.
     const recheck = provider !== 'wininet' && provider !== 'winhttp' && !winHttpFailed ? await readWinHttpCommands(read) : undefined;
@@ -408,19 +408,24 @@ const readGnomeSettings = async (
   // Read the replacement itself. An earlier linux-system result may be from KDE.
   const confirmed = await confirmManualSettings(() => Promise.all([
     get('host', schema + '.http'), get('port', schema + '.http'),
-    get('host', schema + '.https'), get('port', schema + '.https'), get('ignore-hosts')
+    get('host', schema + '.https'), get('port', schema + '.https'),
+    get('host', schema + '.socks'), get('port', schema + '.socks'), get('ignore-hosts')
   ]));
   if (!confirmed || (await get('mode'))?.trim() !== mode) {
     return null;
   }
-  const [httpHost, httpPort, httpsHost, httpsPort, bypass] = confirmed;
-  const endpoint = (host: string, port: string) => {
+  const [httpHost, httpPort, httpsHost, httpsPort, socksHost, socksPort, bypass] = confirmed;
+  const endpoint = (host: string, port: string, protocol = 'http') => {
     const name = host.trim().replace(/^'|'$/g, '');
 
-    return name && port.trim() ? normalizeProxyUrl((isIPv6(name) ? '[' + name + ']' : name) + ':' + port.trim()) : null;
+    return name && port.trim() ? protocol + '://' + (isIPv6(name) ? '[' + name + ']' : name) + ':' + port.trim() : null;
   };
-  const http_proxy = endpoint(httpHost, httpPort);
-  const https_proxy = endpoint(httpsHost, httpsPort);
+  // GNOME uses a scheme-specific HTTP proxy for HTTPS when its HTTPS
+  // override is absent; SOCKS is the default for otherwise unmatched schemes.
+  const http = endpoint(httpHost, httpPort);
+  const socks = endpoint(socksHost, socksPort, 'socks5h');
+  const http_proxy = http || socks;
+  const https_proxy = endpoint(httpsHost, httpsPort) || http || socks;
 
   // Strip only the outer GSettings array. IPv6 entries use brackets to
   // distinguish a port suffix from the last part of the address.
