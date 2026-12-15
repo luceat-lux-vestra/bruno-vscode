@@ -271,16 +271,15 @@ const registerGrpcEventHandlers = (): void => {
     return identities.some((identity) => identity === undefined)
       ? undefined : protoScope(filePath, includeDirs) + JSON.stringify(identities);
   };
-  const invalidateProtoScope = (scope: string) => {
-    // A successful uncached load cannot prove which prior target identity
-    // it refreshed. Invalidate only this lexical scope and fence work
-    // already in flight, including discoveries whose cache entry was evicted.
-    const fence = ++discoveryGeneration;
-    for (const key of sourceMethods.keys()) {
-      if (key.startsWith(scope)) sourceMethods.delete(key);
+  const invalidateProtoScope = (scope: string, generation: number) => {
+    // An uncached load cannot prove which prior target identity it refreshed.
+    // Invalidate older entries and fence older outstanding work only. A late
+    // completion must not supersede a discovery that started after this one.
+    for (const [key, entry] of sourceMethods) {
+      if (key.startsWith(scope) && entry.generation < generation) sourceMethods.delete(key);
     }
     for (const [key, pending] of pendingDiscoveries) {
-      if (key.startsWith(scope)) pending.published = Math.max(pending.published, fence);
+      if (key.startsWith(scope)) pending.published = Math.max(pending.published, generation);
     }
   };
   const reflectionSource = (request: Pick<PreparedGrpcRequest, 'url' | 'headers'>, collectionUid: string, tls: Record<string, unknown>) =>
@@ -305,7 +304,7 @@ const registerGrpcEventHandlers = (): void => {
     if (source === undefined) {
       const descriptors = await load();
       signal?.throwIfAborted();
-      if (uncertainProtoScope !== undefined) invalidateProtoScope(uncertainProtoScope);
+      if (uncertainProtoScope !== undefined) invalidateProtoScope(uncertainProtoScope, generation);
       return { generation, methods: new Map<string, unknown>(discovery.methods), descriptors };
     }
     const pending = pendingDiscoveries.get(source) ?? { count: 0, published: 0 };
