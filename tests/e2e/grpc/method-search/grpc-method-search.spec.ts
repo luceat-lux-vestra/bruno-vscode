@@ -1,4 +1,6 @@
 import { test, expect } from '../../utils/fixtures';
+import { mkdir } from 'node:fs/promises';
+import path from 'node:path';
 import {
   openBrunoSidebar,
   createCollection,
@@ -17,6 +19,13 @@ test.describe('gRPC method search', () => {
     const collectionName = 'gRPC Method Search';
     const sidebar = await openBrunoSidebar(page);
     await createCollection(sidebar, collectionName, tmpDir);
+    const closeAndDelete = async (name: string) => {
+      const tab = buildCommonLocators(page).workbench.editorTab(name);
+      await expect(tab).toHaveCount(1);
+      await closeRequestEditorDiscardingChanges(page, name);
+      await expect(tab).toHaveCount(0);
+      await deleteRequest(sidebar, collectionName, name);
+    };
 
     await test.step('filter methods and preserve local proto when the URL is cleared', async () => {
       const editor = await createGrpcRequestWithProto(page, sidebar, collectionName, {
@@ -67,8 +76,39 @@ test.describe('gRPC method search', () => {
       await expect(grpc.methodDropdownTrigger()).toBeVisible();
       await grpc.methodDropdownTrigger().click();
       await expect(grpc.methodItems()).toHaveCount(4);
-      await closeRequestEditorDiscardingChanges(page, 'MethodSearch');
-      await deleteRequest(sidebar, collectionName, 'MethodSearch');
+      await test.step('adding an enabled import path reloads the mounted proto picker', async () => {
+        const importDir = path.join(tmpDir, 'picker-imports');
+        await mkdir(importDir, { recursive: true });
+        await editor.evaluate((directory) => {
+          const w = window as any;
+          const invoke = w.ipcRenderer.invoke.bind(w.ipcRenderer);
+          w.ipcRenderer.invoke = (channel: string, ...args: any[]) => {
+            if (channel === 'renderer:browse-directory') {
+              return Promise.resolve(directory);
+            }
+            if (channel === 'grpc:load-methods-proto' &&
+              args[0]?.includeDirs?.some((entry: string) => entry.endsWith('picker-imports'))) {
+              return Promise.resolve({ success: true, methods: [{ path: '/review.Import/Reloaded', type: 'unary' }] });
+            }
+
+            return invoke(channel, ...args);
+          };
+        }, importDir);
+        await grpc.methodDropdownTrigger().click();
+        await grpc.protoDropdownIcon().click();
+        const importsTab = editor.getByRole('button', { name: /Import Paths/ });
+        await importsTab.click();
+        await editor.getByRole('button', { name: 'Browse for Import Path' }).click();
+        await expect(importsTab).toContainText('1');
+        if (await importsTab.isVisible()) {
+          await grpc.protoDropdownIcon().click();
+        }
+        await expect(grpc.methodDropdownTrigger()).toBeVisible();
+        await grpc.methodDropdownTrigger().click();
+        await expect(grpc.methodItem('Reloaded')).toBeVisible();
+        await expect(grpc.methodItems()).toHaveCount(1);
+      });
+      await closeAndDelete('MethodSearch');
     });
 
     await test.step('clearing a reflection URL rejects delayed discovery', async () => {
@@ -109,14 +149,13 @@ test.describe('gRPC method search', () => {
       await replaceUrl('grpc://localhost:3');
       await expect.poll(() => editor.evaluate(() => typeof (window as any).__releaseReflection)).toBe('function');
       await clearUrl();
-      await editor.evaluate(async () => {
-        (window as any).__releaseReflection();
-        // Let the IPC/thunk/hook promise chain and React render settle.
-        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-      });
+      const refresh = editor.getByTestId('refresh-methods-icon');
+      await expect(refresh).toContainClass('animate-spin');
+      await editor.evaluate(() => (window as any).__releaseReflection());
+      // Observe discovery's loading state rather than a fixed number of frames.
+      await expect(refresh).not.toContainClass('animate-spin');
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
-      await closeRequestEditorDiscardingChanges(page, 'ReflectionUrl');
-      await deleteRequest(sidebar, collectionName, 'ReflectionUrl');
+      await closeAndDelete('ReflectionUrl');
     });
 
     await test.step('replacement endpoint preserves explicit empty proto mode', async () => {
@@ -151,8 +190,7 @@ test.describe('gRPC method search', () => {
       await page.clock.runFor(1100);
       expect(await editor.evaluate(() => (window as any).__replacementReflectionCalls)).toBe(0);
       await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
-      await closeRequestEditorDiscardingChanges(page, 'EmptyProtoMode');
-      await deleteRequest(sidebar, collectionName, 'EmptyProtoMode');
+      await closeAndDelete('EmptyProtoMode');
     });
   });
 });
