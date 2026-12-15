@@ -4,7 +4,6 @@ import { GrpcClient } from '@usebruno/requests';
 import { cloneDeep, each, get } from 'lodash';
 import path from 'path';
 import { createHash } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
 import { registerHandler, sendToWebview } from '../handlers';
 import { interpolateVars } from './interpolate-vars';
 import { getEnvVars, getTreePathFromCollectionToItem, mergeHeaders, mergeScripts, mergeVars, mergeAuth } from '../../utils/collection';
@@ -235,13 +234,16 @@ const registerGrpcEventHandlers = (): void => {
 
   // The shared client indexes codecs only by RPC path. Keep discovery
   // results by source, and install the selected codec immediately before
-  // dispatch (startConnection captures it before its first await).
+  // dispatch (startConnection captures it before its first await). Only
+  // reflection is cached across operations: the local loader does not expose
+  // an atomic identity for the complete transitive proto import graph.
   const maxCachedSources = 32;
   type SourceEntry = { generation: number; methods: Map<string, unknown>; descriptors: unknown };
   const sourceMethods = new Map<string, SourceEntry>();
   // Only retain ordering watermarks while there is outstanding work for
   // this source. A cache eviction must not make an older result current.
-  const pendingDiscoveries = new Map<string, { count: number; published: number }>();
+  type PendingDiscovery = { count: number; published: number; latest?: SourceEntry };
+  const pendingDiscoveries = new Map<string, PendingDiscovery>();
   let discoveryGeneration = 0;
   // Preserve the selected path, including chained symlinks, for the loader.
   const resolveProtoPath = (filePath: string, basePath: string) => {
@@ -252,43 +254,15 @@ const registerGrpcEventHandlers = (): void => {
     (collection.brunoConfig?.protobuf?.importPaths ?? [])
       .filter((entry) => entry.enabled)
       .map((entry) => resolveProtoPath(entry.path, collection.pathname));
-  const pathIdentity = async (pathname: string) => {
-    try {
-      return [pathname, await realpath(pathname)];
-    } catch (error) {
-      // An inaccessible include directory may be unused by the actual
-      // loader. An unknown identity must bypass caching, not fail discovery.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
-      // Known missing paths are distinct from resolved paths.
-      return [pathname, null];
-    }
-  };
-  // The lexical scope groups all target identities for the same ordered inputs.
-  const protoScope = (filePath: string, includeDirs: string[]) =>
-    'proto:' + JSON.stringify([filePath, ...includeDirs]) + ':';
-  const protoSource = async (filePath: string, includeDirs: string[]) => {
-    const identities = await Promise.all([filePath, ...includeDirs].map(pathIdentity));
-    return identities.some((identity) => identity === undefined)
-      ? undefined : protoScope(filePath, includeDirs) + JSON.stringify(identities);
-  };
-  const invalidateProtoScope = (scope: string, generation: number) => {
-    // An uncached load cannot prove which prior target identity it refreshed.
-    // Invalidate older entries and fence older outstanding work only. A late
-    // completion must not supersede a discovery that started after this one.
-    for (const [key, entry] of sourceMethods) {
-      if (key.startsWith(scope) && entry.generation < generation) sourceMethods.delete(key);
-    }
-    for (const [key, pending] of pendingDiscoveries) {
-      if (key.startsWith(scope)) pending.published = Math.max(pending.published, generation);
-    }
-  };
+  // This key orders overlapping loads only; it is never a filesystem identity.
+  const protoSource = (filePath: string, includeDirs: string[]) =>
+    'proto:' + JSON.stringify([filePath, ...includeDirs]);
   const reflectionSource = (request: Pick<PreparedGrpcRequest, 'url' | 'headers'>, collectionUid: string, tls: Record<string, unknown>) =>
     'reflection:' + createHash('sha256').update(JSON.stringify([
       collectionUid, request.url,
       Object.entries(request.headers).sort(([left], [right]) => left.localeCompare(right)), tls
     ])).digest('hex');
-  const cachedMethods = (source: string | undefined) => {
-    if (source === undefined) return undefined;
+  const cachedMethods = (source: string) => {
     const entry = sourceMethods.get(source);
     if (entry) {
       sourceMethods.delete(source);
@@ -297,24 +271,18 @@ const registerGrpcEventHandlers = (): void => {
     return entry;
   };
   const discoverSource = async (
-    source: string | undefined, discovery: GrpcClient, load: () => Promise<unknown>, signal?: AbortSignal,
-    uncertainProtoScope?: string
+    source: string, discovery: GrpcClient, load: () => Promise<unknown>, signal?: AbortSignal,
+    transient = false
   ): Promise<SourceEntry> => {
     const generation = ++discoveryGeneration;
-    if (source === undefined) {
-      const descriptors = await load();
-      signal?.throwIfAborted();
-      if (uncertainProtoScope !== undefined) invalidateProtoScope(uncertainProtoScope, generation);
-      return { generation, methods: new Map<string, unknown>(discovery.methods), descriptors };
-    }
-    const pending = pendingDiscoveries.get(source) ?? { count: 0, published: 0 };
+    const pending: PendingDiscovery = pendingDiscoveries.get(source) ?? { count: 0, published: 0 };
     pending.count++;
     pendingDiscoveries.set(source, pending);
     try {
       const descriptors = await load();
       signal?.throwIfAborted();
       if (pending.published > generation) {
-        const current = cachedMethods(source);
+        const current = transient ? pending.latest : cachedMethods(source);
         if (current && current.generation >= pending.published) {
           return current;
         }
@@ -323,11 +291,16 @@ const registerGrpcEventHandlers = (): void => {
       }
       const entry = { generation, methods: new Map<string, unknown>(discovery.methods), descriptors };
       pending.published = generation;
-      sourceMethods.delete(source);
-      sourceMethods.set(source, entry);
-      while (sourceMethods.size > maxCachedSources) {
-        const oldest = sourceMethods.keys().next().value;
-        if (oldest !== undefined) sourceMethods.delete(oldest);
+      if (transient) {
+        // Keep the winning result only while another load overlaps it.
+        pending.latest = entry;
+      } else {
+        sourceMethods.delete(source);
+        sourceMethods.set(source, entry);
+        while (sourceMethods.size > maxCachedSources) {
+          const oldest = sourceMethods.keys().next().value;
+          if (oldest !== undefined) sourceMethods.delete(oldest);
+        }
       }
       return entry;
     } finally {
@@ -342,8 +315,8 @@ const registerGrpcEventHandlers = (): void => {
     const protoPath = request.protoPath
       ? resolveProtoPath(request.protoPath, collection.pathname) : undefined;
     const includeDirs = protoPath ? protoImportDirs(collection) : [];
-    const source = protoPath ? await protoSource(protoPath, includeDirs) : reflectionSource(request, collection.uid, tls);
-    let methods = cachedMethods(source)?.methods;
+    const source = protoPath ? protoSource(protoPath, includeDirs) : reflectionSource(request, collection.uid, tls);
+    let methods = protoPath ? undefined : cachedMethods(source)?.methods;
     if (!methods?.has(method)) {
       const discovery = new GrpcClient(() => {});
       const entry = await discoverSource(source, discovery, () => protoPath
@@ -353,7 +326,7 @@ const registerGrpcEventHandlers = (): void => {
           collectionUid: collection.uid,
           ...tls,
           sendEvent: () => {}
-        }), signal, protoPath ? protoScope(protoPath, includeDirs) : undefined);
+        }), signal, Boolean(protoPath));
       signal?.throwIfAborted();
       methods = entry.methods;
     }
@@ -618,16 +591,16 @@ const registerGrpcEventHandlers = (): void => {
   registerHandler('grpc:load-methods-proto', async (args) => {
     const [params] = args as [{ filePath: string; includeDirs?: string[]; basePath?: string; refresh?: boolean }];
 
-    const { filePath, includeDirs, basePath = process.cwd(), refresh = true } = params;
+    const { filePath, includeDirs, basePath = process.cwd() } = params;
 
     try {
       const absolutePath = resolveProtoPath(filePath, basePath);
       const imports = (includeDirs ?? []).map((directory) => resolveProtoPath(directory, basePath));
-      const source = await protoSource(absolutePath, imports);
+      const source = protoSource(absolutePath, imports);
       const discovery = new GrpcClient(() => {});
-      const entry = (!refresh && cachedMethods(source)) || await discoverSource(
+      const entry = await discoverSource(
         source, discovery, () => discovery.loadMethodsFromProtoFile(absolutePath, imports),
-        undefined, protoScope(absolutePath, imports)
+        undefined, true
       );
       return { success: true, methods: safeParseJSON(safeStringifyJSON(entry.descriptors)) };
     } catch (error) {

@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import path from 'path';
-import { mkdtemp, writeFile, symlink, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { registerWsEventHandlers } from './ws-event-handlers';
 import { registerGrpcEventHandlers } from './grpc-event-handlers';
@@ -9,11 +9,6 @@ const { handlers, read, connect, queue, status, discover, selected } = vi.hoiste
   handlers: new Map<string, (args: unknown[]) => Promise<unknown>>(),
   discover: vi.fn(), read: vi.fn(), connect: vi.fn(), queue: vi.fn(), status: vi.fn(), selected: vi.fn()
 }));
-
-vi.mock('node:fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, realpath: vi.fn(actual.realpath) };
-});
 
 vi.mock('../handlers', () => ({ registerHandler: handlers.set.bind(handlers), sendToWebview: vi.fn() }));
 vi.mock('../../store/runtime-variables', () => ({ getRuntimeVariables: () => ({}) }));
@@ -166,7 +161,7 @@ it('stops a cancelled unary call at the shared client send hook', async () => {
   expect(sent).not.toHaveBeenCalled();
 });
 
-it.each(['reflection', 'proto'])('reuses siblings only from the same %s source', async (mode) => {
+it.each(['reflection', 'proto'])('resolves siblings only from the same %s source', async (mode) => {
   const start = handlers.get('grpc:start-connection')!;
   const params = (method: string, source: string) => ({
     request: { uid: 'tab', request: {
@@ -176,13 +171,16 @@ it.each(['reflection', 'proto'])('reuses siblings only from the same %s source',
     collection: { uid: 'collection', pathname: '/collection' }
   });
   read.mockResolvedValue({ httpsAgentRequestFields: {} });
-  discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  discover.mockImplementation(async (kind, filePath) => ({
+    version: kind === 'proto' ? path.basename(filePath, '.proto') :
+      (discover.mock.calls.length === 1 ? 'first' : 'second')
+  }));
   for (const [method, source] of [
     ['/test', 'first'], ['/sibling', 'first'], ['/sibling', 'second'], ['/test', 'second'], ['/test', 'first']
   ]) {
     await expect(start([params(method, source)])).resolves.toEqual({ success: true });
   }
-  expect(discover).toHaveBeenCalledTimes(2);
+  expect(discover).toHaveBeenCalledTimes(mode === 'proto' ? 5 : 2);
   expect(selected.mock.calls.map(([definition]) => definition.version))
     .toEqual(['first', 'first', 'second', 'second', 'first']);
 });
@@ -213,7 +211,7 @@ it.each(['reflection', 'proto'])('preserves newer explicit %s refresh while star
   expect(discover).toHaveBeenCalledTimes(2);
 });
 
-it('isolates ordered proto import directories and restores them after eviction', async () => {
+it('preserves ordered proto import directories on every load', async () => {
   const start = handlers.get('grpc:start-connection')!;
   const refresh = handlers.get('grpc:load-methods-proto')!;
   const pathname = path.resolve('collection');
@@ -227,16 +225,12 @@ it('isolates ordered proto import directories and restores them after eviction',
   const first = ['one', 'two'].map((dir) => path.join(pathname, dir));
   const second = [...first].reverse();
   read.mockResolvedValue({ httpsAgentRequestFields: {} });
-  discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  discover.mockImplementation(async (_mode, _file, dirs) => ({ version: dirs[0] === first[0] ? 'first' : 'second' }));
   await expect(refresh([{ filePath, includeDirs: first }])).resolves.toMatchObject({ success: true });
   await expect(start([config(['one', 'two'])])).resolves.toEqual({ success: true });
   await expect(start([config(['two', 'one'])])).resolves.toEqual({ success: true });
   expect(selected.mock.calls.map(([definition]) => definition.version)).toEqual(['first', 'second']);
-  expect(discover.mock.calls).toEqual([['proto', filePath, first], ['proto', filePath, second]]);
-  for (let i = 0; i < 32; i++) {
-    await expect(refresh([{ filePath: path.join(pathname, 'other-' + i + '.proto') }]))
-      .resolves.toMatchObject({ success: true });
-  }
+  expect(discover.mock.calls).toEqual([['proto', filePath, first], ['proto', filePath, first], ['proto', filePath, second]]);
   await expect(start([config(['one', 'two'])])).resolves.toEqual({ success: true });
   expect(discover).toHaveBeenLastCalledWith('proto', filePath, first);
 });
@@ -259,17 +253,18 @@ it.each(['reflection', 'proto'])('returns winning %s descriptors after out-of-or
 });
 
 it('rejects an older discovery even after the newer cache entry is evicted', async () => {
-  const refresh = handlers.get('grpc:load-methods-proto')!;
-  const filePath = path.resolve('test.proto');
+  const refresh = handlers.get('grpc:load-methods-reflection')!;
+  const params = (host: string) => ({ request: { uid: 'tab', request: { url: 'grpc://' + host } }, collection: { uid: 'collection' } });
+  read.mockResolvedValue({ httpsAgentRequestFields: {} });
   let finish!: () => void;
   discover.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ version: 'old' }); }))
     .mockResolvedValueOnce({ version: 'new' });
-  const pending = refresh([{ filePath }]);
+  const pending = refresh([params('test')]);
   await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
   try {
-    await expect(refresh([{ filePath }])).resolves.toMatchObject({ success: true });
+    await expect(refresh([params('test')])).resolves.toMatchObject({ success: true });
     for (let i = 0; i < 32; i++) {
-      await expect(refresh([{ filePath: path.resolve('evict-' + i + '.proto') }]))
+      await expect(refresh([params('evict-' + i)]))
         .resolves.toMatchObject({ success: true });
     }
   } finally {
@@ -290,6 +285,7 @@ it.each(['reflection', 'proto'])('generates samples from the current %s source, 
   });
   read.mockResolvedValue({ httpsAgentRequestFields: {} });
   discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
+  if (mode === 'proto') discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
   await expect(start([params('first', '/test')])).resolves.toEqual({ success: true });
   await expect(start([params('second', '/test')])).resolves.toEqual({ success: true });
   const generate = (source: string, method: string) => sample([{
@@ -301,12 +297,12 @@ it.each(['reflection', 'proto'])('generates samples from the current %s source, 
   await expect(generate('second', '/test')).resolves.toEqual({
     success: true, message: JSON.stringify({ version: 'second' }, null, 2)
   });
-  expect(discover).toHaveBeenCalledTimes(2);
+  expect(discover).toHaveBeenCalledTimes(mode === 'proto' ? 4 : 2);
   discover.mockResolvedValueOnce({ version: 'cold' });
   await expect(generate('cold', '/test')).resolves.toEqual({
     success: true, message: JSON.stringify({ version: 'cold' }, null, 2)
   });
-  expect(discover).toHaveBeenCalledTimes(3);
+  expect(discover).toHaveBeenCalledTimes(mode === 'proto' ? 5 : 3);
 });
 
 it('retains explicit sample metadata without request context and rejects ambiguous fallback', async () => {
@@ -371,142 +367,87 @@ it.skipIf(process.platform === 'win32')('reloads the selected proto when a symli
   }
 });
 
-it('uses the host proto picker cache only for the same ordered imports', async () => {
-  const refresh = handlers.get('grpc:load-methods-proto')!;
+it('reloads local picker methods even without an explicit refresh and after a failed load', async () => {
+  const picker = handlers.get('grpc:load-methods-proto')!;
   const basePath = path.resolve('collection');
   const params = { filePath: 'service.proto', basePath, includeDirs: ['one', 'two'], refresh: false };
-  discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' }).mockResolvedValueOnce({ version: 'refresh' });
-  const first = await refresh([params]);
-  await expect(refresh([params])).resolves.toEqual(first);
-  await expect(refresh([{ ...params, includeDirs: ['two', 'one'] }])).resolves.toMatchObject({ success: true, methods: [{ version: 'second' }, { version: 'second' }, { version: 'second' }] });
-  await expect(refresh([{ ...params, refresh: true }])).resolves.toMatchObject({ success: true, methods: [{ version: 'refresh' }, { version: 'refresh' }, { version: 'refresh' }] });
+  discover.mockResolvedValueOnce({ version: 'first' }).mockRejectedValueOnce(new Error('unreadable proto'))
+    .mockResolvedValueOnce({ version: 'second' });
+  await expect(picker([params])).resolves.toMatchObject({ success: true, methods: Array.from({ length: 3 }, () => ({ version: 'first' })) });
+  await expect(picker([params])).resolves.toMatchObject({ success: false, error: 'unreadable proto' });
+  await expect(picker([params])).resolves.toMatchObject({ success: true, methods: Array.from({ length: 3 }, () => ({ version: 'second' })) });
   expect(discover).toHaveBeenCalledTimes(3);
 });
 
-it('bypasses proto discovery cache when an unused include path identity is inaccessible', async () => {
-  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-identity-'));
+it('does not reuse a completed local load after overlapping refreshes settle', async () => {
+  const picker = handlers.get('grpc:load-methods-proto')!;
+  const params = { filePath: path.resolve('service.proto'), refresh: false };
+  let finish!: () => void;
+  discover.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ version: 'old' }); }))
+    .mockResolvedValueOnce({ version: 'new' }).mockResolvedValueOnce({ version: 'next' });
+  const pending = picker([params]);
+  await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(1));
   try {
-    const proto = path.join(pathname, 'service.proto');
-    const include = path.join(pathname, 'inaccessible');
-    await writeFile(proto, 'syntax = "proto3";');
-    const denied = Object.assign(new Error('Permission denied'), { code: 'EACCES' });
-    const picker = handlers.get('grpc:load-methods-proto')!;
-    const params = { filePath: proto, includeDirs: [include], refresh: false };
-    discover.mockResolvedValueOnce({ version: 'first' }).mockResolvedValueOnce({ version: 'second' });
-    for (const version of ['first', 'second']) {
-      vi.mocked(realpath).mockResolvedValueOnce(proto).mockRejectedValueOnce(denied);
-      await expect(picker([params])).resolves.toMatchObject({
-        success: true, methods: [{ version }, { version }, { version }]
-      });
-    }
-    expect(discover).toHaveBeenCalledTimes(2);
-    expect(discover).toHaveBeenNthCalledWith(1, 'proto', proto, [include]);
-    expect(discover).toHaveBeenNthCalledWith(2, 'proto', proto, [include]);
-  } finally {
-    await rm(pathname, { recursive: true, force: true });
-  }
-});
-
-it('invalidates the prior proto codec after an uncertain refresh without evicting unrelated sources', async () => {
-  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-refresh-identity-'));
-  try {
-    const proto = path.join(pathname, 'service.proto');
-    const other = path.join(pathname, 'other.proto');
-    const include = path.join(pathname, 'include');
-    await writeFile(proto, 'syntax = "proto3";');
-    await writeFile(other, 'syntax = "proto3";');
-    const picker = handlers.get('grpc:load-methods-proto')!;
-    const params = { filePath: proto, includeDirs: [include], refresh: false };
-    const otherParams = { ...params, filePath: other };
-    discover.mockResolvedValueOnce({ version: 'old' }).mockResolvedValueOnce({ version: 'unrelated' })
-      .mockResolvedValueOnce({ version: 'new' }).mockResolvedValueOnce({ version: 'new' });
-    const old = await picker([params]);
-    const unrelated = await picker([otherParams]);
-    vi.mocked(realpath).mockResolvedValueOnce(await realpath(proto)).mockRejectedValueOnce(
-      Object.assign(new Error('Permission denied'), { code: 'EACCES' })
-    );
-    const refreshed = await picker([{ ...params, refresh: true }]);
-    expect(refreshed).not.toEqual(old);
-    const sample = handlers.get('grpc:generate-sample-message')!;
-    await expect(sample([{
-      request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: proto } },
-      collection: { uid: 'collection', pathname, brunoConfig: { protobuf: { importPaths: [{ path: include, enabled: true }] } } },
-      methodPath: '/test'
-    }])).resolves.toEqual({ success: true, message: JSON.stringify({ version: 'new' }, null, 2) });
-    await expect(picker([otherParams])).resolves.toEqual(unrelated);
-    await expect(picker([params])).resolves.toEqual(refreshed);
-    expect(discover).toHaveBeenCalledTimes(4);
-  } finally {
-    await rm(pathname, { recursive: true, force: true });
-  }
-});
-
-it('fences a pending identified proto discovery after an uncertain refresh', async () => {
-  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-fence-identity-'));
-  let finish: (() => void) | undefined;
-  try {
-    const proto = path.join(pathname, 'service.proto');
-    const include = path.join(pathname, 'include');
-    await writeFile(proto, 'syntax = "proto3";');
-    const picker = handlers.get('grpc:load-methods-proto')!;
-    const params = { filePath: proto, includeDirs: [include], refresh: true };
-    discover.mockImplementationOnce(() => new Promise((resolve) => {
-      finish = () => resolve({ version: 'old' });
-    })).mockResolvedValueOnce({ version: 'new' }).mockResolvedValueOnce({ version: 'new' });
-    const pending = picker([params]);
-    await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(1));
-    vi.mocked(realpath).mockResolvedValueOnce(await realpath(proto)).mockRejectedValueOnce(
-      Object.assign(new Error('Permission denied'), { code: 'EACCES' })
-    );
-    const refreshed = await picker([params]);
-    finish!();
-    await expect(pending).resolves.toMatchObject({ success: false, error: expect.stringContaining('superseded') });
-    await expect(picker([{ ...params, refresh: false }])).resolves.toEqual(refreshed);
+    const newer = await picker([params]);
+    finish();
+    await expect(pending).resolves.toEqual(newer);
+    await expect(picker([params])).resolves.toMatchObject({
+      success: true, methods: Array.from({ length: 3 }, () => ({ version: 'next' }))
+    });
     expect(discover).toHaveBeenCalledTimes(3);
   } finally {
-    finish?.();
-    await rm(pathname, { recursive: true, force: true });
+    finish();
   }
 });
 
-it.each([true, false])('preserves newer identified discovery when an older uncertain refresh finishes (pending=%s)', async (pendingAtCompletion) => {
-  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-uncertain-order-'));
-  let finishOld: (() => void) | undefined;
-  let finishNew: (() => void) | undefined;
+// Exercise the installed shared loader with the actual transitive import,
+// rather than deriving the schema version from the root path or a mock identity.
+const checkTransitiveProtoReload = async (change: 'edit' | 'retarget') => {
+  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-import-'));
   try {
-    const proto = path.join(pathname, 'service.proto');
-    const include = path.join(pathname, 'include');
-    await writeFile(proto, 'syntax = "proto3";');
+    const root = path.join(pathname, 'service.proto');
+    const imported = path.join(pathname, 'types.proto');
+    const first = path.join(pathname, 'first.proto');
+    const second = path.join(pathname, 'second.proto');
+    const message = (field: string) => 'syntax = "proto3"; package fixture; message Payload { string ' + field + ' = 1; }';
+    await writeFile(root, 'syntax = "proto3"; package fixture; import "types.proto"; service Echo { rpc Call (Payload) returns (Payload); }');
+    if (change === 'retarget') {
+      await writeFile(first, message('first'));
+      await writeFile(second, message('second'));
+      await symlink('first.proto', imported);
+    } else {
+      await writeFile(imported, message('first'));
+    }
+
+    const actual = await vi.importActual<{ GrpcClient: new (emit: () => void) => {
+      loadMethodsFromProtoFile: (file: string, dirs: string[]) => Promise<unknown>;
+      methods: Map<string, { requestType: { type: { field: Array<{ name: string }> } } }>;
+    } }>('@usebruno/requests');
+    discover.mockImplementation(async (_mode, file, dirs) => {
+      const client = new actual.GrpcClient(() => {});
+      await client.loadMethodsFromProtoFile(file, dirs);
+      return { fields: client.methods.get('/fixture.Echo/Call')!.requestType.type.field.map(field => field.name) };
+    });
     const picker = handlers.get('grpc:load-methods-proto')!;
-    const params = { filePath: proto, includeDirs: [include], refresh: true };
-    vi.mocked(realpath).mockResolvedValueOnce(await realpath(proto)).mockRejectedValueOnce(
-      Object.assign(new Error('Permission denied'), { code: 'EACCES' })
-    );
-    discover.mockImplementationOnce(() => new Promise((resolve) => {
-      finishOld = () => resolve({ version: 'old' });
-    })).mockImplementationOnce(() => new Promise((resolve) => {
-      finishNew = () => resolve({ version: 'new' });
-    }));
-    const older = picker([params]);
-    await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(1));
-    const newer = picker([params]);
-    await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
-    const expected = { success: true, methods: Array.from({ length: 3 }, () => ({ version: 'new' })) };
-    if (!pendingAtCompletion) {
-      finishNew!();
-      await expect(newer).resolves.toEqual(expected);
+    const sample = handlers.get('grpc:generate-sample-message')!;
+    const params = { filePath: root, includeDirs: [pathname], refresh: false };
+    const sampleParams = { request: { uid: 'tab', request: { url: 'grpc://test', method: '/test', protoPath: root } },
+      collection: { uid: 'collection', pathname, brunoConfig: { protobuf: { importPaths: [{ path: pathname, enabled: true }] } } },
+      methodPath: '/test' };
+    await expect(picker([params])).resolves.toMatchObject({ success: true, methods: Array.from({ length: 3 }, () => ({ fields: ['first'] })) });
+    if (change === 'retarget') {
+      await rm(imported);
+      await symlink('second.proto', imported);
+    } else {
+      await writeFile(imported, message('second'));
     }
-    finishOld!();
-    await expect(older).resolves.toMatchObject({ success: true });
-    if (pendingAtCompletion) {
-      finishNew!();
-      await expect(newer).resolves.toEqual(expected);
-    }
-    await expect(picker([{ ...params, refresh: false }])).resolves.toEqual(expected);
-    expect(discover).toHaveBeenCalledTimes(2);
+    await expect(sample([sampleParams])).resolves.toEqual({ success: true, message: JSON.stringify({ fields: ['second'] }, null, 2) });
+    await expect(picker([params])).resolves.toMatchObject({ success: true, methods: Array.from({ length: 3 }, () => ({ fields: ['second'] })) });
+    expect(discover).toHaveBeenCalledTimes(3);
   } finally {
-    finishOld?.();
-    finishNew?.();
     await rm(pathname, { recursive: true, force: true });
   }
-});
+};
+
+it('reloads transitive proto imports after a content edit', () => checkTransitiveProtoReload('edit'));
+it.skipIf(process.platform === 'win32')('reloads transitive proto imports after a symlink retarget', () => checkTransitiveProtoReload('retarget'));
