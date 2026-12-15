@@ -468,3 +468,45 @@ it('fences a pending identified proto discovery after an uncertain refresh', asy
     await rm(pathname, { recursive: true, force: true });
   }
 });
+
+it.each([true, false])('preserves newer identified discovery when an older uncertain refresh finishes (pending=%s)', async (pendingAtCompletion) => {
+  const pathname = await mkdtemp(path.join(tmpdir(), 'grpc-uncertain-order-'));
+  let finishOld: (() => void) | undefined;
+  let finishNew: (() => void) | undefined;
+  try {
+    const proto = path.join(pathname, 'service.proto');
+    const include = path.join(pathname, 'include');
+    await writeFile(proto, 'syntax = "proto3";');
+    const picker = handlers.get('grpc:load-methods-proto')!;
+    const params = { filePath: proto, includeDirs: [include], refresh: true };
+    vi.mocked(realpath).mockResolvedValueOnce(await realpath(proto)).mockRejectedValueOnce(
+      Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+    );
+    discover.mockImplementationOnce(() => new Promise((resolve) => {
+      finishOld = () => resolve({ version: 'old' });
+    })).mockImplementationOnce(() => new Promise((resolve) => {
+      finishNew = () => resolve({ version: 'new' });
+    }));
+    const older = picker([params]);
+    await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(1));
+    const newer = picker([params]);
+    await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
+    const expected = { success: true, methods: Array.from({ length: 3 }, () => ({ version: 'new' })) };
+    if (!pendingAtCompletion) {
+      finishNew!();
+      await expect(newer).resolves.toEqual(expected);
+    }
+    finishOld!();
+    await expect(older).resolves.toMatchObject({ success: true });
+    if (pendingAtCompletion) {
+      finishNew!();
+      await expect(newer).resolves.toEqual(expected);
+    }
+    await expect(picker([{ ...params, refresh: false }])).resolves.toEqual(expected);
+    expect(discover).toHaveBeenCalledTimes(2);
+  } finally {
+    finishOld?.();
+    finishNew?.();
+    await rm(pathname, { recursive: true, force: true });
+  }
+});
