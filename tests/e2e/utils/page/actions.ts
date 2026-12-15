@@ -990,6 +990,22 @@ export async function closeEditorTab(page: Page, title: string): Promise<void> {
   await expect(tab).toHaveCount(0, { timeout: 2_000 });
 }
 
+/** Close a specific request tab and discard its draft if VS Code prompts. */
+export async function closeRequestEditorDiscardingChanges(page: Page, title: string): Promise<void> {
+  const workbench = buildCommonLocators(page).workbench;
+  const tab = workbench.editorTab(title);
+  const discard = workbench.dialogButton("Don't Save");
+  await expect(tab).toHaveCount(1);
+  await tab.hover();
+  await workbench.editorTabClose(title).click();
+  // Wait for the named tab to disappear or for its dirty-editor dialog.
+  await expect.poll(async () => (await tab.count()) === 0 || await discard.isVisible()).toBe(true);
+  if (await discard.isVisible()) {
+    await discard.click();
+  }
+  await expect(tab).toHaveCount(0);
+}
+
 /**
  * Close an editor tab only when it is still open.
  * Used after the first request when a test creates a second one, so the next

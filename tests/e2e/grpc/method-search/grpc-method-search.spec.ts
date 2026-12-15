@@ -7,7 +7,7 @@ import {
   openGrpcRequest,
   setGrpcRequestUrl,
   readGrpcRequestUrl,
-  closeAllEditors,
+  closeRequestEditorDiscardingChanges,
   deleteRequest
 } from '../../utils/page/actions';
 import { buildCommonLocators } from '../../utils/page/locators';
@@ -67,7 +67,7 @@ test.describe('gRPC method search', () => {
       await expect(grpc.methodDropdownTrigger()).toBeVisible();
       await grpc.methodDropdownTrigger().click();
       await expect(grpc.methodItems()).toHaveCount(4);
-      await closeAllEditors(page);
+      await closeRequestEditorDiscardingChanges(page, 'MethodSearch');
       await deleteRequest(sidebar, collectionName, 'MethodSearch');
     });
 
@@ -115,7 +115,7 @@ test.describe('gRPC method search', () => {
         await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
       });
       await expect(grpc.methodDropdownTrigger()).toHaveCount(0);
-      await closeAllEditors(page);
+      await closeRequestEditorDiscardingChanges(page, 'ReflectionUrl');
       await deleteRequest(sidebar, collectionName, 'ReflectionUrl');
     });
 
@@ -151,7 +151,7 @@ test.describe('gRPC method search', () => {
       await page.clock.runFor(1100);
       expect(await editor.evaluate(() => (window as any).__replacementReflectionCalls)).toBe(0);
       await expect(grpc.protoDropdownIcon()).toContainText('Select Proto File');
-      await closeAllEditors(page);
+      await closeRequestEditorDiscardingChanges(page, 'EmptyProtoMode');
       await deleteRequest(sidebar, collectionName, 'EmptyProtoMode');
     });
   });
